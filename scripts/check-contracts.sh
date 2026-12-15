@@ -5,6 +5,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT_DIR}"
 
 BANNED_LEGACY_PATTERN='(engine\.Dockerfile|engine-entrypoint\.sh|project\.env|repos\.json|install\.sh|SLOT_REPOS_FILE|SLOT_COPY_FILES|LIVE_SERVICE|LIVE_ENV_FILE|machine_max|session_max|--toolbox|detect_project_stack|run --live)'
+BANNED_OLD_NAMES_PATTERN='(dev-engine|DEV_ENGINE_|ENGINE_SOCKET|ENGINE_IMAGE|/run/dev-engine|engine\.sock)'
 BANNED_COUPLING_PATTERN='(delivery-gate|pr-gate|ops-console|slot-watch|handbook|visual[ _-]?studio[ _-]?code|vs[ _-]code|customizations\.vscode|cursor|windsurf|antigravity|jetbrains|intellij)'
 
 echo "Scanning repository for banned legacy symbols and external coupling..."
@@ -27,6 +28,7 @@ scan_pattern() {
 }
 
 scan_pattern "legacy symbols" "${BANNED_LEGACY_PATTERN}"
+scan_pattern "renamed dev-engine symbols" "${BANNED_OLD_NAMES_PATTERN}"
 scan_pattern "external system or IDE references" "${BANNED_COUPLING_PATTERN}"
 
 if [[ "${FAIL}" -ne 0 ]]; then

@@ -15,6 +15,7 @@ import (
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/contracts"
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/lease"
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/project"
+	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/scheduler"
 )
 
 type fakeGateway struct {
@@ -135,12 +136,20 @@ func (f *fakeDevcontainer) Down(_ context.Context, slotID string, _ string, _ bo
 }
 
 type fakeScheduler struct {
-	mu        sync.Mutex
-	admitCall int
+	mu           sync.Mutex
+	admitCall    int
+	poolCPULimit float64
 }
 
 func (s *fakeScheduler) EnsurePoolCgroup(context.Context) error { return nil }
 func (s *fakeScheduler) ValidateSlotPeak(int64) error           { return nil }
+func (s *fakeScheduler) PoolCPULimit() float64                  { return s.poolCPULimit }
+func (s *fakeScheduler) ValidateSlotCPU(cpus float64) error {
+	if s.poolCPULimit > 0 && cpus > s.poolCPULimit {
+		return contracts.NewError(contracts.ErrSlotExceedsPoolCPU, "slot exceeds pool CPU limit")
+	}
+	return nil
+}
 func (s *fakeScheduler) AdmitExec(context.Context, string, int64) (func(), error) {
 	s.mu.Lock()
 	s.admitCall++
@@ -177,6 +186,11 @@ func (r *fakeRescue) Annotate(context.Context, contracts.RescueAnnotateRequest) 
 func (r *fakeRescue) Purge(context.Context, contracts.RescuePurgeRequest) error { return nil }
 func (r *fakeRescue) RunSlowClean(context.Context) (int, error)                 { return 0, nil }
 
+type ensuredVolumeCall struct {
+	name   string
+	labels map[string]string
+}
+
 type fakeInspector struct {
 	mu           sync.Mutex
 	existingCtrs map[string]bool
@@ -185,6 +199,8 @@ type fakeInspector struct {
 	labeledNets  []string
 	removedCtrs  []string
 	removedNets  []string
+	ensuredVols  []ensuredVolumeCall
+	ensureVolFn  func(volumeName string) error
 }
 
 func (i *fakeInspector) ContainerExists(_ context.Context, id string) (bool, error) {
@@ -212,6 +228,21 @@ func (i *fakeInspector) RemoveNetwork(_ context.Context, net string) error {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	i.removedNets = append(i.removedNets, net)
+	return nil
+}
+func (i *fakeInspector) EnsureVolume(_ context.Context, volumeName string, labels map[string]string) error {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if i.ensureVolFn != nil {
+		if err := i.ensureVolFn(volumeName); err != nil {
+			return err
+		}
+	}
+	cp := make(map[string]string, len(labels))
+	for k, v := range labels {
+		cp[k] = v
+	}
+	i.ensuredVols = append(i.ensuredVols, ensuredVolumeCall{name: volumeName, labels: cp})
 	return nil
 }
 func (i *fakeInspector) RemoveVolume(context.Context, string) error { return nil }
@@ -963,5 +994,157 @@ func TestPostReadAllowsEngineNetworkAndRejectsForeignNetwork(t *testing.T) {
 		}); !contracts.IsCode(err, contracts.ErrConfigValidation) {
 			t.Fatalf("expected ERR_CONFIG_VALIDATION for %s, got %v", badFlag, err)
 		}
+	}
+}
+
+func TestAcquireEnforcesSlotCPULimitAndPropagatesCPUs(t *testing.T) {
+	ctx := context.Background()
+	stateDir := t.TempDir()
+	gw := &fakeGateway{}
+	dc := &fakeDevcontainer{}
+	sched := scheduler.New(scheduler.Config{
+		PoolLimitBytes: 8 << 30,
+		PoolCPULimit:   4.0,
+		CgroupRoot:     t.TempDir(),
+	})
+
+	mgr := lease.New(lease.Dependencies{
+		StateDir:     stateDir,
+		Scheduler:    sched,
+		Gateway:      gw,
+		Devcontainer: dc,
+	})
+
+	// Exceeding POOL_CPU_LIMIT must fail upfront before starting gateway or creating a slot.
+	_, err := mgr.Acquire(ctx, contracts.AcquireRequest{
+		Holder:     "cpu-test",
+		SlotID:     "slot-cpu-too-big",
+		InlineJSON: `{"image":"alpine:3.20","hostRequirements":{"cpus":6}}`,
+	})
+	if !contracts.IsCode(err, contracts.ErrSlotExceedsPoolCPU) {
+		t.Fatalf("expected %s, got %v", contracts.ErrSlotExceedsPoolCPU, err)
+	}
+	if len(gw.started) != 0 {
+		t.Fatalf("expected gateway not to be started when CPU check fails upfront, got %v", gw.started)
+	}
+	if _, exists := mgr.GetSlot("slot-cpu-too-big"); exists {
+		t.Fatal("expected no slot reservation when upfront CPU check fails")
+	}
+
+	// Within POOL_CPU_LIMIT must succeed and propagate --cpus=2.5 to generated devcontainer.json.
+	acq, err := mgr.Acquire(ctx, contracts.AcquireRequest{
+		Holder:     "cpu-test",
+		SlotID:     "slot-cpu-ok",
+		InlineJSON: `{"image":"alpine:3.20","hostRequirements":{"cpus":2.5}}`,
+	})
+	if err != nil || acq.State != contracts.SlotStateActive {
+		t.Fatalf("expected Acquire within CPU limit to succeed, got (%+v, %v)", acq, err)
+	}
+	genRaw, err := os.ReadFile(filepath.Join(stateDir, "generated", "slot-cpu-ok", "devcontainer.json"))
+	if err != nil {
+		t.Fatalf("read generated devcontainer.json: %v", err)
+	}
+	if !stringsContain(string(genRaw), "--cpus=2.5") {
+		t.Fatalf("expected --cpus=2.5 in generated devcontainer.json: %s", string(genRaw))
+	}
+}
+
+func TestAcquireEnsuresWorkspaceAndDataVolumesBeforeUp(t *testing.T) {
+	ctx := context.Background()
+	stateDir := t.TempDir()
+	projectsRoot := t.TempDir()
+	projRoot := setupTestProject(t, projectsRoot, stateDir)
+
+	// Add compose file and dataVolumes to project config.
+	agentDir := filepath.Join(projRoot, ".devcontainer", "agent-devcontainer")
+	if err := os.WriteFile(filepath.Join(agentDir, "docker-compose.yml"), []byte("services:\n  app:\n    image: alpine:3.20\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(agentDir, "devcontainer.json"), []byte(`{
+  "dockerComposeFile": ["docker-compose.yml"],
+  "service": "app",
+  "customizations": {
+    "agentDevcontainer": {
+      "dataVolumes": ["pg-data", "redis-data"]
+    }
+  }
+}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var events []string
+	var evMu sync.Mutex
+	insp := &fakeInspector{
+		ensureVolFn: func(volumeName string) error {
+			evMu.Lock()
+			events = append(events, "ensure:"+volumeName)
+			evMu.Unlock()
+			return nil
+		},
+	}
+	dc := &fakeDevcontainer{}
+	dc.upStartedCh = make(chan struct{}, 1)
+
+	mgr := lease.New(lease.Dependencies{
+		StateDir:      stateDir,
+		ProjectMgr:    project.NewManager(projectsRoot, stateDir),
+		Gateway:       &fakeGateway{},
+		Devcontainer:  dc,
+		Auth:          auth.New(auth.Config{StateDir: stateDir, DockerExec: func(context.Context, []byte, string, ...string) (string, string, error) { return "", "", nil }}),
+		DockerInspect: insp,
+	})
+
+	acq, err := mgr.Acquire(ctx, contracts.AcquireRequest{
+		Project: projRoot,
+		Holder:  "vol-holder",
+		SlotID:  "slot-vol1",
+	})
+	if err != nil || acq.State != contracts.SlotStateActive {
+		t.Fatalf("Acquire failed: (%+v, %v)", acq, err)
+	}
+
+	insp.mu.Lock()
+	ensured := append([]ensuredVolumeCall(nil), insp.ensuredVols...)
+	insp.mu.Unlock()
+	if len(ensured) != 3 {
+		t.Fatalf("expected 3 EnsureVolume calls (workspace + 2 dataVolumes), got %+v", ensured)
+	}
+	if ensured[0].name != "ado-ws-slot-vol1" || ensured[0].labels["agent-devcontainer.slot"] != "slot-vol1" || ensured[0].labels["agent-devcontainer.role"] != "workspace" {
+		t.Fatalf("unexpected workspace EnsureVolume call: %+v", ensured[0])
+	}
+	if ensured[1].name != "pg-data" || ensured[1].labels["agent-devcontainer.slot"] != "slot-vol1" || ensured[1].labels["agent-devcontainer.role"] != "data" {
+		t.Fatalf("unexpected first dataVolume EnsureVolume call: %+v", ensured[1])
+	}
+	if ensured[2].name != "redis-data" || ensured[2].labels["agent-devcontainer.slot"] != "slot-vol1" || ensured[2].labels["agent-devcontainer.role"] != "data" {
+		t.Fatalf("unexpected second dataVolume EnsureVolume call: %+v", ensured[2])
+	}
+	if len(dc.upWS) != 1 || len(events) != 3 {
+		t.Fatalf("expected EnsureVolume calls before Up, events=%v upWS=%v", events, dc.upWS)
+	}
+
+	// EnsureVolume failure aborts Acquire cleanly without calling Up.
+	dcFail := &fakeDevcontainer{}
+	inspFail := &fakeInspector{
+		ensureVolFn: func(volumeName string) error {
+			return contracts.NewError(contracts.ErrInternal, "disk full creating "+volumeName)
+		},
+	}
+	mgrFail := lease.New(lease.Dependencies{
+		StateDir:      stateDir,
+		ProjectMgr:    project.NewManager(projectsRoot, stateDir),
+		Gateway:       &fakeGateway{},
+		Devcontainer:  dcFail,
+		Auth:          auth.New(auth.Config{StateDir: stateDir, DockerExec: func(context.Context, []byte, string, ...string) (string, string, error) { return "", "", nil }}),
+		DockerInspect: inspFail,
+	})
+	if _, err := mgrFail.Acquire(ctx, contracts.AcquireRequest{
+		Project: projRoot,
+		Holder:  "vol-holder",
+		SlotID:  "slot-vol-fail",
+	}); !contracts.IsCode(err, contracts.ErrInternal) {
+		t.Fatalf("expected ErrInternal on EnsureVolume failure, got %v", err)
+	}
+	if len(dcFail.upWS) != 0 {
+		t.Fatalf("expected Devcontainer.Up not called after EnsureVolume failure, got %v", dcFail.upWS)
 	}
 }

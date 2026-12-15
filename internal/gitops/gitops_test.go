@@ -423,3 +423,71 @@ func TestSetupSlotReposNonRootRemoteUserSigningKeyPath(t *testing.T) {
 		t.Fatalf("user.signingkey = %q, want %q", gotKey, wantKey)
 	}
 }
+
+func TestExecInSlotUsesRootWorkdirAndCloneScriptsCDRootBeforeRm(t *testing.T) {
+	ctx := context.Background()
+	_, hostRepo := setupBareAndClone(t)
+
+	subBare := filepath.Join(t.TempDir(), "sub-lib.git")
+	_ = os.MkdirAll(subBare, 0o755)
+	runHostGit(t, subBare, "init", "--bare", "-b", "main")
+	subSeed := filepath.Join(t.TempDir(), "sub-seed")
+	_ = os.MkdirAll(subSeed, 0o755)
+	runHostGit(t, subSeed, "init", "-b", "main")
+	_ = os.WriteFile(filepath.Join(subSeed, "a.txt"), []byte("ok\n"), 0o644)
+	runHostGit(t, subSeed, "add", "a.txt")
+	runHostGit(t, subSeed, "commit", "-m", "seed")
+	runHostGit(t, subSeed, "remote", "add", "origin", subBare)
+	runHostGit(t, subSeed, "push", "-u", "origin", "main")
+
+	sim := newSlotSim(t)
+	mgr := gitops.New(gitops.Config{DockerExec: sim.dockerExec})
+
+	if _, err := mgr.SetupSlotRepos(ctx, "slot-cwd", hostRepo, []contracts.AdditionalRepoSpec{
+		{RepoSlug: subBare, Name: "sub-lib", Mode: contracts.RepoModeRO},
+	}, ""); err != nil {
+		t.Fatalf("SetupSlotRepos failed: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = exec.Command("chmod", "-R", "u+w", filepath.Join(sim.root, "sub-lib")).Run()
+	})
+
+	var sawMainClone, sawSubClone bool
+	for _, argv := range sim.seenArgs {
+		if len(argv) < 2 || argv[0] != "docker" || argv[1] != "exec" {
+			continue
+		}
+		hasWorkdirRoot := false
+		var script string
+		for i := 2; i < len(argv); i++ {
+			if argv[i] == "-w" && i+1 < len(argv) && argv[i+1] == "/" {
+				hasWorkdirRoot = true
+			}
+			if argv[i] == "-c" && i+1 < len(argv) {
+				script = argv[i+1]
+			}
+		}
+		if !hasWorkdirRoot {
+			t.Fatalf("expected docker exec to include -w /, got %v", argv)
+		}
+		if strings.Contains(script, "git clone /tmp/.ado_main.bundle") {
+			sawMainClone = true
+			cdIdx := strings.Index(script, "cd /\n")
+			rmIdx := strings.Index(script, "rm -rf ")
+			if cdIdx < 0 || rmIdx < 0 || cdIdx > rmIdx {
+				t.Fatalf("main clone script must run cd / before rm -rf:\n%s", script)
+			}
+		}
+		if strings.Contains(script, "sub-lib") && strings.Contains(script, "git clone ") {
+			sawSubClone = true
+			cdIdx := strings.Index(script, "cd /\n")
+			rmIdx := strings.Index(script, "rm -rf ")
+			if cdIdx < 0 || rmIdx < 0 || cdIdx > rmIdx {
+				t.Fatalf("sub repo clone script must run cd / before rm -rf:\n%s", script)
+			}
+		}
+	}
+	if !sawMainClone || !sawSubClone {
+		t.Fatalf("expected both main and sub repo clone scripts, sawMain=%v sawSub=%v", sawMainClone, sawSubClone)
+	}
+}

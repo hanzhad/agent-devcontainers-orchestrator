@@ -5,7 +5,7 @@ import (
 	"time"
 )
 
-// IPC method identifiers served over /run/dev-engine/engine.sock.
+// IPC method identifiers served over /run/devcontainer-orchestrator/orchestrator.sock.
 const (
 	MethodAcquire            = "acquire"
 	MethodRelease            = "release"
@@ -33,7 +33,7 @@ const (
 	MethodOperatorCachePrune = "operator_cache_prune"
 )
 
-// IPCRequest is the wire envelope sent by dev-engine CLI and agent-mcp to the daemon.
+// IPCRequest is the wire envelope sent by devcontainer-orchestrator CLI and agent-mcp to the daemon.
 type IPCRequest struct {
 	Method    string          `json:"method"`
 	RequestID string          `json:"request_id,omitempty"`

@@ -65,7 +65,7 @@ func (v *Validator) ValidatePostRead(_ context.Context, merged *contracts.Devcon
 
 	if merged.InitializeCommand != nil {
 		addIssue(report, sourceLabel, 0, "initializeCommand",
-			"initializeCommand is forbidden because it runs on the dev-engine host",
+			"initializeCommand is forbidden because it runs on the devcontainer-orchestrator host",
 			"Move setup commands into onCreateCommand or postCreateCommand inside the slot.")
 	}
 	if merged.Privileged != nil && *merged.Privileged {
@@ -120,7 +120,7 @@ func (v *Validator) validateJSONCSource(src contracts.ConfigSource, report *cont
 	// Rule 1: initializeCommand is always forbidden.
 	if _, ok := rawMap["initializeCommand"]; ok {
 		addIssue(report, src.Path, lineFor("initializeCommand"), "initializeCommand",
-			"initializeCommand is forbidden because it executes on the dev-engine host",
+			"initializeCommand is forbidden because it executes on the devcontainer-orchestrator host",
 			"Move setup steps into onCreateCommand or postCreateCommand.")
 	}
 

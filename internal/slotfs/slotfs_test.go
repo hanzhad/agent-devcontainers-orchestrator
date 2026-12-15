@@ -406,7 +406,7 @@ func TestManagerExecute_MainAndLeaseStates(t *testing.T) {
 	}
 
 	mgr := New(Config{
-		EngineImage:     "dev-engine:test",
+		EngineImage:     "devcontainer-orchestrator:test",
 		DockerBin:       "docker",
 		ProjectsRoot:    projectsRoot,
 		ProjectResolver: pm,

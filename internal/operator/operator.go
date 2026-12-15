@@ -124,12 +124,14 @@ func (s *Service) PoolStatus(ctx context.Context, projectFilter string) (*contra
 
 	var ramTel contracts.RAMTelemetryV1
 	var execQueueDepth int
+	var poolCPULimit float64
 	if s.deps.RAM != nil {
 		var err error
 		ramTel, execQueueDepth, err = s.deps.RAM.Snapshot(ctx)
 		if err != nil {
 			return nil, err
 		}
+		poolCPULimit = s.deps.RAM.PoolCPULimit()
 	}
 
 	var cacheTel contracts.CacheTelemetryV1
@@ -260,6 +262,7 @@ func (s *Service) PoolStatus(ctx context.Context, projectFilter string) (*contra
 		Paused:                paused,
 		IdleLimitSec:          s.deps.IdleLimitSec,
 		EphemeralIdleLimitSec: s.deps.EphemeralIdleLimitSec,
+		PoolCPULimit:          poolCPULimit,
 		RAM:                   ramTel,
 		ExecQueueDepth:        execQueueDepth,
 		Caches:                cacheTel,

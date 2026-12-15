@@ -96,11 +96,11 @@ func main() {
 	roFlag := flag.Bool("ro", false, "expose only read-only inspection and diagnostic tools")
 	rwFlag := flag.Bool("rw", true, "expose read-write orchestration tools (default)")
 	holderPrefixFlag := flag.String("holder-prefix", "", "enforce hierarchical holder ownership prefix")
-	defaultSock := os.Getenv("ENGINE_SOCKET")
+	defaultSock := os.Getenv("DEVCONTAINER_ORCHESTRATOR_SOCKET")
 	if defaultSock == "" {
 		defaultSock = operator.DefaultSocketPath
 	}
-	socketFlag := flag.String("socket", defaultSock, "path to dev-engine Unix domain socket")
+	socketFlag := flag.String("socket", defaultSock, "path to devcontainer-orchestrator Unix domain socket")
 	flag.Parse()
 
 	readOnly := *roFlag

@@ -12,7 +12,7 @@ import (
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/contracts"
 )
 
-const DefaultSocketPath = "/run/dev-engine/engine.sock"
+const DefaultSocketPath = "/run/devcontainer-orchestrator/orchestrator.sock"
 
 // IPCClient implements contracts.EngineClient over the daemon Unix domain socket.
 type IPCClient struct {
@@ -45,8 +45,8 @@ func (c *IPCClient) Call(ctx context.Context, method string, req any, resp any) 
 	var dialer net.Dialer
 	conn, err := dialer.DialContext(ctx, "unix", c.socketPath)
 	if err != nil {
-		return contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("connect to dev-engine daemon at %s", c.socketPath), err).
-			WithHint("Ensure dev-engine daemon is running and /run/dev-engine/engine.sock is accessible.")
+		return contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("connect to devcontainer-orchestrator daemon at %s", c.socketPath), err).
+			WithHint("Ensure devcontainer-orchestrator daemon is running and /run/devcontainer-orchestrator/orchestrator.sock is accessible.")
 	}
 	defer conn.Close()
 

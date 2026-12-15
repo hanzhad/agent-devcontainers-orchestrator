@@ -27,7 +27,7 @@ func (s *stringListFlag) Set(val string) error {
 }
 
 func defaultSocket() string {
-	if v := strings.TrimSpace(os.Getenv("ENGINE_SOCKET")); v != "" {
+	if v := strings.TrimSpace(os.Getenv("DEVCONTAINER_ORCHESTRATOR_SOCKET")); v != "" {
 		return v
 	}
 	return operator.DefaultSocketPath
@@ -327,7 +327,7 @@ func cliRelease(ctx context.Context, args []string, getClient func(string) contr
 		return 1, err
 	}
 	if fsFlags.NArg() < 1 || strings.TrimSpace(*holder) == "" {
-		return 1, contracts.NewError(contracts.ErrInvalidArgument, "usage: dev-engine release <slot_id> --holder <id> [--discard]")
+		return 1, contracts.NewError(contracts.ErrInvalidArgument, "usage: devcontainer-orchestrator release <slot_id> --holder <id> [--discard]")
 	}
 	var resp contracts.ReleaseResponse
 	if err := getClient(*socket).Call(ctx, contracts.MethodRelease, contracts.ReleaseRequest{
@@ -350,7 +350,7 @@ func cliPark(ctx context.Context, args []string, getClient func(string) contract
 		return 1, err
 	}
 	if fsFlags.NArg() < 1 || strings.TrimSpace(*holder) == "" {
-		return 1, contracts.NewError(contracts.ErrInvalidArgument, "usage: dev-engine park <slot_id> --holder <id> [--reason <text>]")
+		return 1, contracts.NewError(contracts.ErrInvalidArgument, "usage: devcontainer-orchestrator park <slot_id> --holder <id> [--reason <text>]")
 	}
 	var resp contracts.ParkResponse
 	if err := getClient(*socket).Call(ctx, contracts.MethodPark, contracts.ParkRequest{
@@ -378,7 +378,7 @@ func cliResume(ctx context.Context, args []string, getClient func(string) contra
 		return 1, err
 	}
 	if fsFlags.NArg() < 1 || strings.TrimSpace(*holder) == "" {
-		return 1, contracts.NewError(contracts.ErrInvalidArgument, "usage: dev-engine resume <target> [--project <path>] --holder <id>")
+		return 1, contracts.NewError(contracts.ErrInvalidArgument, "usage: devcontainer-orchestrator resume <target> [--project <path>] --holder <id>")
 	}
 	var resp contracts.ResumeResponse
 	if err := getClient(*socket).Call(ctx, contracts.MethodResume, contracts.ResumeRequest{
@@ -420,7 +420,7 @@ func cliExec(ctx context.Context, args []string, getClient func(string) contract
 		return 1, err
 	}
 	if fsFlags.NArg() < 1 || strings.TrimSpace(*leaseToken) == "" {
-		return 1, contracts.NewError(contracts.ErrInvalidArgument, "usage: dev-engine exec <slot_id> --lease-token <tok> -- <cmd...>")
+		return 1, contracts.NewError(contracts.ErrInvalidArgument, "usage: devcontainer-orchestrator exec <slot_id> --lease-token <tok> -- <cmd...>")
 	}
 	slotID := fsFlags.Arg(0)
 	if len(cmdArgs) == 0 && fsFlags.NArg() > 1 {
@@ -461,7 +461,7 @@ func cliExec(ctx context.Context, args []string, getClient func(string) contract
 
 func cliFS(ctx context.Context, args []string, getClient func(string) contracts.EngineClient, stdin io.Reader, stdout io.Writer) (int, error) {
 	if len(args) < 2 {
-		return 1, contracts.NewError(contracts.ErrInvalidArgument, "usage: dev-engine fs <read|grep|glob|diff|write|edit|put|get> <slot_id|@main> [--project <path>] --stdin-json")
+		return 1, contracts.NewError(contracts.ErrInvalidArgument, "usage: devcontainer-orchestrator fs <read|grep|glob|diff|write|edit|put|get> <slot_id|@main> [--project <path>] --stdin-json")
 	}
 	op := contracts.FSOperation(args[0])
 	target := args[1]
@@ -695,7 +695,7 @@ func cliOperator(ctx context.Context, args []string, getClient func(string) cont
 
 	case "cache":
 		if len(rest) == 0 || rest[0] != "prune" {
-			return 1, contracts.NewError(contracts.ErrInvalidArgument, "usage: dev-engine operator cache prune [--wait] [--json]")
+			return 1, contracts.NewError(contracts.ErrInvalidArgument, "usage: devcontainer-orchestrator operator cache prune [--wait] [--json]")
 		}
 		fsFlags := newFlagSet("operator cache prune")
 		socket := fsFlags.String("socket", defaultSocket(), "daemon socket path")
@@ -766,7 +766,7 @@ func cliRescue(ctx context.Context, args []string, getClient func(string) contra
 			return 1, err
 		}
 		if fsFlags.NArg() < 1 || strings.TrimSpace(*note) == "" {
-			return 1, contracts.NewError(contracts.ErrInvalidArgument, "usage: dev-engine rescue annotate <archive_id> --note <text>")
+			return 1, contracts.NewError(contracts.ErrInvalidArgument, "usage: devcontainer-orchestrator rescue annotate <archive_id> --note <text>")
 		}
 		var resp contracts.RescueMetadata
 		if err := getClient(*socket).Call(ctx, contracts.MethodRescueAnnotate, contracts.RescueAnnotateRequest{

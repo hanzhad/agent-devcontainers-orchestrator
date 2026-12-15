@@ -30,6 +30,8 @@ type ProjectManager interface {
 type RAMScheduler interface {
 	EnsurePoolCgroup(ctx context.Context) error
 	ValidateSlotPeak(peakBytes int64) error
+	ValidateSlotCPU(cpus float64) error
+	PoolCPULimit() float64
 	AdmitExec(ctx context.Context, slotID string, peakBytes int64) (release func(), err error)
 	Snapshot(ctx context.Context) (RAMTelemetryV1, int, error)
 }
@@ -114,7 +116,7 @@ type OperatorService interface {
 	PruneCaches(ctx context.Context, wait bool) (*CachePruneResponseV1, error)
 }
 
-// EngineClient is the client-side IPC contract used by dev-engine CLI and agent-mcp over Unix socket.
+// EngineClient is the client-side IPC contract used by devcontainer-orchestrator CLI and agent-mcp over Unix socket.
 type EngineClient interface {
 	Call(ctx context.Context, method string, req any, resp any) error
 	CallStream(ctx context.Context, method string, req any, stdout io.Writer, stderr io.Writer) error

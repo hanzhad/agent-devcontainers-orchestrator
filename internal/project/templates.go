@@ -77,11 +77,11 @@ Supported `+"`FORGE_AUTH`"+` modes:
 Configure a receiver for this project (`+"`%s`"+` or `+"`%s`"+`):
 
 - Local Docker:
-  `+"`pin-vault add %s --receiver \"docker exec -i dev-engine dev-engine auth-unlock --project %s\"`"+`
+  `+"`pin-vault add %s --receiver \"docker exec -i devcontainer-orchestrator devcontainer-orchestrator auth-unlock --project %s\"`"+`
 - Windows WSL:
-  `+"`pin-vault add %s --receiver \"wsl.exe -e docker exec -i dev-engine dev-engine auth-unlock --project %s\"`"+`
+  `+"`pin-vault add %s --receiver \"wsl.exe -e docker exec -i devcontainer-orchestrator devcontainer-orchestrator auth-unlock --project %s\"`"+`
 - Remote VPS:
-  `+"`pin-vault add %s --receiver \"ssh -T user@<vps-ip> docker exec -i dev-engine dev-engine auth-unlock --project %s\"`"+`
+  `+"`pin-vault add %s --receiver \"ssh -T user@<vps-ip> docker exec -i devcontainer-orchestrator devcontainer-orchestrator auth-unlock --project %s\"`"+`
 
 Unlock after host reboot by running `+"`pin-vault unlock`"+`.
 

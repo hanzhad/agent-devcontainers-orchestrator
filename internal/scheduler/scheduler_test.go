@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -255,5 +256,105 @@ Cached:          4000000 kB
 	}
 	if info.UsedBytes() != (16384000-6000000)*1024 {
 		t.Fatalf("unexpected UsedBytes: %d", info.UsedBytes())
+	}
+}
+
+func TestParseCPULimitAndValidateSlotCPU(t *testing.T) {
+	if v, err := ParseCPULimit(""); err != nil || v != 0 {
+		t.Fatalf("expected (0, nil) for empty string, got (%v, %v)", v, err)
+	}
+	if v, err := ParseCPULimit("  2.5 "); err != nil || v != 2.5 {
+		t.Fatalf("expected (2.5, nil), got (%v, %v)", v, err)
+	}
+	if v, err := ParseCPULimit("0.01"); err != nil || v != 0.01 {
+		t.Fatalf("expected (0.01, nil), got (%v, %v)", v, err)
+	}
+	for _, bad := range []string{"abc", "0", "-1", "0.005", "1e14", "1000001", "NaN", "Inf", "-Inf"} {
+		if _, err := ParseCPULimit(bad); err == nil {
+			t.Fatalf("expected ParseCPULimit(%q) to fail", bad)
+		}
+	}
+
+	s := New(Config{
+		PoolLimitBytes: 10000,
+		PoolCPULimit:   4.0,
+		CgroupRoot:     t.TempDir(),
+	})
+	if s.PoolCPULimit() != 4.0 {
+		t.Fatalf("expected PoolCPULimit=4.0, got %v", s.PoolCPULimit())
+	}
+	if err := s.ValidateSlotCPU(0); err != nil {
+		t.Fatalf("expected 0 CPUs to pass, got %v", err)
+	}
+	if err := s.ValidateSlotCPU(4.0); err != nil {
+		t.Fatalf("expected exact pool CPU limit to pass, got %v", err)
+	}
+	err := s.ValidateSlotCPU(4.1)
+	if !contracts.IsCode(err, contracts.ErrSlotExceedsPoolCPU) {
+		t.Fatalf("expected %s, got %v", contracts.ErrSlotExceedsPoolCPU, err)
+	}
+	if ee, ok := contracts.AsEngineError(err); !ok || !strings.Contains(ee.Hint, "POOL_CPU_LIMIT") {
+		t.Fatalf("expected POOL_CPU_LIMIT hint, got %+v", ee)
+	}
+	for _, badVal := range []float64{-1, math.NaN(), math.Inf(1)} {
+		if err := s.ValidateSlotCPU(badVal); !contracts.IsCode(err, contracts.ErrInvalidArgument) {
+			t.Fatalf("expected ErrInvalidArgument for %v, got %v", badVal, err)
+		}
+	}
+
+	sUnlimited := New(Config{PoolLimitBytes: 10000, CgroupRoot: t.TempDir()})
+	if err := sUnlimited.ValidateSlotCPU(128); err != nil {
+		t.Fatalf("expected unlimited PoolCPULimit=0 to allow 128 CPUs, got %v", err)
+	}
+}
+
+func TestEnsurePoolCgroupWritesCPUMax(t *testing.T) {
+	cgDir := filepath.Join(t.TempDir(), "pool-cpu")
+	s := New(Config{
+		PoolLimitBytes:  10000,
+		PoolCPULimit:    2.5,
+		MemoryHighRatio: 0.85,
+		CgroupRoot:      cgDir,
+	})
+	if err := s.EnsurePoolCgroup(context.Background()); err != nil {
+		t.Fatalf("EnsurePoolCgroup failed: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(cgDir, "cpu.max"))
+	if err != nil {
+		t.Fatalf("read cpu.max: %v", err)
+	}
+	if strings.TrimSpace(string(got)) != "250000 100000" {
+		t.Fatalf("expected cpu.max='250000 100000', got %q", string(got))
+	}
+
+	cgDirFrac := filepath.Join(t.TempDir(), "pool-cpu-frac")
+	sFrac := New(Config{
+		PoolLimitBytes:  10000,
+		PoolCPULimit:    0.29,
+		MemoryHighRatio: 0.85,
+		CgroupRoot:      cgDirFrac,
+	})
+	if err := sFrac.EnsurePoolCgroup(context.Background()); err != nil {
+		t.Fatalf("EnsurePoolCgroup 0.29 failed: %v", err)
+	}
+	gotFrac, err := os.ReadFile(filepath.Join(cgDirFrac, "cpu.max"))
+	if err != nil {
+		t.Fatalf("read cpu.max (0.29): %v", err)
+	}
+	if strings.TrimSpace(string(gotFrac)) != "29000 100000" {
+		t.Fatalf("expected cpu.max='29000 100000', got %q", string(gotFrac))
+	}
+
+	cgDirUnlim := filepath.Join(t.TempDir(), "pool-nocpu")
+	sUnlim := New(Config{
+		PoolLimitBytes:  10000,
+		MemoryHighRatio: 0.85,
+		CgroupRoot:      cgDirUnlim,
+	})
+	if err := sUnlim.EnsurePoolCgroup(context.Background()); err != nil {
+		t.Fatalf("EnsurePoolCgroup unlimited failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(cgDirUnlim, "cpu.max")); !os.IsNotExist(err) {
+		t.Fatalf("expected cpu.max not to be written when PoolCPULimit==0, err=%v", err)
 	}
 }

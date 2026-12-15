@@ -72,12 +72,12 @@ func (a leaseStoreAdapter) CleanersStatus() contracts.CleanersTelemetryV1 {
 	return a.mgr.CleanerTelemetry()
 }
 
-func loadDaemonRuntimeConfig() daemonRuntimeConfig {
+func loadDaemonRuntimeConfig() (*daemonRuntimeConfig, error) {
 	cfg := daemonRuntimeConfig{
 		ProjectsRoot:          envOrDefault("PROJECTS_ROOT", "/projects"),
 		StateDir:              envOrDefault("STATE_DIR", "/state"),
-		SocketPath:            envOrDefault("ENGINE_SOCKET", operator.DefaultSocketPath),
-		EngineImage:           envOrDefault("ENGINE_IMAGE", "dev-engine:local"),
+		SocketPath:            envOrDefault("DEVCONTAINER_ORCHESTRATOR_SOCKET", operator.DefaultSocketPath),
+		EngineImage:           envOrDefault("DEVCONTAINER_ORCHESTRATOR_IMAGE", "devcontainer-orchestrator:local"),
 		DockerBin:             envOrDefault("DOCKER_BIN", "docker"),
 		ExternalNet:           envOrDefault("GATEWAY_EXTERNAL_NET", "bridge"),
 		CgroupParent:          strings.TrimSpace(os.Getenv("POOL_CGROUP_PARENT")),
@@ -91,7 +91,14 @@ func loadDaemonRuntimeConfig() daemonRuntimeConfig {
 			cfg.PoolRAMLimitBytes = b
 		}
 	}
-	return cfg
+	if rawCPU := strings.TrimSpace(os.Getenv("POOL_CPU_LIMIT")); rawCPU != "" {
+		cpus, err := scheduler.ParseCPULimit(rawCPU)
+		if err != nil {
+			return nil, contracts.WrapError(contracts.ErrInvalidArgument, "invalid POOL_CPU_LIMIT", err)
+		}
+		cfg.PoolCPULimit = cpus
+	}
+	return &cfg, nil
 }
 
 func buildDaemonHandlers(cfg daemonRuntimeConfig) (*DaemonHandlers, error) {
@@ -101,6 +108,7 @@ func buildDaemonHandlers(cfg daemonRuntimeConfig) (*DaemonHandlers, error) {
 
 	ramSched := scheduler.New(scheduler.Config{
 		PoolLimitBytes: cfg.PoolRAMLimitBytes,
+		PoolCPULimit:   cfg.PoolCPULimit,
 	})
 	if err := ramSched.EnsurePoolCgroup(context.Background()); err != nil {
 		_, _ = os.Stderr.WriteString("daemon warning: EnsurePoolCgroup: " + err.Error() + "\n")

@@ -270,3 +270,102 @@ func TestSanitizeComposeYAMLStripsUserNetworks(t *testing.T) {
 		t.Fatalf("expected user networks to be stripped from sanitized compose:\n%s", string(sanitized))
 	}
 }
+func TestHostRequirementsCPUsValidationAndPropagation(t *testing.T) {
+	loader := NewLoader()
+
+	// Invalid or non-positive hostRequirements.cpus must return ERR_CONFIG_VALIDATION with key hostRequirements.cpus.
+	for _, tc := range []struct {
+		name string
+		json string
+	}{
+		{"zero", `{"image":"alpine:3.20","hostRequirements":{"cpus":0}}`},
+		{"negative", `{"image":"alpine:3.20","hostRequirements":{"cpus":-1.5}}`},
+		{"string", `{"image":"alpine:3.20","hostRequirements":{"cpus":"two"}}`},
+		{"bool", `{"image":"alpine:3.20","hostRequirements":{"cpus":true}}`},
+	} {
+		t.Run("invalid_"+tc.name, func(t *testing.T) {
+			_, err := loader.Discover(context.Background(), "", tc.json)
+			if !contracts.IsCode(err, contracts.ErrConfigValidation) {
+				t.Fatalf("expected ERR_CONFIG_VALIDATION for %s, got %v", tc.name, err)
+			}
+			ee, ok := contracts.AsEngineError(err)
+			if !ok || ee.Key != "hostRequirements.cpus" {
+				t.Fatalf("expected key hostRequirements.cpus, got %+v", ee)
+			}
+		})
+	}
+
+	// Valid hostRequirements.cpus propagates to both non-compose --cpus= and compose cpus:.
+	discInline, err := loader.Discover(context.Background(), "", `{"image":"alpine:3.20","hostRequirements":{"cpus":2.5,"memory":"2gb"}}`)
+	if err != nil {
+		t.Fatalf("Discover inline failed: %v", err)
+	}
+	if discInline.Merged.HostRequirements.CPUs != 2.5 {
+		t.Fatalf("expected CPUs=2.5, got %v", discInline.Merged.HostRequirements.CPUs)
+	}
+	planInline, err := loader.GenerateSlotConfig(context.Background(), discInline, contracts.ComposeGenOptions{
+		SlotID:      "slot-cpu-inline",
+		StateDir:    t.TempDir(),
+		CPUs:        discInline.Merged.HostRequirements.CPUs,
+		MemoryBytes: discInline.Merged.HostRequirements.MemoryBytes,
+	})
+	if err != nil {
+		t.Fatalf("GenerateSlotConfig inline failed: %v", err)
+	}
+	dcBytes, err := os.ReadFile(planInline.DevcontainerJSONPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dcMap map[string]any
+	if err := json.Unmarshal(dcBytes, &dcMap); err != nil {
+		t.Fatal(err)
+	}
+	runArgs := dcMap["runArgs"].([]any)
+	foundCPU := false
+	for _, a := range runArgs {
+		if a == "--cpus=2.5" {
+			foundCPU = true
+			break
+		}
+	}
+	if !foundCPU {
+		t.Fatalf("expected --cpus=2.5 in runArgs, got %v", runArgs)
+	}
+
+	// Compose propagation.
+	tmp := t.TempDir()
+	agentDir := filepath.Join(tmp, ".devcontainer", "agent-devcontainer")
+	if err := os.MkdirAll(agentDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(agentDir, "docker-compose.yml"), []byte("services:\n  app:\n    image: alpine:3.20\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(agentDir, "devcontainer.json"), []byte(`{"dockerComposeFile":["docker-compose.yml"],"service":"app","hostRequirements":{"cpus":1.5}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	discCompose, err := loader.Discover(context.Background(), tmp, "")
+	if err != nil {
+		t.Fatalf("Discover compose failed: %v", err)
+	}
+	planCompose, err := loader.GenerateSlotConfig(context.Background(), discCompose, contracts.ComposeGenOptions{
+		SlotID:   "slot-cpu-compose",
+		StateDir: t.TempDir(),
+		CPUs:     discCompose.Merged.HostRequirements.CPUs,
+	})
+	if err != nil {
+		t.Fatalf("GenerateSlotConfig compose failed: %v", err)
+	}
+	ovBytes, err := os.ReadFile(planCompose.OverrideComposeFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ovDoc map[string]any
+	if err := yaml.Unmarshal(ovBytes, &ovDoc); err != nil {
+		t.Fatal(err)
+	}
+	appSvc := ovDoc["services"].(map[string]any)["app"].(map[string]any)
+	if appSvc["cpus"] != 1.5 {
+		t.Fatalf("expected cpus=1.5 in override compose, got %#v", appSvc["cpus"])
+	}
+}

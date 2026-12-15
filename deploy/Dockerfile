@@ -7,7 +7,7 @@ COPY go.mod go.sum ./
 RUN go mod download
 
 COPY . .
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/dev-engine ./cmd/dev-engine \
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/devcontainer-orchestrator ./cmd/devcontainer-orchestrator \
  && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/agent-mcp ./cmd/agent-mcp
 
 FROM node:24-bookworm-slim AS runtime
@@ -35,15 +35,15 @@ RUN apt-get update \
 RUN npm install -g "@devcontainers/cli@${DEVCONTAINERS_CLI_VERSION}" --ignore-scripts \
  && npm cache clean --force
 
-COPY --from=builder /out/dev-engine /usr/local/bin/dev-engine
+COPY --from=builder /out/devcontainer-orchestrator /usr/local/bin/devcontainer-orchestrator
 COPY --from=builder /out/agent-mcp /usr/local/bin/agent-mcp
 
-RUN mkdir -p /projects /state /run/dev-engine \
- && chmod 0700 /run/dev-engine
+RUN mkdir -p /projects /state /run/devcontainer-orchestrator \
+ && chmod 0700 /run/devcontainer-orchestrator
 
 ENV PROJECTS_ROOT=/projects \
     STATE_DIR=/state \
-    ENGINE_SOCKET=/run/dev-engine/engine.sock
+    DEVCONTAINER_ORCHESTRATOR_SOCKET=/run/devcontainer-orchestrator/orchestrator.sock
 
-ENTRYPOINT ["/usr/local/bin/dev-engine"]
+ENTRYPOINT ["/usr/local/bin/devcontainer-orchestrator"]
 CMD ["daemon"]

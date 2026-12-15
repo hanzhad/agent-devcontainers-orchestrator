@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	defaultEngineImage   = "dev-engine:local"
+	defaultEngineImage   = "devcontainer-orchestrator:local"
 	defaultDockerBin     = "docker"
 	defaultCacheMaxGB    = 10.0
 	defaultBuildKitMaxGB = 20.0
@@ -248,7 +248,7 @@ func (m *Manager) executePrune(ctx context.Context) (int64, error) {
 			"run", "--rm", "--network", "none",
 			"-v", fmt.Sprintf("%s:/cache", vol),
 			m.cfg.EngineImage,
-			"dev-engine", "cache-prune-helper",
+			"devcontainer-orchestrator", "cache-prune-helper",
 			"--dir", "/cache",
 			"--limit-bytes", strconv.FormatInt(cacheLimitBytes, 10),
 		)

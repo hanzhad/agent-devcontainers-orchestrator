@@ -10,6 +10,7 @@ type ErrorCode string
 
 const (
 	ErrSlotExceedsPoolRAM ErrorCode = "ERR_SLOT_EXCEEDS_POOL_RAM"
+	ErrSlotExceedsPoolCPU ErrorCode = "ERR_SLOT_EXCEEDS_POOL_CPU"
 	ErrConfigValidation   ErrorCode = "ERR_CONFIG_VALIDATION"
 	ErrPaused             ErrorCode = "ERR_PAUSED"
 	ErrQuotaExceeded      ErrorCode = "ERR_QUOTA_EXCEEDED"

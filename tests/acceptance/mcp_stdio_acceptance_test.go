@@ -121,18 +121,18 @@ func (p *mcpClientProc) callTool(t *testing.T, id int, name string, args map[str
 	return text, isErr
 }
 
-func setupShims(t *testing.T, devEngineBin, volsDir string) string {
+func setupShims(t *testing.T, orchestratorBin, volsDir string) string {
 	t.Helper()
 	shimDir := t.TempDir()
 
-	// Fake docker shim: executes real dev-engine slotfs-helper for slotfs operations and
+	// Fake docker shim: executes real devcontainer-orchestrator slotfs-helper for slotfs operations and
 	// stubs network/gateway/ps calls so real daemon + agent-mcp run cleanly without docker.sock.
 	dockerShim := fmt.Sprintf(`#!/usr/bin/env python3
 import json, os, subprocess, sys
 
 args = sys.argv[1:]
 vols_dir = %q
-dev_engine = %q
+orchestrator = %q
 
 if not args:
     sys.exit(0)
@@ -162,14 +162,14 @@ if cmd == "run":
         raw = sys.stdin.read()
         data = json.loads(raw)
         data["root"] = mapped
-        p = subprocess.run([dev_engine, "slotfs-helper", "--root", mapped],
+        p = subprocess.run([orchestrator, "slotfs-helper", "--root", mapped],
                            input=json.dumps(data), text=True, capture_output=True)
         sys.stdout.write(p.stdout)
         sys.stderr.write(p.stderr)
         sys.exit(p.returncode)
     sys.exit(0)
 sys.exit(0)
-`, volsDir, devEngineBin)
+`, volsDir, orchestratorBin)
 
 	devcontainerShim := `#!/usr/bin/env python3
 import json, sys
@@ -210,25 +210,25 @@ func TestAgentMCP_StdioPipes_RO_RW_HolderPrefix_Main_CAS(t *testing.T) {
 	}
 
 	root := repoRootDir(t)
-	devEngineBin, agentMCPBin := buildBinaries(t, root)
+	orchestratorBin, agentMCPBin := buildBinaries(t, root)
 
 	base := t.TempDir()
 	projectsRoot := filepath.Join(base, "projects")
 	stateDir := filepath.Join(base, "state")
 	volsDir := filepath.Join(base, "vols")
-	sockPath := filepath.Join(base, "run", "engine.sock")
+	sockPath := filepath.Join(base, "run", "orchestrator.sock")
 	for _, d := range []string{projectsRoot, stateDir, volsDir} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	shimDir := setupShims(t, devEngineBin, volsDir)
+	shimDir := setupShims(t, orchestratorBin, volsDir)
 	extraEnv := []string{
 		"PATH=" + shimDir + ":" + os.Getenv("PATH"),
 		"DOCKER_BIN=" + filepath.Join(shimDir, "docker"),
 	}
-	startDaemonProcess(t, devEngineBin, projectsRoot, stateDir, sockPath, extraEnv)
+	startDaemonProcess(t, orchestratorBin, projectsRoot, stateDir, sockPath, extraEnv)
 
 	// Create a project in PROJECTS_ROOT for @main read-only inspection
 	projDir := filepath.Join(projectsRoot, "demo-proj")

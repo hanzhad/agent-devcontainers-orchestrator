@@ -23,8 +23,8 @@ func main() {
 	defer stop()
 
 	args := os.Args[1:]
-	// Support container ENTRYPOINT ["/usr/local/bin/dev-engine"] when callers pass "dev-engine <subcmd> ...".
-	if len(args) > 0 && args[0] == "dev-engine" {
+	// Support container ENTRYPOINT ["/usr/local/bin/devcontainer-orchestrator"] when callers pass "devcontainer-orchestrator <subcmd> ...".
+	if len(args) > 0 && args[0] == "devcontainer-orchestrator" {
 		args = args[1:]
 	}
 	if len(args) == 0 {
@@ -123,10 +123,10 @@ func runCachePruneHelper(args []string) error {
 }
 
 func printUsage() {
-	fmt.Fprintln(os.Stderr, `Usage: dev-engine <command> [flags]
+	fmt.Fprintln(os.Stderr, `Usage: devcontainer-orchestrator <command> [flags]
 
 Daemon & Helpers:
-  daemon               Run PID 1 orchestrator daemon on /run/dev-engine/engine.sock
+  daemon               Run PID 1 orchestrator daemon on /run/devcontainer-orchestrator/orchestrator.sock
   gateway              Run per-slot SSRF-safe HTTP/CONNECT proxy sidecar
   slotfs-helper        Run isolated helper-container file operations
   cache-prune-helper   Run isolated helper-container LRU cache pruner

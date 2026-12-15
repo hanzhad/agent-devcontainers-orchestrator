@@ -46,6 +46,7 @@ type ContainerInspector interface {
 	ListLabeledResources(ctx context.Context) (containers []LabeledContainer, networks []string, err error)
 	RemoveContainer(ctx context.Context, containerID string) error
 	RemoveNetwork(ctx context.Context, networkName string) error
+	EnsureVolume(ctx context.Context, volumeName string, labels map[string]string) error
 	RemoveVolume(ctx context.Context, volumeName string) error
 }
 
@@ -349,16 +350,31 @@ func (m *Manager) Acquire(ctx context.Context, req contracts.AcquireRequest) (*c
 	var forwardPorts []contracts.PortSpec
 	var remoteUser string
 	peakBytes := defaultSlotMemoryBytes
+	var slotCPUs float64
 
 	if mergedCfg != nil {
-		if mergedCfg.HostRequirements != nil && mergedCfg.HostRequirements.MemoryBytes != 0 {
-			peakBytes = mergedCfg.HostRequirements.MemoryBytes
+		if mergedCfg.HostRequirements != nil {
+			if mergedCfg.HostRequirements.MemoryBytes != 0 {
+				peakBytes = mergedCfg.HostRequirements.MemoryBytes
+			}
+			if mergedCfg.HostRequirements.CPUs > 0 {
+				slotCPUs = mergedCfg.HostRequirements.CPUs
+			}
 		}
 		forwardPorts = mergedCfg.ForwardPorts
 		remoteUser = mergedCfg.RemoteUser
 		if mergedCfg.Customizations != nil && mergedCfg.Customizations.AgentDevcontainer != nil {
 			baseDomains = mergedCfg.Customizations.AgentDevcontainer.FirewallExtraDomains
 			dataVolumes = mergedCfg.Customizations.AgentDevcontainer.DataVolumes
+		}
+	}
+
+	if m.deps.Scheduler != nil {
+		if err := m.deps.Scheduler.ValidateSlotPeak(peakBytes); err != nil {
+			return nil, err
+		}
+		if err := m.deps.Scheduler.ValidateSlotCPU(slotCPUs); err != nil {
+			return nil, err
 		}
 	}
 
@@ -438,6 +454,27 @@ func (m *Manager) Acquire(ctx context.Context, req contracts.AcquireRequest) (*c
 		}
 	}
 
+	if m.deps.DockerInspect != nil {
+		if rec.WorkspaceVolume != "" {
+			if err := m.deps.DockerInspect.EnsureVolume(ctx, rec.WorkspaceVolume, map[string]string{
+				"agent-devcontainer.slot": slotID,
+				"agent-devcontainer.role": "workspace",
+			}); err != nil {
+				return abortCreating(err)
+			}
+		}
+		for _, dv := range dataVolumes {
+			if dv != "" {
+				if err := m.deps.DockerInspect.EnsureVolume(ctx, dv, map[string]string{
+					"agent-devcontainer.slot": slotID,
+					"agent-devcontainer.role": "data",
+				}); err != nil {
+					return abortCreating(err)
+				}
+			}
+		}
+	}
+
 	var plan *contracts.SanitizedComposePlan
 	if m.deps.ConfigLoader != nil && discovered != nil && m.deps.StateDir != "" {
 		var err error
@@ -449,6 +486,7 @@ func (m *Manager) Acquire(ctx context.Context, req contracts.AcquireRequest) (*c
 			NetworkName:     rec.NetworkName,
 			GatewayHost:     "gateway-" + slotID,
 			GatewayPort:     3128,
+			CPUs:            slotCPUs,
 			MemoryBytes:     peakBytes,
 			CgroupParent:    effectiveCgroupParent(m.deps.CgroupParent),
 			DataVolumes:     dataVolumes,
@@ -2101,6 +2139,34 @@ func (d *dockerCLIInspector) RemoveNetwork(ctx context.Context, networkName stri
 		return err
 	}
 	return exec.CommandContext(ctx, "docker", "network", "rm", networkName).Run()
+}
+
+func (d *dockerCLIInspector) EnsureVolume(ctx context.Context, volumeName string, labels map[string]string) error {
+	if strings.TrimSpace(volumeName) == "" {
+		return contracts.NewError(contracts.ErrInvalidArgument, "volumeName is required")
+	}
+	if _, err := exec.LookPath("docker"); err != nil {
+		if errors.Is(err, exec.ErrNotFound) {
+			return nil
+		}
+		return err
+	}
+	args := []string{"volume", "create"}
+	if len(labels) > 0 {
+		keys := make([]string, 0, len(labels))
+		for k := range labels {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			args = append(args, "--label", fmt.Sprintf("%s=%s", k, labels[k]))
+		}
+	}
+	args = append(args, volumeName)
+	if out, err := exec.CommandContext(ctx, "docker", args...).CombinedOutput(); err != nil {
+		return contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("create docker volume %q (%s)", volumeName, strings.TrimSpace(string(out))), err)
+	}
+	return nil
 }
 
 func (d *dockerCLIInspector) RemoveVolume(ctx context.Context, volumeName string) error {

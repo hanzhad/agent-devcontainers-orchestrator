@@ -8,7 +8,7 @@ This report audits `agent-devcontainers-orchestrator` against `business_requirem
 - `README.md` and `docs/ARCHITECTURE.md`
 - `internal/contracts`, `internal/config`, `internal/validator`, `internal/project`
 - `internal/scheduler`, `internal/cache`, `internal/gateway`, `internal/devcontainer`
-- `internal/lease`, `cmd/dev-engine`, and `tests/acceptance`
+- `internal/lease`, `cmd/devcontainer-orchestrator`, and `tests/acceptance`
 
 All five Shard 1 findings and all Gate 2 regression bugs (`BUG-1` through `BUG-5`) are verified fixed.
 
@@ -23,9 +23,9 @@ All five Shard 1 findings and all Gate 2 regression bugs (`BUG-1` through `BUG-5
 | Sec 2 | Multi-repo `read` -> `ro` and `write` -> `rw` mapping under `/workspaces/*` | `internal/config/loader.go` (`extractAdditionalRepos`), `internal/contracts` | **PASS** |
 | Sec 3 | Three-layer RAM scheduler: Layer 1 idle overcommit | `internal/scheduler/scheduler.go`, `internal/lease/lease.go` | **PASS** |
 | Sec 3 | Three-layer RAM scheduler: Layer 2 Admission Queue on `slot_exec`, `build`, and `up` | `internal/scheduler/scheduler.go`, `internal/lease/lease.go` (`Acquire` and `Exec`) | **PASS** |
-| Sec 3 | Three-layer RAM scheduler: Layer 3 cgroups v2 `MemoryHigh` parent cgroup | `internal/scheduler/scheduler.go`, `cmd/dev-engine/wiring.go`, `internal/lease/lease.go` (`CgroupParent`) | **PASS** |
-| Sec 3 | Shared cache volumes (`type=volume`) and async helper-container LRU + BuildKit prune | `internal/cache` (`DiscoverCacheVolumes`, `PruneDirectoryStats`), `cmd/dev-engine/daemon.go`, `cmd/dev-engine/main.go` | **PASS** |
-| Sec 3 | Lease lifecycle, `holder` quotas, `--wait` channel, Caller Lifeline (`Setpgid`/`SIGKILL`) | `internal/devcontainer/exec_unix.go`, `internal/lease/lease.go`, `cmd/dev-engine/daemon.go` | **PASS** |
+| Sec 3 | Three-layer RAM scheduler: Layer 3 cgroups v2 `MemoryHigh` parent cgroup | `internal/scheduler/scheduler.go`, `cmd/devcontainer-orchestrator/wiring.go`, `internal/lease/lease.go` (`CgroupParent`) | **PASS** |
+| Sec 3 | Shared cache volumes (`type=volume`) and async helper-container LRU + BuildKit prune | `internal/cache` (`DiscoverCacheVolumes`, `PruneDirectoryStats`), `cmd/devcontainer-orchestrator/daemon.go`, `cmd/devcontainer-orchestrator/main.go` | **PASS** |
+| Sec 3 | Lease lifecycle, `holder` quotas, `--wait` channel, Caller Lifeline (`Setpgid`/`SIGKILL`) | `internal/devcontainer/exec_unix.go`, `internal/lease/lease.go`, `cmd/devcontainer-orchestrator/daemon.go` | **PASS** |
 | Sec 3 | Canonical `8-hex` SHA-256 `project_key`, `O_EXCL` sticky labels, local `git init` | `internal/project/manager.go` (`ResolveIdentity`, `Create`, `SetRemote`) | **PASS** |
 | Sec 4 | Single static Go binary + `@devcontainers/cli` (`--ignore-scripts`), `stdio` MCP, 4 start scenarios | `README.md`, `docs/ARCHITECTURE.md`, `internal/project`, `internal/config` | **PASS** |
 | Sec 4 | `agent-mcp` keeps `lease_token` in session memory; CLI/MCP resolve `owner/repo` and client paths | `internal/project/manager.go` (`resolveByOwnerRepo`, `resolveClientPath`), `README.md`, `docs/ARCHITECTURE.md` | **PASS** |
@@ -67,7 +67,7 @@ All five Shard 1 findings and all Gate 2 regression bugs (`BUG-1` through `BUG-5
 | Linux cgroups v2 `MemoryHigh` parent cgroup enforcement | `wiring.go` runs `EnsurePoolCgroup` and passes `CgroupParent` into `lease.Dependencies` and `ComposeGenOptions` | **PASS** |
 | Warm slot reuse vs Fast clean concurrency | `tryReuseWarmSlot` refreshes `LastActivityAt` and increments `activeExecs[slotID]` under `m.mu` before unlocking | **PASS** |
 | Async single-flight LRU cache pruner (`max(atime, mtime)`, 1h guard) | `internal/cache` coalesces async runs, excludes `dataVolumes` and slot volumes, and reports `RemainingBytes` | **PASS** |
-| Daemon cache volume discovery wiring | `cmd/dev-engine/daemon.go` refreshes `DiscoverCacheVolumes` at startup, on 15m ticks, and on manual prune | **PASS** |
+| Daemon cache volume discovery wiring | `cmd/devcontainer-orchestrator/daemon.go` refreshes `DiscoverCacheVolumes` at startup, on 15m ticks, and on manual prune | **PASS** |
 | Process-group `Setpgid` / `SIGKILL` Caller Lifeline | `internal/devcontainer/exec_unix.go` kills `-pgid` on `ctx.Done()`, verified by `TestProcessGroupKillOnContextCancel` | **PASS** |
 | Atomic `O_EXCL` sticky project label claims | `internal/project/manager.go` (`tryClaimLabelFile`) resolves concurrent identical basenames to `<name>_<key>` | **PASS** |
 
@@ -84,8 +84,8 @@ All five Shard 1 findings and all Gate 2 regression bugs (`BUG-1` through `BUG-5
 ## 6. Resolved Gate 2 Findings
 
 1. **Warm-reuse `--allow-host` revocation:** Fixed in `internal/gateway/gateway.go` and verified by `TestProxySIGHUPRevokesAllowlistedDomain`.
-2. **Parent cgroup wiring:** Fixed in `cmd/dev-engine/wiring.go`, `internal/lease/lease.go`, and `internal/devcontainer/devcontainer.go`.
+2. **Parent cgroup wiring:** Fixed in `cmd/devcontainer-orchestrator/wiring.go`, `internal/lease/lease.go`, and `internal/devcontainer/devcontainer.go`.
 3. **`build` / `up` RAM admission:** Fixed in `internal/lease/lease.go` (`Acquire`).
-4. **Daemon cache discovery and telemetry:** Fixed in `cmd/dev-engine/daemon.go`, `cmd/dev-engine/main.go`, `internal/cache/prune.go`, and `internal/cache/cache.go`.
+4. **Daemon cache discovery and telemetry:** Fixed in `cmd/devcontainer-orchestrator/daemon.go`, `cmd/devcontainer-orchestrator/main.go`, `internal/cache/prune.go`, and `internal/cache/cache.go`.
 5. **Validator bypasses (`BUG-1`..`BUG-4` and glued `-v`):** Fixed in `internal/validator/validator.go` and `internal/config/compose.go`; verified by `validator_test.go` and `TestGate2Regression_ValidatorAndComposeBypass`.
 6. **Warm reuse vs Fast clean race (`BUG-5`):** Fixed in `internal/lease/lease.go`; verified by `TestGate2Regression_WarmReuseVsFastClean`.

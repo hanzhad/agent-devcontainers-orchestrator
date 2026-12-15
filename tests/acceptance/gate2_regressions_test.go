@@ -57,11 +57,11 @@ func TestGate2Regression_ValidatorAndComposeBypass(t *testing.T) {
 		name string
 		json string
 	}{
-		{"runArgs_network_container", `{"image":"alpine","runArgs":["--network=container:dev-engine"]}`},
-		{"runArgs_net_container", `{"image":"alpine","runArgs":["--net=container:dev-engine"]}`},
-		{"runArgs_pid_container", `{"image":"alpine","runArgs":["--pid=container:dev-engine"]}`},
-		{"runArgs_ipc_container", `{"image":"alpine","runArgs":["--ipc=container:dev-engine"]}`},
-		{"runArgs_volumes_from", `{"image":"alpine","runArgs":["--volumes-from=dev-engine"]}`},
+		{"runArgs_network_container", `{"image":"alpine","runArgs":["--network=container:devcontainer-orchestrator"]}`},
+		{"runArgs_net_container", `{"image":"alpine","runArgs":["--net=container:devcontainer-orchestrator"]}`},
+		{"runArgs_pid_container", `{"image":"alpine","runArgs":["--pid=container:devcontainer-orchestrator"]}`},
+		{"runArgs_ipc_container", `{"image":"alpine","runArgs":["--ipc=container:devcontainer-orchestrator"]}`},
+		{"runArgs_volumes_from", `{"image":"alpine","runArgs":["--volumes-from=devcontainer-orchestrator"]}`},
 		{"runArgs_uts_host", `{"image":"alpine","runArgs":["--uts=host"]}`},
 		{"runArgs_short_v_attached", `{"image":"alpine","runArgs":["-v/:/mnt"]}`},
 	} {
@@ -278,17 +278,17 @@ func TestGate2Regression_SchedulerAndCallerLifeline(t *testing.T) {
 
 	// Real daemon Unix-socket Caller Lifeline disconnect during acquire --wait
 	root := repoRootDir(t)
-	devEngineBin, _ := buildBinaries(t, root)
+	orchestratorBin, _ := buildBinaries(t, root)
 	base := t.TempDir()
 	projectsRoot := filepath.Join(base, "projects")
 	stateDir := filepath.Join(base, "state")
 	volsDir := filepath.Join(base, "vols")
-	sockPath := filepath.Join(base, "run", "engine.sock")
+	sockPath := filepath.Join(base, "run", "orchestrator.sock")
 	for _, d := range []string{projectsRoot, stateDir, volsDir} {
 		_ = os.MkdirAll(d, 0o755)
 	}
-	shimDir := setupShims(t, devEngineBin, volsDir)
-	startDaemonProcess(t, devEngineBin, projectsRoot, stateDir, sockPath, []string{
+	shimDir := setupShims(t, orchestratorBin, volsDir)
+	startDaemonProcess(t, orchestratorBin, projectsRoot, stateDir, sockPath, []string{
 		"PATH=" + shimDir + ":" + os.Getenv("PATH"),
 		"DOCKER_BIN=" + filepath.Join(shimDir, "docker"),
 	})
@@ -400,21 +400,21 @@ func TestGate2Regression_MCPCrossHolderSlotFSMutationsBlocked(t *testing.T) {
 	}
 
 	root := repoRootDir(t)
-	devEngineBin, agentMCPBin := buildBinaries(t, root)
+	orchestratorBin, agentMCPBin := buildBinaries(t, root)
 
 	base := t.TempDir()
 	projectsRoot := filepath.Join(base, "projects")
 	stateDir := filepath.Join(base, "state")
 	volsDir := filepath.Join(base, "vols")
-	sockPath := filepath.Join(base, "run", "engine.sock")
+	sockPath := filepath.Join(base, "run", "orchestrator.sock")
 	for _, d := range []string{projectsRoot, stateDir, volsDir} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	shimDir := setupShims(t, devEngineBin, volsDir)
-	startDaemonProcess(t, devEngineBin, projectsRoot, stateDir, sockPath, []string{
+	shimDir := setupShims(t, orchestratorBin, volsDir)
+	startDaemonProcess(t, orchestratorBin, projectsRoot, stateDir, sockPath, []string{
 		"PATH=" + shimDir + ":" + os.Getenv("PATH"),
 		"DOCKER_BIN=" + filepath.Join(shimDir, "docker"),
 	})

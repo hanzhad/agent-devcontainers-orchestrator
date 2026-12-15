@@ -59,7 +59,7 @@ func TestStartGatewayUpdateAndStop(t *testing.T) {
 	}
 
 	mgr := New(Config{
-		EngineImage: "dev-engine:test",
+		EngineImage: "devcontainer-orchestrator:test",
 		ExternalNet: "bridge",
 		StateDir:    stateDir,
 		Runner:      runner,

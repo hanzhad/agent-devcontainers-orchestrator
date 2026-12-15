@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -30,10 +31,24 @@ const (
 // Config configures the 3-layer RAM scheduler.
 type Config struct {
 	PoolLimitBytes  int64
+	PoolCPULimit    float64
 	MemoryHighRatio float64
 	CgroupRoot      string
 	PollInterval    time.Duration
 	MemReader       MemReader
+}
+
+// ParseCPULimit parses POOL_CPU_LIMIT into CPU cores (0 means unlimited).
+func ParseCPULimit(raw string) (float64, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, nil
+	}
+	cores, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsNaN(cores) || math.IsInf(cores, 0) || cores <= 0 || cores > 1e6 || int64(cores*100000) < 1000 {
+		return 0, fmt.Errorf("invalid POOL_CPU_LIMIT %q: must be a finite number between 0.01 and 1000000", raw)
+	}
+	return cores, nil
 }
 
 type slotReservation struct {
@@ -84,7 +99,7 @@ func New(cfg Config) *Scheduler {
 	}
 }
 
-// EnsurePoolCgroup creates the pool parent cgroup directory and writes memory.high.
+// EnsurePoolCgroup creates the pool parent cgroup directory and writes memory.high and optional cpu.max.
 func (s *Scheduler) EnsurePoolCgroup(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return wrapContextErr(err)
@@ -96,6 +111,35 @@ func (s *Scheduler) EnsurePoolCgroup(ctx context.Context) error {
 	highPath := filepath.Join(s.cfg.CgroupRoot, "memory.high")
 	if err := os.WriteFile(highPath, []byte(strconv.FormatInt(memoryHigh, 10)), 0o644); err != nil {
 		return contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("write cgroup memory.high at %q", highPath), err)
+	}
+	if s.cfg.PoolCPULimit > 0 {
+		quota := int64(math.Round(s.cfg.PoolCPULimit * 100000))
+		if quota < 1000 {
+			quota = 1000
+		}
+		cpuMaxPath := filepath.Join(s.cfg.CgroupRoot, "cpu.max")
+		if err := os.WriteFile(cpuMaxPath, []byte(fmt.Sprintf("%d 100000", quota)), 0o644); err != nil {
+			return contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("write cgroup cpu.max at %q", cpuMaxPath), err)
+		}
+	}
+	return nil
+}
+
+// PoolCPULimit returns the configured pool CPU limit in cores (0 means unlimited).
+func (s *Scheduler) PoolCPULimit() float64 {
+	return s.cfg.PoolCPULimit
+}
+
+// ValidateSlotCPU verifies that a slot's declared CPU request fits within PoolCPULimit.
+func (s *Scheduler) ValidateSlotCPU(cpus float64) error {
+	if math.IsNaN(cpus) || math.IsInf(cpus, 0) || cpus < 0 {
+		return contracts.NewError(contracts.ErrInvalidArgument, "slot CPU limit must be finite and non-negative")
+	}
+	if s.cfg.PoolCPULimit > 0 && cpus > s.cfg.PoolCPULimit {
+		return contracts.NewError(
+			contracts.ErrSlotExceedsPoolCPU,
+			fmt.Sprintf("slot CPU limit (%g cores) exceeds pool CPU limit (%g cores)", cpus, s.cfg.PoolCPULimit),
+		).WithHint("Lower hostRequirements.cpus in devcontainer.json or increase POOL_CPU_LIMIT.")
 	}
 	return nil
 }

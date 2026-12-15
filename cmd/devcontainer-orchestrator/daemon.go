@@ -47,6 +47,7 @@ type daemonRuntimeConfig struct {
 	ExternalNet           string
 	CgroupParent          string
 	PoolRAMLimitBytes     int64
+	PoolCPULimit          float64
 	CacheMaxGB            float64
 	BuildKitMaxGB         float64
 	IdleLimitSec          int64
@@ -54,7 +55,10 @@ type daemonRuntimeConfig struct {
 }
 
 func runDaemon(ctx context.Context, args []string) error {
-	cfg := loadDaemonRuntimeConfig()
+	cfg, err := loadDaemonRuntimeConfig()
+	if err != nil {
+		return err
+	}
 	fsFlags := flag.NewFlagSet("daemon", flag.ContinueOnError)
 	fsFlags.StringVar(&cfg.SocketPath, "socket", cfg.SocketPath, "Unix domain socket path")
 	fsFlags.StringVar(&cfg.ProjectsRoot, "projects-root", cfg.ProjectsRoot, "projects root directory")
@@ -70,7 +74,7 @@ func runDaemon(ctx context.Context, args []string) error {
 		return contracts.WrapError(contracts.ErrInternal, "create STATE_DIR", err)
 	}
 
-	handlers, err := buildDaemonHandlers(cfg)
+	handlers, err := buildDaemonHandlers(*cfg)
 	if err != nil {
 		return err
 	}
@@ -507,7 +511,7 @@ func runDoctorChecks(ctx context.Context, h *DaemonHandlers, req contracts.Docto
 		dockerBin = "docker"
 	}
 	if _, err := os.Stat("/var/run/docker.sock"); err != nil {
-		add("docker_socket", "fail", "/var/run/docker.sock is not accessible", "Mount /var/run/docker.sock into the dev-engine container.")
+		add("docker_socket", "fail", "/var/run/docker.sock is not accessible", "Mount /var/run/docker.sock into the devcontainer-orchestrator container.")
 	} else {
 		cmd := exec.CommandContext(ctx, dockerBin, "info", "--format", "{{.ServerVersion}}")
 		out, err := cmd.CombinedOutput()
@@ -567,7 +571,7 @@ func runDoctorChecks(ctx context.Context, h *DaemonHandlers, req contracts.Docto
 		if h.ConfigLoader != nil && h.Validator != nil {
 			disc, dErr := h.ConfigLoader.Discover(ctx, id.CanonicalRoot, "")
 			if dErr != nil {
-				add("config_discovery", "fail", dErr.Error(), "Run dev-engine init --project "+id.CanonicalRoot)
+				add("config_discovery", "fail", dErr.Error(), "Run devcontainer-orchestrator init --project "+id.CanonicalRoot)
 			} else if _, vErr := h.Validator.ValidateStatic(ctx, disc); vErr != nil {
 				add("config_validation", "fail", vErr.Error(), "Remove disallowed host mounts, privileged flags, or plaintext secrets.")
 			} else {

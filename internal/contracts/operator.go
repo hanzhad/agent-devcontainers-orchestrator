@@ -11,6 +11,7 @@ type PoolStatusV1 struct {
 	Paused                bool                 `json:"paused"`
 	IdleLimitSec          int64                `json:"idle_limit_sec"`
 	EphemeralIdleLimitSec int64                `json:"ephemeral_idle_limit_sec"`
+	PoolCPULimit          float64              `json:"pool_cpu_limit"`
 	RAM                   RAMTelemetryV1       `json:"ram"`
 	ExecQueueDepth        int                  `json:"exec_queue_depth"`
 	Caches                CacheTelemetryV1     `json:"caches"`

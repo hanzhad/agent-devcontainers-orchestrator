@@ -29,7 +29,7 @@ import (
 
 const (
 	defaultGitHubAPIBase = "https://api.github.com"
-	defaultRuntimeDir    = "/run/dev-engine"
+	defaultRuntimeDir    = "/run/devcontainer-orchestrator"
 )
 
 var (
@@ -225,7 +225,7 @@ func (m *Manager) MintGitToken(ctx context.Context, projectRoot string, projectK
 			return "", contracts.NewError(
 				contracts.ErrAuthLocked,
 				fmt.Sprintf("RAM credential for project %q is locked", projectKey),
-			).WithHint("Run `pin-vault unlock` or `dev-engine auth-unlock --project " + projectKey + "`.")
+			).WithHint("Run `pin-vault unlock` or `devcontainer-orchestrator auth-unlock --project " + projectKey + "`.")
 		}
 		m.mu.RLock()
 		tok := m.ramTokens[strings.TrimSpace(projectKey)]

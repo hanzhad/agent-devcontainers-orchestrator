@@ -1,14 +1,15 @@
 services:
-  dev-engine:
-    image: ${DEV_ENGINE_IMAGE:-ghcr.io/hanzhad/agent-devcontainers-orchestrator:latest}
-    container_name: ${DEV_ENGINE_CONTAINER:-dev-engine}
+  devcontainer-orchestrator:
+    image: ${DEVCONTAINER_ORCHESTRATOR_IMAGE:-ghcr.io/hanzhad/agent-devcontainers-orchestrator:latest}
+    container_name: ${DEVCONTAINER_ORCHESTRATOR_CONTAINER:-devcontainer-orchestrator}
     restart: unless-stopped
     environment:
       PROJECTS_ROOT: /projects
       STATE_DIR: /state
-      ENGINE_SOCKET: /run/dev-engine/engine.sock
-      ENGINE_IMAGE: ${DEV_ENGINE_IMAGE:-ghcr.io/hanzhad/agent-devcontainers-orchestrator:latest}
+      DEVCONTAINER_ORCHESTRATOR_SOCKET: /run/devcontainer-orchestrator/orchestrator.sock
+      DEVCONTAINER_ORCHESTRATOR_IMAGE: ${DEVCONTAINER_ORCHESTRATOR_IMAGE:-ghcr.io/hanzhad/agent-devcontainers-orchestrator:latest}
       POOL_RAM_LIMIT: ${POOL_RAM_LIMIT:-}
+      # POOL_CPU_LIMIT: "10"
       CACHE_MAX_GB: ${CACHE_MAX_GB:-10}
       BUILDKIT_MAX_GB: ${BUILDKIT_MAX_GB:-20}
     volumes:
@@ -16,4 +17,4 @@ services:
       - ${PROJECTS_ROOT:-./projects}:/projects
       - ${STATE_DIR:-./state}:/state
     tmpfs:
-      - /run/dev-engine:mode=0700,uid=0,gid=0
+      - /run/devcontainer-orchestrator:mode=0700,uid=0,gid=0

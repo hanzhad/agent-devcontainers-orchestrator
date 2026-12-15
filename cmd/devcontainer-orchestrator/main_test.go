@@ -189,7 +189,7 @@ func (fakeRescue) RunSlowClean(context.Context) (int, error)               { ret
 
 func startTestIPCServer(t *testing.T, handlers *DaemonHandlers) string {
 	t.Helper()
-	sockPath := filepath.Join(t.TempDir(), "engine.sock")
+	sockPath := filepath.Join(t.TempDir(), "orchestrator.sock")
 	ctx, cancel := context.WithCancel(context.Background())
 	errCh := make(chan error, 1)
 	go func() {
@@ -544,5 +544,39 @@ func TestDiscoverProjectCacheVolumes(t *testing.T) {
 	discoverProjectCacheVolumes(context.Background(), handlers)
 	if len(cacheMock.discovered) != 1 || len(cacheMock.discovered[0].Mounts) != 1 {
 		t.Fatalf("expected 1 discovered config with 1 mount, got %+v", cacheMock.discovered)
+	}
+}
+
+func TestLoadDaemonRuntimeConfig_PoolCPULimitAndDefaults(t *testing.T) {
+	t.Setenv("DEVCONTAINER_ORCHESTRATOR_SOCKET", "")
+	t.Setenv("DEVCONTAINER_ORCHESTRATOR_IMAGE", "")
+	t.Setenv("POOL_CPU_LIMIT", "")
+	cfg, err := loadDaemonRuntimeConfig()
+	if err != nil {
+		t.Fatalf("unexpected error for empty POOL_CPU_LIMIT: %v", err)
+	}
+	if cfg.PoolCPULimit != 0 {
+		t.Fatalf("expected PoolCPULimit=0, got %v", cfg.PoolCPULimit)
+	}
+	if cfg.SocketPath != operator.DefaultSocketPath || cfg.EngineImage != "devcontainer-orchestrator:local" {
+		t.Fatalf("unexpected defaults: socket=%q image=%q", cfg.SocketPath, cfg.EngineImage)
+	}
+
+	t.Setenv("DEVCONTAINER_ORCHESTRATOR_SOCKET", "/tmp/custom.sock")
+	t.Setenv("DEVCONTAINER_ORCHESTRATOR_IMAGE", "devcontainer-orchestrator:custom")
+	t.Setenv("POOL_CPU_LIMIT", "10.5")
+	cfg, err = loadDaemonRuntimeConfig()
+	if err != nil {
+		t.Fatalf("unexpected error for valid POOL_CPU_LIMIT: %v", err)
+	}
+	if cfg.PoolCPULimit != 10.5 || cfg.SocketPath != "/tmp/custom.sock" || cfg.EngineImage != "devcontainer-orchestrator:custom" {
+		t.Fatalf("unexpected parsed config: %+v", cfg)
+	}
+
+	for _, bad := range []string{"abc", "0", "-2", "0.001", "NaN", "Inf"} {
+		t.Setenv("POOL_CPU_LIMIT", bad)
+		if _, err := loadDaemonRuntimeConfig(); !contracts.IsCode(err, contracts.ErrInvalidArgument) {
+			t.Fatalf("expected ErrInvalidArgument for POOL_CPU_LIMIT=%q, got %v", bad, err)
+		}
 	}
 }

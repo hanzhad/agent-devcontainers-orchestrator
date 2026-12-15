@@ -69,8 +69,8 @@ func TestDockerIntegration_FullLifecycleGatewayMCPAndCleanup(t *testing.T) {
 	if out, errOut, err := runCmd(t, "docker", "info", "--format", "{{.ServerVersion}}"); err != nil {
 		t.Fatalf("Docker daemon unavailable: %v (%s / %s)", err, out, errOut)
 	}
-	if _, errOut, err := runCmd(t, "docker", "image", "inspect", "dev-engine:local"); err != nil {
-		t.Fatalf("dev-engine:local image missing: %v (%s)", err, errOut)
+	if _, errOut, err := runCmd(t, "docker", "image", "inspect", "devcontainer-orchestrator:local"); err != nil {
+		t.Fatalf("devcontainer-orchestrator:local image missing: %v (%s)", err, errOut)
 	}
 	if _, errOut, err := runCmd(t, "docker", "image", "inspect", "node:24.11-alpine3.22"); err != nil {
 		t.Fatalf("node:24.11-alpine3.22 cached image missing: %v (%s)", err, errOut)
@@ -122,24 +122,24 @@ func TestDockerIntegration_FullLifecycleGatewayMCPAndCleanup(t *testing.T) {
 		_ = os.RemoveAll(baseDir)
 	})
 
-	// Start live dev-engine:local daemon container with matching host/container paths for DooD mounts.
+	// Start live devcontainer-orchestrator:local daemon container with matching host/container paths for DooD mounts.
 	if _, errOut, err := runCmd(t, "docker", "run", "-d",
 		"--name", engName,
 		"-v", "/var/run/docker.sock:/var/run/docker.sock",
 		"-v", baseDir+":"+baseDir,
 		"-e", "PROJECTS_ROOT="+projectsRoot,
 		"-e", "STATE_DIR="+stateDir,
-		"-e", "ENGINE_IMAGE=dev-engine:local",
-		"-e", "ENGINE_SOCKET=/run/dev-engine/engine.sock",
-		"dev-engine:local", "daemon",
+		"-e", "DEVCONTAINER_ORCHESTRATOR_IMAGE=devcontainer-orchestrator:local",
+		"-e", "DEVCONTAINER_ORCHESTRATOR_SOCKET=/run/devcontainer-orchestrator/orchestrator.sock",
+		"devcontainer-orchestrator:local", "daemon",
 	); err != nil {
-		t.Fatalf("start dev-engine container: %v (%s)", err, errOut)
+		t.Fatalf("start devcontainer-orchestrator container: %v (%s)", err, errOut)
 	}
 
 	// Wait for daemon Unix socket to become ready inside container.
 	ready := false
 	for i := 0; i < 40; i++ {
-		if _, _, err := runCmd(t, "docker", "exec", engName, "dev-engine", "status", "--json"); err == nil {
+		if _, _, err := runCmd(t, "docker", "exec", engName, "devcontainer-orchestrator", "status", "--json"); err == nil {
 			ready = true
 			break
 		}
@@ -147,7 +147,7 @@ func TestDockerIntegration_FullLifecycleGatewayMCPAndCleanup(t *testing.T) {
 	}
 	if !ready {
 		logs, _, _ := runCmd(t, "docker", "logs", engName)
-		t.Fatalf("dev-engine daemon did not become ready; logs:\n%s", logs)
+		t.Fatalf("devcontainer-orchestrator daemon did not become ready; logs:\n%s", logs)
 	}
 
 	// 1. init on a temp git repo
@@ -170,7 +170,7 @@ func TestDockerIntegration_FullLifecycleGatewayMCPAndCleanup(t *testing.T) {
 	_, _, _ = runCmd(t, "git", "-C", sampleRepo, "add", "-A")
 	_, _, _ = runCmd(t, "git", "-C", sampleRepo, "commit", "-m", "init")
 
-	out, errOut, err := runCmd(t, "docker", "exec", engName, "dev-engine", "init", "--project", sampleRepo, "--json")
+	out, errOut, err := runCmd(t, "docker", "exec", engName, "devcontainer-orchestrator", "init", "--project", sampleRepo, "--json")
 	if err != nil {
 		t.Fatalf("live init failed: %v (%s)", err, errOut)
 	}
@@ -180,7 +180,7 @@ func TestDockerIntegration_FullLifecycleGatewayMCPAndCleanup(t *testing.T) {
 	}
 
 	// 2. project_create + set_remote
-	out, errOut, err = runCmd(t, "docker", "exec", engName, "dev-engine", "project", "create", "live-proj", "--json")
+	out, errOut, err = runCmd(t, "docker", "exec", engName, "devcontainer-orchestrator", "project", "create", "live-proj", "--json")
 	if err != nil {
 		t.Fatalf("live project create failed: %v (%s)", err, errOut)
 	}
@@ -188,7 +188,7 @@ func TestDockerIntegration_FullLifecycleGatewayMCPAndCleanup(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &createResp); err != nil || createResp.Branch != "main" {
 		t.Fatalf("unexpected project create output: %s (err=%v)", out, err)
 	}
-	out, errOut, err = runCmd(t, "docker", "exec", engName, "dev-engine", "set-remote", "--project", "live-proj", "--remote", "https://github.com/example-org/live-proj.git", "--json")
+	out, errOut, err = runCmd(t, "docker", "exec", engName, "devcontainer-orchestrator", "set-remote", "--project", "live-proj", "--remote", "https://github.com/example-org/live-proj.git", "--json")
 	if err != nil {
 		t.Fatalf("live set-remote failed: %v (%s)", err, errOut)
 	}
@@ -266,7 +266,7 @@ func TestDockerIntegration_FullLifecycleGatewayMCPAndCleanup(t *testing.T) {
 	}
 	if slotCtrID == "" {
 		psAll, _, _ := runCmd(t, "docker", "ps", "-a", "--format", "{{.ID}} {{.Status}} {{.Names}} {{.Labels}}")
-		poolOut, _, _ := runCmd(t, "docker", "exec", engName, "dev-engine", "operator", "pool", "--json")
+		poolOut, _, _ := runCmd(t, "docker", "exec", engName, "devcontainer-orchestrator", "operator", "pool", "--json")
 		genCfg, _ := os.ReadFile(filepath.Join(stateDir, "generated", createdSlotID, "devcontainer.json"))
 		t.Fatalf("could not find primary slot container for %s (ps=%q)\nps -a:\n%s\npool:\n%s\ngenCfg:\n%s", createdSlotID, slotCtrOut, psAll, poolOut, string(genCfg))
 	}

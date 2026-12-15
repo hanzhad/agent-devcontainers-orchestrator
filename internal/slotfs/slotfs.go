@@ -72,7 +72,7 @@ func New(cfg Config) *Manager {
 		cfg.DockerBin = "docker"
 	}
 	if cfg.EngineImage == "" {
-		cfg.EngineImage = "dev-engine:local"
+		cfg.EngineImage = "devcontainer-orchestrator:local"
 	}
 	if cfg.Runner == nil {
 		cfg.Runner = execRunner{}
@@ -187,7 +187,7 @@ func (m *Manager) Execute(ctx context.Context, req contracts.SlotFSRequest) (*co
 	return nil, contracts.NewError(contracts.ErrInternal, "slotfs helper returned empty output")
 }
 
-// RunHelper is the entrypoint invoked inside `dev-engine slotfs-helper`.
+// RunHelper is the entrypoint invoked inside `devcontainer-orchestrator slotfs-helper`.
 func RunHelper(ctx context.Context, args []string) error {
 	fsFlags := flag.NewFlagSet("slotfs-helper", flag.ContinueOnError)
 	fsFlags.SetOutput(io.Discard)

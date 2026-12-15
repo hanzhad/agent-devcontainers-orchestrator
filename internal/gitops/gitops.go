@@ -25,7 +25,7 @@ import (
 
 const (
 	defaultGitHubAPIBase = "https://api.github.com"
-	defaultEngineImage   = "dev-engine:local"
+	defaultEngineImage   = "devcontainer-orchestrator:local"
 	sshSubDir            = ".ssh"
 )
 
@@ -577,7 +577,7 @@ func (m *Manager) execInSlot(ctx context.Context, slotID string, env []string, s
 	}
 
 	if containerID != "" {
-		args := []string{"exec"}
+		args := []string{"exec", "-w", "/"}
 		if stdin != nil {
 			args = append(args, "-i")
 		}
@@ -663,6 +663,7 @@ func resolveProjectRemoteUser(ctx context.Context, repoRoot string) string {
 func buildMainCloneScript(slotPath, repoName, branch, originURL, userName, userEmail, remoteUser string) string {
 	var b strings.Builder
 	b.WriteString("set -e\n")
+	b.WriteString("cd /\n")
 	b.WriteString("mkdir -p /workspaces /workspaces/.ado-repos\n")
 	b.WriteString("cat > /tmp/.ado_main.bundle\n")
 	b.WriteString(fmt.Sprintf("rm -rf %s\n", shellQuote(slotPath)))
@@ -682,6 +683,7 @@ func buildMainCloneScript(slotPath, repoName, branch, originURL, userName, userE
 func buildSubRepoCloneScript(slotPath, repoName, cloneURL string, mode contracts.RepoMode, userName, userEmail, remoteUser string) string {
 	var b strings.Builder
 	b.WriteString("set -e\n")
+	b.WriteString("cd /\n")
 	b.WriteString("mkdir -p /workspaces /workspaces/.ado-repos\n")
 	b.WriteString(fmt.Sprintf("rm -rf %s\n", shellQuote(slotPath)))
 	b.WriteString(fmt.Sprintf("git clone %s %s >/dev/null\n", shellQuote(cloneURL), shellQuote(slotPath)))

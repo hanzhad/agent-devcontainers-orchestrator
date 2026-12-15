@@ -27,7 +27,7 @@ import (
 )
 
 const (
-	defaultEngineImage   = "dev-engine:local"
+	defaultEngineImage   = "devcontainer-orchestrator:local"
 	defaultGitHubAPIBase = "https://api.github.com"
 	maxTarEntryBytes     = 128 * 1024 * 1024
 	maxPatchInspectBytes = 2 * 1024 * 1024

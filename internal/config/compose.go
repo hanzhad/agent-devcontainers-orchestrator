@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -234,6 +235,9 @@ func buildEngineOverrideCompose(serviceNames map[string]struct{}, primaryService
 				svcOverride["networks"] = []string{"slot_internal"}
 			}
 		}
+		if opts.CPUs > 0 {
+			svcOverride["cpus"] = opts.CPUs
+		}
 		if opts.MemoryBytes > 0 {
 			svcOverride["mem_limit"] = fmt.Sprintf("%d", opts.MemoryBytes)
 		}
@@ -304,6 +308,9 @@ func injectRunArgsInJSON(outConfig map[string]any, opts contracts.ComposeGenOpti
 	}
 	if opts.NetworkName != "" {
 		args = append(args, "--network="+opts.NetworkName, "--network-alias=slot-"+opts.SlotID)
+	}
+	if opts.CPUs > 0 {
+		args = append(args, "--cpus="+strconv.FormatFloat(opts.CPUs, 'f', -1, 64))
 	}
 	if opts.MemoryBytes > 0 {
 		args = append(args, fmt.Sprintf("--memory=%d", opts.MemoryBytes))

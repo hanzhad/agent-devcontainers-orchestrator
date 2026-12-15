@@ -94,12 +94,12 @@ func TestValidatorBlocksDevcontainerEscapes(t *testing.T) {
 		},
 		{
 			name:    "runArgs_network_container",
-			json:    `{"image":"alpine","runArgs":["--network=container:dev-engine"]}`,
+			json:    `{"image":"alpine","runArgs":["--network=container:devcontainer-orchestrator"]}`,
 			wantKey: "runArgs",
 		},
 		{
 			name:    "runArgs_pid_container_split",
-			json:    `{"image":"alpine","runArgs":["--pid","container:dev-engine"]}`,
+			json:    `{"image":"alpine","runArgs":["--pid","container:devcontainer-orchestrator"]}`,
 			wantKey: "runArgs",
 		},
 		{
@@ -109,7 +109,7 @@ func TestValidatorBlocksDevcontainerEscapes(t *testing.T) {
 		},
 		{
 			name:    "runArgs_volumes_from",
-			json:    `{"image":"alpine","runArgs":["--volumes-from=dev-engine"]}`,
+			json:    `{"image":"alpine","runArgs":["--volumes-from=devcontainer-orchestrator"]}`,
 			wantKey: "runArgs",
 		},
 		{

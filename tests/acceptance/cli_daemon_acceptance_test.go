@@ -20,13 +20,13 @@ import (
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/contracts"
 )
 
-func buildBinaries(t *testing.T, root string) (devEngineBin, agentMCPBin string) {
+func buildBinaries(t *testing.T, root string) (orchestratorBin, agentMCPBin string) {
 	t.Helper()
 	binDir := t.TempDir()
-	devEngineBin = filepath.Join(binDir, "dev-engine")
+	orchestratorBin = filepath.Join(binDir, "devcontainer-orchestrator")
 	agentMCPBin = filepath.Join(binDir, "agent-mcp")
 	if runtime.GOOS == "windows" {
-		devEngineBin += ".exe"
+		orchestratorBin += ".exe"
 		agentMCPBin += ".exe"
 	}
 
@@ -37,15 +37,15 @@ func buildBinaries(t *testing.T, root string) (devEngineBin, agentMCPBin string)
 			t.Fatalf("go build %s failed: %v\n%s", pkg, err, string(res))
 		}
 	}
-	buildOne("./cmd/dev-engine", devEngineBin)
+	buildOne("./cmd/devcontainer-orchestrator", orchestratorBin)
 	buildOne("./cmd/agent-mcp", agentMCPBin)
-	return devEngineBin, agentMCPBin
+	return orchestratorBin, agentMCPBin
 }
 
-func startDaemonProcess(t *testing.T, devEngineBin, projectsRoot, stateDir, sockPath string, extraEnv []string) {
+func startDaemonProcess(t *testing.T, orchestratorBin, projectsRoot, stateDir, sockPath string, extraEnv []string) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
-	cmd := exec.CommandContext(ctx, devEngineBin, "daemon",
+	cmd := exec.CommandContext(ctx, orchestratorBin, "daemon",
 		"--socket", sockPath,
 		"--projects-root", projectsRoot,
 		"--state-dir", stateDir,
@@ -54,14 +54,14 @@ func startDaemonProcess(t *testing.T, devEngineBin, projectsRoot, stateDir, sock
 	env = append(env,
 		"PROJECTS_ROOT="+projectsRoot,
 		"STATE_DIR="+stateDir,
-		"ENGINE_SOCKET="+sockPath,
+		"DEVCONTAINER_ORCHESTRATOR_SOCKET="+sockPath,
 	)
 	cmd.Env = env
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
 		cancel()
-		t.Fatalf("start dev-engine daemon: %v", err)
+		t.Fatalf("start devcontainer-orchestrator daemon: %v", err)
 	}
 
 	waitDone := make(chan error, 1)
@@ -83,7 +83,7 @@ func startDaemonProcess(t *testing.T, devEngineBin, projectsRoot, stateDir, sock
 		select {
 		case wErr := <-waitDone:
 			cancel()
-			t.Fatalf("dev-engine daemon exited prematurely: %v\nstderr: %s", wErr, stderr.String())
+			t.Fatalf("devcontainer-orchestrator daemon exited prematurely: %v\nstderr: %s", wErr, stderr.String())
 		default:
 		}
 		time.Sleep(25 * time.Millisecond)
@@ -105,9 +105,9 @@ func startDaemonProcess(t *testing.T, devEngineBin, projectsRoot, stateDir, sock
 	})
 }
 
-func runCLI(t *testing.T, devEngineBin string, stdinData string, args ...string) (string, string, int) {
+func runCLI(t *testing.T, orchestratorBin string, stdinData string, args ...string) (string, string, int) {
 	t.Helper()
-	cmd := exec.Command(devEngineBin, args...)
+	cmd := exec.Command(orchestratorBin, args...)
 	if stdinData != "" {
 		cmd.Stdin = strings.NewReader(stdinData)
 	}
@@ -159,12 +159,12 @@ func TestCLI_InitProjectCreateSyncSetRemoteAndOperatorV1(t *testing.T) {
 	}
 
 	root := repoRootDir(t)
-	devEngineBin, _ := buildBinaries(t, root)
+	orchestratorBin, _ := buildBinaries(t, root)
 
 	base := t.TempDir()
 	projectsRoot := filepath.Join(base, "projects")
 	stateDir := filepath.Join(base, "state")
-	sockPath := filepath.Join(base, "run", "engine.sock")
+	sockPath := filepath.Join(base, "run", "orchestrator.sock")
 	if err := os.MkdirAll(projectsRoot, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -172,7 +172,7 @@ func TestCLI_InitProjectCreateSyncSetRemoteAndOperatorV1(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	startDaemonProcess(t, devEngineBin, projectsRoot, stateDir, sockPath, nil)
+	startDaemonProcess(t, orchestratorBin, projectsRoot, stateDir, sockPath, nil)
 
 	// Verify socket permissions 0600
 	sockInfo, err := os.Stat(sockPath)
@@ -196,7 +196,7 @@ func TestCLI_InitProjectCreateSyncSetRemoteAndOperatorV1(t *testing.T) {
 		t.Fatalf("git init: %v\n%s", err, string(out))
 	}
 
-	stdout, stderr, code := runCLI(t, devEngineBin, "", "init", "--socket", sockPath, "--project", repoDir, "--json")
+	stdout, stderr, code := runCLI(t, orchestratorBin, "", "init", "--socket", sockPath, "--project", repoDir, "--json")
 	if code != 0 {
 		t.Fatalf("init failed (code=%d): stderr=%s stdout=%s", code, stderr, stdout)
 	}
@@ -219,7 +219,7 @@ func TestCLI_InitProjectCreateSyncSetRemoteAndOperatorV1(t *testing.T) {
 	}
 
 	// 2. project create
-	stdout, stderr, code = runCLI(t, devEngineBin, "", "project", "create", "alpha-app", "--socket", sockPath, "--json")
+	stdout, stderr, code = runCLI(t, orchestratorBin, "", "project", "create", "alpha-app", "--socket", sockPath, "--json")
 	if code != 0 {
 		t.Fatalf("project create failed (code=%d): stderr=%s", code, stderr)
 	}
@@ -249,7 +249,7 @@ func TestCLI_InitProjectCreateSyncSetRemoteAndOperatorV1(t *testing.T) {
 		},
 	}
 	syncReqBytes, _ := json.Marshal(syncReq)
-	stdout, stderr, code = runCLI(t, devEngineBin, string(syncReqBytes), "project", "sync", "--socket", sockPath, "--stdin-json", "--json")
+	stdout, stderr, code = runCLI(t, orchestratorBin, string(syncReqBytes), "project", "sync", "--socket", sockPath, "--stdin-json", "--json")
 	if code != 0 {
 		t.Fatalf("project sync failed (code=%d): stderr=%s stdout=%s", code, stderr, stdout)
 	}
@@ -288,7 +288,7 @@ func TestCLI_InitProjectCreateSyncSetRemoteAndOperatorV1(t *testing.T) {
 		Name:          "synced-archive",
 		ArchiveBase64: archB64,
 	})
-	stdout, stderr, code = runCLI(t, devEngineBin, string(archReqBytes), "project", "sync", "--socket", sockPath, "--stdin-json", "--json")
+	stdout, stderr, code = runCLI(t, orchestratorBin, string(archReqBytes), "project", "sync", "--socket", sockPath, "--stdin-json", "--json")
 	if code != 0 {
 		t.Fatalf("project sync archive failed (code=%d): stderr=%s", code, stderr)
 	}
@@ -303,7 +303,7 @@ func TestCLI_InitProjectCreateSyncSetRemoteAndOperatorV1(t *testing.T) {
 
 	// 4. set-remote
 	wantRemote := "https://github.com/example-org/synced-app.git"
-	stdout, stderr, code = runCLI(t, devEngineBin, "", "set-remote", "--socket", sockPath, "--project", "synced-app", "--remote", wantRemote, "--json")
+	stdout, stderr, code = runCLI(t, orchestratorBin, "", "set-remote", "--socket", sockPath, "--project", "synced-app", "--remote", wantRemote, "--json")
 	if code != 0 {
 		t.Fatalf("set-remote failed (code=%d): stderr=%s", code, stderr)
 	}
@@ -318,7 +318,7 @@ func TestCLI_InitProjectCreateSyncSetRemoteAndOperatorV1(t *testing.T) {
 	}
 
 	// 5. operator pool --json v1 schema + pause/quota round-trips
-	stdout, stderr, code = runCLI(t, devEngineBin, "", "operator", "pool", "--socket", sockPath, "--json")
+	stdout, stderr, code = runCLI(t, orchestratorBin, "", "operator", "pool", "--socket", sockPath, "--json")
 	if code != 0 {
 		t.Fatalf("operator pool failed (code=%d): stderr=%s", code, stderr)
 	}
@@ -339,7 +339,7 @@ func TestCLI_InitProjectCreateSyncSetRemoteAndOperatorV1(t *testing.T) {
 	}
 
 	// Pause on -> verify acquire rejected with ERR_PAUSED -> pause off
-	stdout, stderr, code = runCLI(t, devEngineBin, "", "operator", "pause", "--socket", sockPath, "--on", "--json")
+	stdout, stderr, code = runCLI(t, orchestratorBin, "", "operator", "pause", "--socket", sockPath, "--on", "--json")
 	if code != 0 {
 		t.Fatalf("operator pause --on failed: %s", stderr)
 	}
@@ -348,12 +348,12 @@ func TestCLI_InitProjectCreateSyncSetRemoteAndOperatorV1(t *testing.T) {
 	if !pausedPool.Paused {
 		t.Fatalf("expected paused=true")
 	}
-	_, acqErr, acqCode := runCLI(t, devEngineBin, "", "acquire", "--socket", sockPath, "--project", "alpha-app", "--holder", "alice/chat-1", "--json")
+	_, acqErr, acqCode := runCLI(t, orchestratorBin, "", "acquire", "--socket", sockPath, "--project", "alpha-app", "--holder", "alice/chat-1", "--json")
 	if acqCode == 0 || !strings.Contains(acqErr, string(contracts.ErrPaused)) {
 		t.Fatalf("expected ERR_PAUSED while paused, got code=%d stderr=%s", acqCode, acqErr)
 	}
 
-	stdout, stderr, code = runCLI(t, devEngineBin, "", "operator", "pause", "--socket", sockPath, "--off", "--json")
+	stdout, stderr, code = runCLI(t, orchestratorBin, "", "operator", "pause", "--socket", sockPath, "--off", "--json")
 	if code != 0 {
 		t.Fatalf("operator pause --off failed: %s", stderr)
 	}
@@ -363,7 +363,7 @@ func TestCLI_InitProjectCreateSyncSetRemoteAndOperatorV1(t *testing.T) {
 	}
 
 	// Quota set/get round-trip
-	stdout, stderr, code = runCLI(t, devEngineBin, "", "operator", "quota", "set", "--socket", sockPath, "--holder", "alice/laptop", "--max", "2", "--json")
+	stdout, stderr, code = runCLI(t, orchestratorBin, "", "operator", "quota", "set", "--socket", sockPath, "--holder", "alice/laptop", "--max", "2", "--json")
 	if code != 0 {
 		t.Fatalf("operator quota set failed: %s", stderr)
 	}
@@ -372,7 +372,7 @@ func TestCLI_InitProjectCreateSyncSetRemoteAndOperatorV1(t *testing.T) {
 	if quotaResp.Version != "v1" || quotaResp.HolderQuotas["alice/laptop"] != 2 {
 		t.Fatalf("unexpected quota set response: %+v", quotaResp)
 	}
-	stdout, stderr, code = runCLI(t, devEngineBin, "", "operator", "quota", "get", "--socket", sockPath, "--json")
+	stdout, stderr, code = runCLI(t, orchestratorBin, "", "operator", "quota", "get", "--socket", sockPath, "--json")
 	if code != 0 {
 		t.Fatalf("operator quota get failed: %s", stderr)
 	}
@@ -383,7 +383,7 @@ func TestCLI_InitProjectCreateSyncSetRemoteAndOperatorV1(t *testing.T) {
 	}
 
 	// Sanity check pool projects reflects created/synced projects
-	stdout, _, code = runCLI(t, devEngineBin, "", "operator", "pool", "--socket", sockPath, "--json")
+	stdout, _, code = runCLI(t, orchestratorBin, "", "operator", "pool", "--socket", sockPath, "--json")
 	if code != 0 {
 		t.Fatalf("operator pool second read failed")
 	}
@@ -394,7 +394,7 @@ func TestCLI_InitProjectCreateSyncSetRemoteAndOperatorV1(t *testing.T) {
 	}
 
 	// 6. Verify owner/repo slug and Windows client path resolution mapped to PROJECTS_ROOT
-	stdout, stderr, code = runCLI(t, devEngineBin, `{"path":"src/main.go"}`, "fs", "read", "@main", "--socket", sockPath, "--project", "example-org/synced-app", "--stdin-json")
+	stdout, stderr, code = runCLI(t, orchestratorBin, `{"path":"src/main.go"}`, "fs", "read", "@main", "--socket", sockPath, "--project", "example-org/synced-app", "--stdin-json")
 	// Note: without docker shim on this daemon, slotfs returns docker error ONLY AFTER resolving project identity;
 	// test operator status --project with owner/repo and Windows client path directly:
 	_, _, _ = stdout, stderr, code
@@ -402,7 +402,7 @@ func TestCLI_InitProjectCreateSyncSetRemoteAndOperatorV1(t *testing.T) {
 		"example-org/synced-app",
 		`C:\Users\dev\IdeaProjects\synced-app`,
 	} {
-		stOut, stErr, stCode := runCLI(t, devEngineBin, "", "operator", "status", "--socket", sockPath, "--project", projIdent, "--json")
+		stOut, stErr, stCode := runCLI(t, orchestratorBin, "", "operator", "status", "--socket", sockPath, "--project", projIdent, "--json")
 		if stCode != 0 {
 			t.Fatalf("operator status --project %q failed (code=%d): %s", projIdent, stCode, stErr)
 		}
@@ -419,25 +419,25 @@ func TestCLI_OperatorFullLifecycleSurfaceAndPathMapping(t *testing.T) {
 	}
 
 	root := repoRootDir(t)
-	devEngineBin, _ := buildBinaries(t, root)
+	orchestratorBin, _ := buildBinaries(t, root)
 
 	base := t.TempDir()
 	projectsRoot := filepath.Join(base, "projects")
 	stateDir := filepath.Join(base, "state")
 	volsDir := filepath.Join(base, "vols")
-	sockPath := filepath.Join(base, "run", "engine.sock")
+	sockPath := filepath.Join(base, "run", "orchestrator.sock")
 	for _, d := range []string{projectsRoot, stateDir, volsDir} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	shimDir := setupShims(t, devEngineBin, volsDir)
+	shimDir := setupShims(t, orchestratorBin, volsDir)
 	extraEnv := []string{
 		"PATH=" + shimDir + ":" + os.Getenv("PATH"),
 		"DOCKER_BIN=" + filepath.Join(shimDir, "docker"),
 	}
-	startDaemonProcess(t, devEngineBin, projectsRoot, stateDir, sockPath, extraEnv)
+	startDaemonProcess(t, orchestratorBin, projectsRoot, stateDir, sockPath, extraEnv)
 
 	// Sync a project with remote URL so owner/repo and client path resolve to it
 	syncReqBytes, _ := json.Marshal(contracts.ProjectSyncRequest{
@@ -445,7 +445,7 @@ func TestCLI_OperatorFullLifecycleSurfaceAndPathMapping(t *testing.T) {
 		RemoteURL: "https://github.com/acme-corp/op-app.git",
 		Files:     map[string]string{"hello.txt": "operator-main-content\n"},
 	})
-	_, stderr, code := runCLI(t, devEngineBin, string(syncReqBytes), "project", "sync", "--socket", sockPath, "--stdin-json", "--json")
+	_, stderr, code := runCLI(t, orchestratorBin, string(syncReqBytes), "project", "sync", "--socket", sockPath, "--stdin-json", "--json")
 	if code != 0 {
 		t.Fatalf("project sync failed: %s", stderr)
 	}
@@ -455,7 +455,7 @@ func TestCLI_OperatorFullLifecycleSurfaceAndPathMapping(t *testing.T) {
 		"acme-corp/op-app",
 		`C:\Users\alice\IdeaProjects\op-app`,
 	} {
-		fsOut, fsErr, fsCode := runCLI(t, devEngineBin, `{"path":"hello.txt"}`, "operator", "fs", "read", "@main", "--socket", sockPath, "--project", projIdent, "--stdin-json")
+		fsOut, fsErr, fsCode := runCLI(t, orchestratorBin, `{"path":"hello.txt"}`, "operator", "fs", "read", "@main", "--socket", sockPath, "--project", projIdent, "--stdin-json")
 		if fsCode != 0 {
 			t.Fatalf("operator fs read @main (%q) failed: %s", projIdent, fsErr)
 		}
@@ -466,7 +466,7 @@ func TestCLI_OperatorFullLifecycleSurfaceAndPathMapping(t *testing.T) {
 	}
 
 	// operator acquire -> lease-check -> exec -> park -> resume -> release
-	acqOut, acqErr, acqCode := runCLI(t, devEngineBin, "", "operator", "acquire", "--socket", sockPath, "--holder", "op-holder", "--session", "sess-1", "--inline-json", `{"image":"node:24.11-alpine3.22"}`, "--json")
+	acqOut, acqErr, acqCode := runCLI(t, orchestratorBin, "", "operator", "acquire", "--socket", sockPath, "--holder", "op-holder", "--session", "sess-1", "--inline-json", `{"image":"node:24.11-alpine3.22"}`, "--json")
 	if acqCode != 0 {
 		t.Fatalf("operator acquire failed (code=%d): %s", acqCode, acqErr)
 	}
@@ -475,7 +475,7 @@ func TestCLI_OperatorFullLifecycleSurfaceAndPathMapping(t *testing.T) {
 		t.Fatalf("unexpected operator acquire response: %s (err=%v)", acqOut, err)
 	}
 
-	lcOut, lcErr, lcCode := runCLI(t, devEngineBin, "", "operator", "lease-check", acq.SlotID, "--socket", sockPath, "--session", "sess-1", "--json")
+	lcOut, lcErr, lcCode := runCLI(t, orchestratorBin, "", "operator", "lease-check", acq.SlotID, "--socket", sockPath, "--session", "sess-1", "--json")
 	if lcCode != 0 {
 		t.Fatalf("operator lease-check failed (code=%d): %s", lcCode, lcErr)
 	}
@@ -484,7 +484,7 @@ func TestCLI_OperatorFullLifecycleSurfaceAndPathMapping(t *testing.T) {
 		t.Fatalf("expected valid lease-check, got %s (err=%v)", lcOut, err)
 	}
 
-	exOut, exErr, exCode := runCLI(t, devEngineBin, "", "operator", "exec", acq.SlotID, "--socket", sockPath, "--lease-token", acq.LeaseToken, "--json", "--", "echo", "op-ok")
+	exOut, exErr, exCode := runCLI(t, orchestratorBin, "", "operator", "exec", acq.SlotID, "--socket", sockPath, "--lease-token", acq.LeaseToken, "--json", "--", "echo", "op-ok")
 	if exCode != 0 {
 		t.Fatalf("operator exec failed (code=%d): %s", exCode, exErr)
 	}
@@ -493,7 +493,7 @@ func TestCLI_OperatorFullLifecycleSurfaceAndPathMapping(t *testing.T) {
 		t.Fatalf("unexpected operator exec output: %s (err=%v)", exOut, err)
 	}
 
-	pkOut, pkErr, pkCode := runCLI(t, devEngineBin, "", "operator", "park", acq.SlotID, "--socket", sockPath, "--holder", "op-holder", "--reason", "idle", "--json")
+	pkOut, pkErr, pkCode := runCLI(t, orchestratorBin, "", "operator", "park", acq.SlotID, "--socket", sockPath, "--holder", "op-holder", "--reason", "idle", "--json")
 	if pkCode != 0 {
 		t.Fatalf("operator park failed: %s", pkErr)
 	}
@@ -502,7 +502,7 @@ func TestCLI_OperatorFullLifecycleSurfaceAndPathMapping(t *testing.T) {
 		t.Fatalf("expected parked state, got %s (err=%v)", pkOut, err)
 	}
 
-	rsOut, rsErr, rsCode := runCLI(t, devEngineBin, "", "operator", "resume", acq.SlotID, "--socket", sockPath, "--holder", "op-holder", "--json")
+	rsOut, rsErr, rsCode := runCLI(t, orchestratorBin, "", "operator", "resume", acq.SlotID, "--socket", sockPath, "--holder", "op-holder", "--json")
 	if rsCode != 0 {
 		t.Fatalf("operator resume failed: %s", rsErr)
 	}
@@ -511,7 +511,7 @@ func TestCLI_OperatorFullLifecycleSurfaceAndPathMapping(t *testing.T) {
 		t.Fatalf("expected active state after resume, got %s (err=%v)", rsOut, err)
 	}
 
-	rlOut, rlErr, rlCode := runCLI(t, devEngineBin, "", "operator", "release", acq.SlotID, "--socket", sockPath, "--holder", "op-holder", "--discard", "--json")
+	rlOut, rlErr, rlCode := runCLI(t, orchestratorBin, "", "operator", "release", acq.SlotID, "--socket", sockPath, "--holder", "op-holder", "--discard", "--json")
 	if rlCode != 0 {
 		t.Fatalf("operator release failed: %s", rlErr)
 	}
@@ -520,4 +520,127 @@ func TestCLI_OperatorFullLifecycleSurfaceAndPathMapping(t *testing.T) {
 		t.Fatalf("expected released=true, got %s (err=%v)", rlOut, err)
 	}
 	_ = fmt.Sprintf("verified operator lifecycle for %s", acq.SlotID)
+}
+
+func TestCLI_PoolCPULimitStartupTelemetryAndAcquireEnforcement(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix socket daemon tests run inside Linux container")
+	}
+
+	root := repoRootDir(t)
+	orchestratorBin, _ := buildBinaries(t, root)
+
+	t.Run("rejects_invalid_pool_cpu_limit_on_startup", func(t *testing.T) {
+		for _, rawLimit := range []string{"0", "-1", "abc", "0.001", "NaN"} {
+			t.Run(rawLimit, func(t *testing.T) {
+				base := t.TempDir()
+				projectsRoot := filepath.Join(base, "projects")
+				stateDir := filepath.Join(base, "state")
+				sockPath := filepath.Join(base, "run", "orchestrator.sock")
+				_ = os.MkdirAll(projectsRoot, 0o755)
+				_ = os.MkdirAll(stateDir, 0o755)
+
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				cmd := exec.CommandContext(ctx, orchestratorBin, "daemon",
+					"--socket", sockPath,
+					"--projects-root", projectsRoot,
+					"--state-dir", stateDir,
+				)
+				cmd.Env = append(os.Environ(),
+					"PROJECTS_ROOT="+projectsRoot,
+					"STATE_DIR="+stateDir,
+					"DEVCONTAINER_ORCHESTRATOR_SOCKET="+sockPath,
+					"POOL_CPU_LIMIT="+rawLimit,
+				)
+				out, err := cmd.CombinedOutput()
+				if err == nil {
+					t.Fatalf("expected daemon startup failure for POOL_CPU_LIMIT=%q, but exited 0 (out=%s)", rawLimit, string(out))
+				}
+				if !strings.Contains(string(out), "POOL_CPU_LIMIT") {
+					t.Fatalf("expected POOL_CPU_LIMIT error detail for %q, got: %s", rawLimit, string(out))
+				}
+			})
+		}
+	})
+
+	t.Run("reports_pool_cpu_limit_and_enforces_acquire", func(t *testing.T) {
+		base := t.TempDir()
+		projectsRoot := filepath.Join(base, "projects")
+		stateDir := filepath.Join(base, "state")
+		volsDir := filepath.Join(base, "vols")
+		sockPath := filepath.Join(base, "run", "orchestrator.sock")
+		for _, d := range []string{projectsRoot, stateDir, volsDir} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		shimDir := setupShims(t, orchestratorBin, volsDir)
+		startDaemonProcess(t, orchestratorBin, projectsRoot, stateDir, sockPath, []string{
+			"PATH=" + shimDir + ":" + os.Getenv("PATH"),
+			"DOCKER_BIN=" + filepath.Join(shimDir, "docker"),
+			"POOL_CPU_LIMIT=4.5",
+		})
+
+		stdout, stderr, code := runCLI(t, orchestratorBin, "", "operator", "pool", "--socket", sockPath, "--json")
+		if code != 0 {
+			t.Fatalf("operator pool failed (code=%d): %s", code, stderr)
+		}
+		var rawPool map[string]any
+		if err := json.Unmarshal([]byte(stdout), &rawPool); err != nil {
+			t.Fatalf("decode raw pool JSON: %v\n%s", err, stdout)
+		}
+		if rawVal, ok := rawPool["pool_cpu_limit"].(float64); !ok || rawVal != 4.5 {
+			t.Fatalf("expected pool_cpu_limit=4.5 in operator pool JSON, got %v (%s)", rawPool["pool_cpu_limit"], stdout)
+		}
+		var pool contracts.PoolStatusV1
+		if err := json.Unmarshal([]byte(stdout), &pool); err != nil {
+			t.Fatalf("decode PoolStatusV1: %v", err)
+		}
+		if pool.PoolCPULimit != 4.5 {
+			t.Fatalf("expected PoolStatusV1.PoolCPULimit=4.5, got %v", pool.PoolCPULimit)
+		}
+
+		// Project devcontainer.json requesting 6 CPUs must fail with ERR_SLOT_EXCEEDS_POOL_CPU
+		repoDir := filepath.Join(base, "cpu-heavy-repo")
+		agentDir := filepath.Join(repoDir, ".devcontainer", "agent-devcontainer")
+		if err := os.MkdirAll(agentDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.Command("git", "-C", repoDir, "init", "-b", "main").CombinedOutput(); err != nil {
+			t.Fatalf("git init: %v\n%s", err, string(out))
+		}
+		if err := os.WriteFile(filepath.Join(agentDir, "devcontainer.json"), []byte(`{"image":"node:24.11-alpine3.22","hostRequirements":{"cpus":6}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(agentDir, "agent.env"), []byte("GIT_USER_NAME=Tester\nGIT_USER_EMAIL=tester@example.com\nFORGE_AUTH=ram\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		_, acqErr, acqCode := runCLI(t, orchestratorBin, "", "acquire", "--socket", sockPath, "--project", repoDir, "--holder", "cpu-test", "--json")
+		if acqCode == 0 || !strings.Contains(acqErr, string(contracts.ErrSlotExceedsPoolCPU)) {
+			t.Fatalf("expected %s for project cpus=6 > 4.5, got code=%d stderr=%s", contracts.ErrSlotExceedsPoolCPU, acqCode, acqErr)
+		}
+
+		// Inline devcontainer.json requesting 4.6 CPUs must also fail with ERR_SLOT_EXCEEDS_POOL_CPU
+		_, inlineErr, inlineCode := runCLI(t, orchestratorBin, "", "acquire", "--socket", sockPath, "--holder", "cpu-test", "--inline-json", `{"image":"node:24.11-alpine3.22","hostRequirements":{"cpus":4.6}}`, "--json")
+		if inlineCode == 0 || !strings.Contains(inlineErr, string(contracts.ErrSlotExceedsPoolCPU)) {
+			t.Fatalf("expected %s for inline cpus=4.6 > 4.5, got code=%d stderr=%s", contracts.ErrSlotExceedsPoolCPU, inlineCode, inlineErr)
+		}
+
+		// Boundary: cpus == 4.5 succeeds
+		okOut, okErr, okCode := runCLI(t, orchestratorBin, "", "acquire", "--socket", sockPath, "--holder", "cpu-test", "--inline-json", `{"image":"node:24.11-alpine3.22","hostRequirements":{"cpus":4.5}}`, "--json")
+		if okCode != 0 {
+			t.Fatalf("expected acquire with cpus=4.5 <= 4.5 to succeed, got code=%d stderr=%s", okCode, okErr)
+		}
+		var acq contracts.AcquireResponse
+		if err := json.Unmarshal([]byte(okOut), &acq); err != nil || acq.SlotID == "" {
+			t.Fatalf("decode acquire response: %v (%s)", err, okOut)
+		}
+		_, relErr, relCode := runCLI(t, orchestratorBin, "", "release", acq.SlotID, "--socket", sockPath, "--holder", "cpu-test", "--discard", "--json")
+		if relCode != 0 {
+			t.Fatalf("release failed: %s", relErr)
+		}
+	})
 }

@@ -218,7 +218,7 @@ func TestTriggerAsyncSingleFlightAndBuildKitPrune(t *testing.T) {
 	mgr := New(Config{
 		CacheMaxGB:    1,
 		BuildKitMaxGB: 20, // 25GB > 20GB -> should also run image prune
-		EngineImage:   "dev-engine:test",
+		EngineImage:   "devcontainer-orchestrator:test",
 		Runner:        runner,
 	})
 

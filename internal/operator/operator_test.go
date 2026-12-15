@@ -69,6 +69,8 @@ type mockRAM struct{}
 
 func (mockRAM) EnsurePoolCgroup(context.Context) error                       { return nil }
 func (mockRAM) ValidateSlotPeak(int64) error                                 { return nil }
+func (mockRAM) ValidateSlotCPU(float64) error                              { return nil }
+func (mockRAM) PoolCPULimit() float64                                        { return 10 }
 func (mockRAM) AdmitExec(context.Context, string, int64) (func(), error)     { return func() {}, nil }
 func (mockRAM) Snapshot(context.Context) (contracts.RAMTelemetryV1, int, error) {
 	return contracts.RAMTelemetryV1{
@@ -207,6 +209,17 @@ func TestOperatorService_PoolStatusAndControls(t *testing.T) {
 	}
 	if status.IdleLimitSec != 7200 || status.EphemeralIdleLimitSec != 900 {
 		t.Fatalf("unexpected idle limits: %d / %d", status.IdleLimitSec, status.EphemeralIdleLimitSec)
+	}
+	if status.PoolCPULimit != 10 {
+		t.Fatalf("expected PoolCPULimit=10, got %v", status.PoolCPULimit)
+	}
+	if rawJSON, err := json.Marshal(status); err != nil || !json.Valid(rawJSON) {
+		t.Fatalf("marshal status failed: %v", err)
+	} else {
+		var m map[string]any
+		if err := json.Unmarshal(rawJSON, &m); err != nil || m["pool_cpu_limit"] != float64(10) {
+			t.Fatalf("expected pool_cpu_limit=10 in JSON, got %v (err=%v)", m["pool_cpu_limit"], err)
+		}
 	}
 	if status.ExecQueueDepth != 3 || status.RAM.PoolLimitBytes != 16<<30 {
 		t.Fatalf("unexpected RAM telemetry: %+v depth=%d", status.RAM, status.ExecQueueDepth)

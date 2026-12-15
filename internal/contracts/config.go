@@ -131,6 +131,7 @@ type ComposeGenOptions struct {
 	NetworkName     string   `json:"network_name"`
 	GatewayHost     string   `json:"gateway_host"`
 	GatewayPort     int      `json:"gateway_port"`
+	CPUs            float64  `json:"cpus,omitempty"`
 	MemoryBytes     int64    `json:"memory_bytes"`
 	CgroupParent    string   `json:"cgroup_parent,omitempty"`
 	Revision        string   `json:"revision,omitempty"`

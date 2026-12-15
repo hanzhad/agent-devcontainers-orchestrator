@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -45,7 +46,7 @@ func (l *Loader) Discover(_ context.Context, projectRoot string, inlineJSON stri
 		return nil, contracts.NewError(
 			contracts.ErrConfigValidation,
 			fmt.Sprintf("no devcontainer.json found in %s", filepath.Join(absRoot, ".devcontainer")),
-		).WithLocation(overlayPath, 0, "").WithHint("Run `dev-engine init --project " + absRoot + "` to generate .devcontainer/agent-devcontainer/")
+		).WithLocation(overlayPath, 0, "").WithHint("Run `devcontainer-orchestrator init --project " + absRoot + "` to generate .devcontainer/agent-devcontainer/")
 	}
 
 	out := &contracts.DiscoveredConfig{
@@ -328,7 +329,15 @@ func decodeDevcontainerMap(raw map[string]any) (*contracts.DevcontainerConfig, e
 		MemoryBytes: DefaultSlotMemoryBytes,
 	}
 	if hrRaw, ok := raw["hostRequirements"].(map[string]any); ok {
-		if cpus, ok := toFloat64(hrRaw["cpus"]); ok {
+		if rawCPUs, exists := hrRaw["cpus"]; exists && rawCPUs != nil {
+			cpus, ok := toFloat64(rawCPUs)
+			if !ok || math.IsNaN(cpus) || math.IsInf(cpus, 0) || cpus <= 0 {
+				return nil, contracts.NewError(
+					contracts.ErrConfigValidation,
+					fmt.Sprintf("invalid hostRequirements.cpus value %v: must be a positive finite number", rawCPUs),
+				).WithLocation("", 0, "hostRequirements.cpus").
+					WithHint("Use a positive number of CPU cores such as 2 or 1.5.")
+			}
 			hr.CPUs = cpus
 		}
 		hr.Storage, _ = hrRaw["storage"].(string)

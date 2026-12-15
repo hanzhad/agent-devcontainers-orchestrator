@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	defaultEngineImage = "dev-engine:local"
+	defaultEngineImage = "devcontainer-orchestrator:local"
 	defaultDockerBin   = "docker"
 	defaultExternalNet = "bridge"
 )
@@ -143,7 +143,7 @@ func (m *Manager) StartGateway(ctx context.Context, slotID string, allowedDomain
 	}
 
 	args = append(args, m.cfg.EngineImage,
-		"dev-engine", "gateway",
+		"devcontainer-orchestrator", "gateway",
 		"--slot", slotID,
 		"--listen", ":3128",
 		"--forward-target", "slot-"+slotID,
