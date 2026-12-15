@@ -35,9 +35,10 @@ const (
 
 // LabeledContainer describes a Docker container carrying agent-devcontainer labels.
 type LabeledContainer struct {
-	ID     string
-	SlotID string
-	Role   string
+	ID         string
+	SlotID     string
+	Role       string
+	InstanceID string
 }
 
 // ContainerInspector queries and removes Docker resources during startup reconciliation and Fast clean.
@@ -51,9 +52,25 @@ type ContainerInspector interface {
 	RemoveVolume(ctx context.Context, volumeName string) error
 }
 
+type containerLifecycleInspector interface {
+	StopContainer(ctx context.Context, containerID string) error
+	StartContainer(ctx context.Context, containerID string) error
+	StopSlotContainers(ctx context.Context, slotID string) error
+}
+
+type gatewayPauserResumer interface {
+	PauseGateway(ctx context.Context, slotID string) error
+	ResumeGateway(ctx context.Context, slotID string, allowedDomains []string, forwardPorts []contracts.PortSpec) (containerID string, networkName string, mappings map[string]string, recreated bool, err error)
+}
+
+type instanceIDSetter interface {
+	SetInstanceID(id string)
+}
+
 // Dependencies wires all orchestrator subsystems into the Lease Manager.
 type Dependencies struct {
 	StateDir              string
+	InstanceID            string
 	IdleLimitSec          int64
 	EphemeralIdleLimitSec int64
 	ConfigLoader          contracts.ConfigLoader
@@ -80,6 +97,7 @@ type controlState struct {
 // Manager implements contracts.LeaseManager and exposes telemetry and operator controls.
 type Manager struct {
 	deps                  Dependencies
+	instanceID            string
 	idleLimitSec          int64
 	ephemeralIdleLimitSec int64
 	fastInterval          time.Duration
@@ -114,8 +132,17 @@ func New(deps Dependencies) *Manager {
 	if deps.Validator == nil {
 		deps.Validator = validator.NewValidator()
 	}
+	instID := contracts.ResolveInstanceID(deps.InstanceID, deps.StateDir)
 	if deps.DockerInspect == nil {
-		deps.DockerInspect = &dockerCLIInspector{}
+		deps.DockerInspect = &dockerCLIInspector{instanceID: instID}
+	}
+	if instID != "" {
+		if setter, ok := deps.Gateway.(instanceIDSetter); ok {
+			setter.SetInstanceID(instID)
+		}
+		if setter, ok := deps.Devcontainer.(instanceIDSetter); ok {
+			setter.SetInstanceID(instID)
+		}
 	}
 	fastInt := deps.FastCleanInterval
 	if fastInt <= 0 {
@@ -128,6 +155,7 @@ func New(deps Dependencies) *Manager {
 
 	m := &Manager{
 		deps:                  deps,
+		instanceID:            instID,
 		idleLimitSec:          deps.IdleLimitSec,
 		ephemeralIdleLimitSec: deps.EphemeralIdleLimitSec,
 		fastInterval:          fastInt,
@@ -143,6 +171,11 @@ func New(deps Dependencies) *Manager {
 		m.loadControlState()
 	}
 	return m
+}
+
+// InstanceID returns the resolved orchestrator instance identifier used for resource isolation.
+func (m *Manager) InstanceID() string {
+	return m.instanceID
 }
 
 // ReconcileStartup scans STATE_DIR/leases/*.json and labeled Docker resources on daemon startup.
@@ -188,7 +221,7 @@ func (m *Manager) ReconcileStartup(ctx context.Context) error {
 			switch rec.State {
 			case contracts.SlotStateActive, contracts.SlotStateParked:
 				exists := true
-				if rec.PrimaryContainerID != "" && m.deps.DockerInspect != nil {
+				if rec.State == contracts.SlotStateActive && rec.PrimaryContainerID != "" && m.deps.DockerInspect != nil {
 					ex, exErr := m.deps.DockerInspect.ContainerExists(ctx, rec.PrimaryContainerID)
 					if exErr == nil {
 						exists = ex
@@ -243,9 +276,13 @@ func (m *Manager) ReconcileStartup(ctx context.Context) error {
 		}
 	}
 
-	// Clean up orphaned labeled containers and networks not belonging to any live re-attached slot.
+	// Clean up orphaned labeled containers and networks not belonging to any live re-attached slot
+	// within this orchestrator instance.
 	if m.deps.DockerInspect != nil {
 		for _, ctr := range containers {
+			if ctr.InstanceID != "" && m.instanceID != "" && ctr.InstanceID != m.instanceID {
+				continue
+			}
 			if ctr.SlotID != "" && !liveSlotIDs[ctr.SlotID] && !liveContainers[ctr.ID] {
 				_ = m.deps.DockerInspect.RemoveContainer(ctx, ctr.ID)
 			}
@@ -457,19 +494,27 @@ func (m *Manager) Acquire(ctx context.Context, req contracts.AcquireRequest) (*c
 
 	if m.deps.DockerInspect != nil {
 		if rec.WorkspaceVolume != "" {
-			if err := m.deps.DockerInspect.EnsureVolume(ctx, rec.WorkspaceVolume, map[string]string{
+			volLabels := map[string]string{
 				"agent-devcontainer.slot": slotID,
 				"agent-devcontainer.role": "workspace",
-			}); err != nil {
+			}
+			if m.instanceID != "" {
+				volLabels[contracts.InstanceLabelKey] = m.instanceID
+			}
+			if err := m.deps.DockerInspect.EnsureVolume(ctx, rec.WorkspaceVolume, volLabels); err != nil {
 				return abortCreating(err)
 			}
 		}
 		for _, dv := range dataVolumes {
 			if dv != "" {
-				if err := m.deps.DockerInspect.EnsureVolume(ctx, dv, map[string]string{
+				volLabels := map[string]string{
 					"agent-devcontainer.slot": slotID,
 					"agent-devcontainer.role": "data",
-				}); err != nil {
+				}
+				if m.instanceID != "" {
+					volLabels[contracts.InstanceLabelKey] = m.instanceID
+				}
+				if err := m.deps.DockerInspect.EnsureVolume(ctx, dv, volLabels); err != nil {
 					return abortCreating(err)
 				}
 			}
@@ -664,12 +709,27 @@ func (m *Manager) tryReuseWarmSlot(
 	}()
 
 	revertParked := func() {
+		cleanCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		_ = m.stopSlotContainers(cleanCtx, candidate)
+		cancel()
 		m.mu.Lock()
 		if cur, ok := m.slots[candidate.SlotID]; ok && contracts.CanTransition(cur.State, contracts.SlotStateParked) {
 			cur.State = contracts.SlotStateParked
 		}
 		m.mu.Unlock()
 	}
+
+	// Parked slots have stopped containers; start gateway first and ensure devcontainer is running.
+	candidateForStart := *candidate
+	candidateForStart.State = contracts.SlotStateParked
+	if _, err := m.ensureSlotRunning(ctx, &candidateForStart, allowedHosts); err != nil {
+		revertParked()
+		return nil, false, err
+	}
+	candidate.GatewayContainerID = candidateForStart.GatewayContainerID
+	candidate.PrimaryContainerID = candidateForStart.PrimaryContainerID
+	candidate.NetworkName = candidateForStart.NetworkName
+	candidate.ForwardPorts = candidateForStart.ForwardPorts
 
 	if m.deps.GitOps != nil && len(candidate.Repos) != 0 {
 		inspected, err := m.deps.GitOps.InspectSlotRepos(ctx, candidate.SlotID, candidate.Repos, "")
@@ -691,9 +751,11 @@ func (m *Manager) tryReuseWarmSlot(
 	}
 
 	if m.deps.Gateway != nil {
-		if err := m.deps.Gateway.UpdateAllowedHosts(ctx, candidate.SlotID, allowedHosts); err != nil {
-			revertParked()
-			return nil, false, err
+		if _, isResumer := m.deps.Gateway.(gatewayPauserResumer); !isResumer {
+			if err := m.deps.Gateway.UpdateAllowedHosts(ctx, candidate.SlotID, allowedHosts); err != nil {
+				revertParked()
+				return nil, false, err
+			}
 		}
 	}
 
@@ -711,6 +773,10 @@ func (m *Manager) tryReuseWarmSlot(
 	}
 	cur.Holder = holder
 	cur.AllowedHosts = append([]string(nil), allowedHosts...)
+	cur.PrimaryContainerID = candidate.PrimaryContainerID
+	cur.GatewayContainerID = candidate.GatewayContainerID
+	cur.NetworkName = candidate.NetworkName
+	cur.ForwardPorts = copyStringMap(candidate.ForwardPorts)
 	cur.LeaseTokenSHA256 = sha256Hex(leaseToken)
 	if strings.TrimSpace(req.SessionID) != "" {
 		cur.SessionSHA256 = sha256Hex(req.SessionID)
@@ -942,32 +1008,66 @@ func (m *Manager) Release(ctx context.Context, req contracts.ReleaseRequest) (*c
 	}, nil
 }
 
-// Park suspends an active slot while preserving its lease and workspace volume.
-func (m *Manager) Park(_ context.Context, req contracts.ParkRequest) (*contracts.ParkResponse, error) {
+// Park suspends an active slot while stopping all slot containers (devcontainer and gateway)
+// and preserving its lease and workspace volume.
+func (m *Manager) Park(ctx context.Context, req contracts.ParkRequest) (*contracts.ParkResponse, error) {
 	holder := normalizeHolder(req.Holder)
 
 	m.mu.Lock()
-	defer m.mu.Unlock()
-
 	rec, ok := m.slots[req.SlotID]
 	if !ok {
+		m.mu.Unlock()
 		return nil, contracts.NewError(contracts.ErrSlotNotFound, fmt.Sprintf("slot %q not found", req.SlotID))
 	}
 	if rec.Holder != "" && holder != rec.Holder {
+		m.mu.Unlock()
 		return nil, contracts.NewError(contracts.ErrHolderForbidden, fmt.Sprintf("slot %q is held by %q", req.SlotID, rec.Holder))
 	}
 	if !contracts.CanTransition(rec.State, contracts.SlotStateParked) {
-		return nil, contracts.NewError(contracts.ErrInvalidState, fmt.Sprintf("cannot park slot in state %s", rec.State))
+		state := rec.State
+		m.mu.Unlock()
+		return nil, contracts.NewError(contracts.ErrInvalidState, fmt.Sprintf("cannot park slot in state %s", state))
 	}
-	rec.State = contracts.SlotStateParked
-	rec.Reason = req.Reason
-	rec.LastActivityAt = time.Now().UTC()
-	if err := m.persistLease(rec); err != nil {
+	if m.activeExecs[req.SlotID] != 0 {
+		m.mu.Unlock()
+		return nil, contracts.NewError(contracts.ErrSlotBusy, fmt.Sprintf("slot %q has active foreground exec commands", req.SlotID))
+	}
+	snap := *rec
+	m.activeExecs[req.SlotID]++
+	m.mu.Unlock()
+
+	defer func() {
+		m.mu.Lock()
+		if m.activeExecs[req.SlotID] <= 1 {
+			delete(m.activeExecs, req.SlotID)
+		} else {
+			m.activeExecs[req.SlotID]--
+		}
+		m.mu.Unlock()
+	}()
+
+	if err := m.stopSlotContainers(ctx, &snap); err != nil {
+		return nil, err
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cur, ok := m.slots[req.SlotID]
+	if !ok {
+		return nil, contracts.NewError(contracts.ErrSlotNotFound, fmt.Sprintf("slot %q not found", req.SlotID))
+	}
+	if !contracts.CanTransition(cur.State, contracts.SlotStateParked) {
+		return nil, contracts.NewError(contracts.ErrInvalidState, fmt.Sprintf("cannot park slot in state %s", cur.State))
+	}
+	cur.State = contracts.SlotStateParked
+	cur.Reason = req.Reason
+	cur.LastActivityAt = time.Now().UTC()
+	if err := m.persistLease(cur); err != nil {
 		return nil, err
 	}
 	return &contracts.ParkResponse{
-		SlotID: rec.SlotID,
-		State:  rec.State,
+		SlotID: cur.SlotID,
+		State:  cur.State,
 	}, nil
 }
 
@@ -1009,27 +1109,68 @@ func (m *Manager) Resume(ctx context.Context, req contracts.ResumeRequest) (*con
 			m.mu.Unlock()
 			return nil, contracts.NewError(contracts.ErrHolderForbidden, fmt.Sprintf("slot %q belongs to holder %q", matched.SlotID, matched.Holder))
 		}
+		snap := *matched
+		snap.AllowedHosts = append([]string(nil), matched.AllowedHosts...)
+		snap.DataVolumes = append([]string(nil), matched.DataVolumes...)
+		snap.ForwardPorts = copyStringMap(matched.ForwardPorts)
+		snap.Repos = append([]contracts.RepoStatus(nil), matched.Repos...)
+		m.activeExecs[matched.SlotID]++
+		m.mu.Unlock()
+
+		releaseActive := func() {
+			m.mu.Lock()
+			if m.activeExecs[snap.SlotID] <= 1 {
+				delete(m.activeExecs, snap.SlotID)
+			} else {
+				m.activeExecs[snap.SlotID]--
+			}
+			m.mu.Unlock()
+		}
+
+		recreated, ensureErr := m.ensureSlotRunning(ctx, &snap, req.AllowHosts)
+		if ensureErr != nil {
+			releaseActive()
+			return nil, ensureErr
+		}
+
 		leaseToken, err := generateRandomHex(32)
 		if err != nil {
-			m.mu.Unlock()
+			releaseActive()
 			return nil, contracts.WrapError(contracts.ErrInternal, "generate lease token", err)
 		}
-		if matched.State == contracts.SlotStateParked && contracts.CanTransition(matched.State, contracts.SlotStateActive) {
-			matched.State = contracts.SlotStateActive
+
+		m.mu.Lock()
+		if m.activeExecs[snap.SlotID] <= 1 {
+			delete(m.activeExecs, snap.SlotID)
+		} else {
+			m.activeExecs[snap.SlotID]--
 		}
-		matched.Holder = holder
-		matched.LeaseTokenSHA256 = sha256Hex(leaseToken)
+		cur, ok := m.slots[snap.SlotID]
+		if !ok {
+			m.mu.Unlock()
+			return nil, contracts.NewError(contracts.ErrSlotNotFound, fmt.Sprintf("slot %q not found", snap.SlotID))
+		}
+		if cur.State == contracts.SlotStateParked && contracts.CanTransition(cur.State, contracts.SlotStateActive) {
+			cur.State = contracts.SlotStateActive
+		}
+		cur.Holder = holder
+		cur.PrimaryContainerID = snap.PrimaryContainerID
+		cur.GatewayContainerID = snap.GatewayContainerID
+		cur.NetworkName = snap.NetworkName
+		cur.ForwardPorts = copyStringMap(snap.ForwardPorts)
+		cur.AllowedHosts = mergeUniqueStrings(cur.AllowedHosts, req.AllowHosts)
+		cur.LeaseTokenSHA256 = sha256Hex(leaseToken)
 		if strings.TrimSpace(req.SessionID) != "" {
-			matched.SessionSHA256 = sha256Hex(req.SessionID)
+			cur.SessionSHA256 = sha256Hex(req.SessionID)
 		}
-		matched.LastActivityAt = time.Now().UTC()
-		matched.Reason = ""
-		cp := *matched
-		_ = m.persistLease(matched)
+		cur.LastActivityAt = time.Now().UTC()
+		cur.Reason = ""
+		cp := *cur
+		_ = m.persistLease(cur)
 		m.mu.Unlock()
 
 		return &contracts.ResumeResponse{
-			AcquireResponse: *buildAcquireResponse(&cp, leaseToken, true),
+			AcquireResponse: *buildAcquireResponse(&cp, leaseToken, !recreated),
 			RestoredFrom:    "slot:" + cp.SlotID,
 		}, nil
 	}
@@ -1387,12 +1528,65 @@ func (m *Manager) LeaseCheck(ctx context.Context, req contracts.LeaseCheckReques
 }
 
 // Status returns v1 telemetry for all live/transitioning slots (filtered optionally by project)
-// along with the current exec Admission Queue depth.
-func (m *Manager) Status(_ context.Context, projectFilter string) ([]contracts.SlotTelemetryV1, int, error) {
+// along with the current exec Admission Queue depth. Active slots refresh live repo git state.
+func (m *Manager) Status(ctx context.Context, projectFilter string) ([]contracts.SlotTelemetryV1, int, error) {
 	filter := strings.TrimSpace(projectFilter)
+
+	type inspectTarget struct {
+		slotID string
+		repos  []contracts.RepoStatus
+	}
+	var toInspect []inspectTarget
+
+	m.mu.Lock()
+	if m.deps.GitOps != nil {
+		for _, rec := range m.slots {
+			if rec.State != contracts.SlotStateActive || len(rec.Repos) == 0 {
+				continue
+			}
+			if filter != "" && rec.ProjectKey != filter && rec.ProjectLabel != filter && rec.RepoRoot != filter {
+				continue
+			}
+			toInspect = append(toInspect, inspectTarget{
+				slotID: rec.SlotID,
+				repos:  append([]contracts.RepoStatus(nil), rec.Repos...),
+			})
+		}
+	}
+	m.mu.Unlock()
+
+	refreshed := make(map[string][]contracts.RepoStatus, len(toInspect))
+	if len(toInspect) > 0 && m.deps.GitOps != nil {
+		inspectCtx := ctx
+		if inspectCtx == nil {
+			inspectCtx = context.Background()
+		}
+		var cancel context.CancelFunc
+		if _, hasDeadline := inspectCtx.Deadline(); !hasDeadline {
+			inspectCtx, cancel = context.WithTimeout(inspectCtx, 5*time.Second)
+		}
+		for _, item := range toInspect {
+			if inspectCtx.Err() != nil {
+				break
+			}
+			if updated, err := m.deps.GitOps.InspectSlotRepos(inspectCtx, item.slotID, item.repos, ""); err == nil && len(updated) > 0 {
+				refreshed[item.slotID] = updated
+			}
+		}
+		if cancel != nil {
+			cancel()
+		}
+	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	for slotID, updated := range refreshed {
+		if rec, ok := m.slots[slotID]; ok && rec.State == contracts.SlotStateActive {
+			rec.Repos = updated
+			_ = m.persistLease(rec)
+		}
+	}
 
 	now := time.Now().UTC()
 	slots := make([]contracts.SlotTelemetryV1, 0, len(m.slots))
@@ -1838,6 +2032,186 @@ func (m *Manager) popEvictableSlotLocked() *contracts.LeaseRecord {
 	return nil
 }
 
+func (m *Manager) stopSlotContainers(ctx context.Context, rec *contracts.LeaseRecord) error {
+	if rec == nil {
+		return nil
+	}
+	var firstErr error
+	if lc, ok := m.deps.DockerInspect.(containerLifecycleInspector); ok {
+		if err := lc.StopSlotContainers(ctx, rec.SlotID); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		if rec.PrimaryContainerID != "" {
+			if err := lc.StopContainer(ctx, rec.PrimaryContainerID); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	if m.deps.Gateway != nil {
+		if pauser, ok := m.deps.Gateway.(gatewayPauserResumer); ok {
+			if err := pauser.PauseGateway(ctx, rec.SlotID); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		} else if lc, ok := m.deps.DockerInspect.(containerLifecycleInspector); ok && rec.GatewayContainerID != "" {
+			if err := lc.StopContainer(ctx, rec.GatewayContainerID); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	return firstErr
+}
+
+func (m *Manager) ensureSlotRunning(ctx context.Context, snap *contracts.LeaseRecord, extraAllowHosts []string) (bool, error) {
+	if snap == nil {
+		return false, nil
+	}
+	effectiveHosts := mergeUniqueStrings(snap.AllowedHosts, extraAllowHosts)
+	var portSpecs []contracts.PortSpec
+	for k := range snap.ForwardPorts {
+		if p, err := strconv.Atoi(k); err == nil && p > 0 {
+			portSpecs = append(portSpecs, contracts.PortSpec{Port: p})
+		}
+	}
+	sort.Slice(portSpecs, func(i, j int) bool { return portSpecs[i].Port < portSpecs[j].Port })
+
+	// 1. Start or resume gateway-slot-* BEFORE starting/resuming the devcontainer.
+	gwRecreated := false
+	if m.deps.Gateway != nil {
+		if resumer, ok := m.deps.Gateway.(gatewayPauserResumer); ok {
+			gwID, netName, mappings, recFlag, err := resumer.ResumeGateway(ctx, snap.SlotID, effectiveHosts, portSpecs)
+			if err != nil {
+				return false, err
+			}
+			snap.GatewayContainerID = gwID
+			if netName != "" {
+				snap.NetworkName = netName
+			}
+			if len(mappings) > 0 {
+				snap.ForwardPorts = mappings
+			}
+			gwRecreated = recFlag
+		} else if snap.State == contracts.SlotStateParked {
+			gwID, netName, mappings, err := m.deps.Gateway.StartGateway(ctx, snap.SlotID, effectiveHosts, portSpecs)
+			if err != nil {
+				return false, err
+			}
+			snap.GatewayContainerID = gwID
+			if netName != "" {
+				snap.NetworkName = netName
+			}
+			if len(mappings) > 0 {
+				snap.ForwardPorts = mappings
+			}
+			gwRecreated = true
+		} else if len(extraAllowHosts) > 0 {
+			if err := m.deps.Gateway.UpdateAllowedHosts(ctx, snap.SlotID, effectiveHosts); err != nil {
+				return false, err
+			}
+		}
+	}
+
+	// 2. Verify the slot's devcontainer actually exists and is running; restart or recreate if not.
+	running := false
+	inspectedOK := false
+	if !gwRecreated && snap.PrimaryContainerID != "" && m.deps.DockerInspect != nil {
+		ex, exErr := m.deps.DockerInspect.ContainerExists(ctx, snap.PrimaryContainerID)
+		if exErr == nil {
+			inspectedOK = true
+			running = ex
+		}
+	}
+	if running {
+		return false, nil
+	}
+
+	if !gwRecreated && snap.PrimaryContainerID != "" {
+		if lc, ok := m.deps.DockerInspect.(containerLifecycleInspector); ok {
+			if startErr := lc.StartContainer(ctx, snap.PrimaryContainerID); startErr == nil {
+				if ex, exErr := m.deps.DockerInspect.ContainerExists(ctx, snap.PrimaryContainerID); exErr == nil && ex {
+					return false, nil
+				}
+			}
+		}
+	}
+
+	if m.deps.Devcontainer != nil && (inspectedOK || gwRecreated || snap.State == contracts.SlotStateParked || snap.PrimaryContainerID == "") {
+		newCID, err := m.recreateSlotDevcontainer(ctx, snap)
+		if err != nil {
+			return false, err
+		}
+		snap.PrimaryContainerID = newCID
+		return true, nil
+	}
+
+	return false, nil
+}
+
+func (m *Manager) recreateSlotDevcontainer(ctx context.Context, snap *contracts.LeaseRecord) (string, error) {
+	wsFolder := ""
+	cfgPath := ""
+	remoteUser := ""
+
+	if m.deps.StateDir != "" {
+		genDir := filepath.Join(m.deps.StateDir, "generated", snap.SlotID)
+		candidate := filepath.Join(genDir, "devcontainer.json")
+		if _, err := os.Stat(candidate); err == nil {
+			wsFolder = genDir
+			cfgPath = candidate
+		}
+	}
+
+	if cfgPath == "" && m.deps.ConfigLoader != nil && m.deps.StateDir != "" && (snap.RepoRoot != "" || snap.InlineConfigJSON != "") {
+		discovered, err := m.deps.ConfigLoader.Discover(ctx, snap.RepoRoot, snap.InlineConfigJSON)
+		if err == nil && discovered != nil {
+			var slotCPUs float64
+			if discovered.Merged != nil {
+				remoteUser = discovered.Merged.RemoteUser
+				if discovered.Merged.HostRequirements != nil && discovered.Merged.HostRequirements.CPUs > 0 {
+					slotCPUs = discovered.Merged.HostRequirements.CPUs
+				}
+			}
+			peakBytes := snap.RAMPeakBytes
+			if peakBytes <= 0 {
+				peakBytes = defaultSlotMemoryBytes
+			}
+			plan, genErr := m.deps.ConfigLoader.GenerateSlotConfig(ctx, discovered, contracts.ComposeGenOptions{
+				SlotID:          snap.SlotID,
+				StateDir:        m.deps.StateDir,
+				MainRepoName:    snap.MainRepoName,
+				WorkspaceVolume: snap.WorkspaceVolume,
+				NetworkName:     snap.NetworkName,
+				GatewayHost:     "gateway-" + snap.SlotID,
+				GatewayPort:     3128,
+				CPUs:            slotCPUs,
+				MemoryBytes:     peakBytes,
+				CgroupParent:    effectiveCgroupParent(m.deps.CgroupParent),
+				DataVolumes:     snap.DataVolumes,
+			})
+			if genErr == nil && plan != nil {
+				wsFolder = plan.SlotDir
+				cfgPath = plan.DevcontainerJSONPath
+			}
+		}
+	}
+
+	if wsFolder == "" {
+		if snap.RepoRoot != "" {
+			wsFolder = snap.RepoRoot
+		} else {
+			wsFolder = os.TempDir()
+		}
+	}
+
+	newCID, err := m.deps.Devcontainer.Up(ctx, snap.SlotID, wsFolder, cfgPath)
+	if err != nil {
+		return "", err
+	}
+	if !snap.InlineConfig && m.deps.Auth != nil && newCID != "" && snap.ProjectKey != "" {
+		_, _ = m.deps.Auth.ProvisionSigningKey(ctx, snap.ProjectKey, newCID, remoteUser)
+	}
+	return newCID, nil
+}
+
 func (m *Manager) cleanupSlotResources(ctx context.Context, rec *contracts.LeaseRecord, removeWorkspace bool) {
 	if rec == nil {
 		return
@@ -2139,7 +2513,9 @@ func copyEnvWithoutForgeTokens(in map[string]string) map[string]string {
 	return out
 }
 
-type dockerCLIInspector struct{}
+type dockerCLIInspector struct {
+	instanceID string
+}
 
 func (d *dockerCLIInspector) ContainerExists(ctx context.Context, containerID string) (bool, error) {
 	if _, err := exec.LookPath("docker"); err != nil {
@@ -2150,6 +2526,67 @@ func (d *dockerCLIInspector) ContainerExists(ctx context.Context, containerID st
 		return false, nil
 	}
 	return strings.TrimSpace(string(out)) == "true", nil
+}
+
+func (d *dockerCLIInspector) StopContainer(ctx context.Context, containerID string) error {
+	if strings.TrimSpace(containerID) == "" {
+		return nil
+	}
+	if _, err := exec.LookPath("docker"); err != nil {
+		if errors.Is(err, exec.ErrNotFound) {
+			return nil
+		}
+		return err
+	}
+	out, err := exec.CommandContext(ctx, "docker", "stop", containerID).CombinedOutput()
+	if err != nil && !isDockerNotFoundOutput(string(out)) {
+		return contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("stop container %q (%s)", containerID, strings.TrimSpace(string(out))), err)
+	}
+	return nil
+}
+
+func (d *dockerCLIInspector) StartContainer(ctx context.Context, containerID string) error {
+	if strings.TrimSpace(containerID) == "" {
+		return contracts.NewError(contracts.ErrInvalidArgument, "containerID is required")
+	}
+	if _, err := exec.LookPath("docker"); err != nil {
+		return err
+	}
+	out, err := exec.CommandContext(ctx, "docker", "start", containerID).CombinedOutput()
+	if err != nil {
+		return contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("start container %q (%s)", containerID, strings.TrimSpace(string(out))), err)
+	}
+	return nil
+}
+
+func (d *dockerCLIInspector) StopSlotContainers(ctx context.Context, slotID string) error {
+	if strings.TrimSpace(slotID) == "" {
+		return nil
+	}
+	if _, err := exec.LookPath("docker"); err != nil {
+		if errors.Is(err, exec.ErrNotFound) {
+			return nil
+		}
+		return err
+	}
+	args := []string{"ps", "-q", "--filter", "label=agent-devcontainer.slot=" + slotID}
+	if d.instanceID != "" {
+		args = append(args, "--filter", "label="+contracts.InstanceLabelKey+"="+d.instanceID)
+	}
+	cOut, err := exec.CommandContext(ctx, "docker", args...).Output()
+	if err != nil {
+		return nil
+	}
+	ids := strings.Fields(string(cOut))
+	if len(ids) == 0 {
+		return nil
+	}
+	stopArgs := append([]string{"stop"}, ids...)
+	out, err := exec.CommandContext(ctx, "docker", stopArgs...).CombinedOutput()
+	if err != nil && !isDockerNotFoundOutput(string(out)) {
+		return contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("stop containers for slot %q (%s)", slotID, strings.TrimSpace(string(out))), err)
+	}
+	return nil
 }
 
 func (d *dockerCLIInspector) ContainerCPUUsagePercent(ctx context.Context, containerID string) (float64, error) {
@@ -2168,11 +2605,16 @@ func (d *dockerCLIInspector) ListLabeledResources(ctx context.Context) ([]Labele
 	if _, err := exec.LookPath("docker"); err != nil {
 		return nil, nil, err
 	}
+	psArgs := []string{"ps", "-aq", "--filter", "label=agent-devcontainer.slot"}
+	if d.instanceID != "" {
+		psArgs = append(psArgs, "--filter", "label="+contracts.InstanceLabelKey+"="+d.instanceID)
+	}
 	var containers []LabeledContainer
-	cOut, err := exec.CommandContext(ctx, "docker", "ps", "-aq", "--filter", "label=agent-devcontainer.slot").Output()
+	cOut, err := exec.CommandContext(ctx, "docker", psArgs...).Output()
 	if err == nil {
 		for _, id := range strings.Fields(string(cOut)) {
-			slotOut, _ := exec.CommandContext(ctx, "docker", "inspect", "-f", "{{index .Config.Labels \"agent-devcontainer.slot\"}}|{{index .Config.Labels \"agent-devcontainer.role\"}}", id).Output()
+			slotOut, _ := exec.CommandContext(ctx, "docker", "inspect", "-f",
+				`{{index .Config.Labels "agent-devcontainer.slot"}}|{{index .Config.Labels "agent-devcontainer.role"}}|{{index .Config.Labels "ado.instance"}}`, id).Output()
 			parts := strings.Split(strings.TrimSpace(string(slotOut)), "|")
 			lc := LabeledContainer{ID: id}
 			if len(parts) >= 1 {
@@ -2181,15 +2623,29 @@ func (d *dockerCLIInspector) ListLabeledResources(ctx context.Context) ([]Labele
 			if len(parts) >= 2 {
 				lc.Role = parts[1]
 			}
+			if len(parts) >= 3 {
+				lc.InstanceID = parts[2]
+			}
 			containers = append(containers, lc)
 		}
 	}
+	netArgs := []string{"network", "ls", "-q", "--filter", "label=agent-devcontainer.slot"}
+	if d.instanceID != "" {
+		netArgs = append(netArgs, "--filter", "label="+contracts.InstanceLabelKey+"="+d.instanceID)
+	}
 	var networks []string
-	nOut, err := exec.CommandContext(ctx, "docker", "network", "ls", "-q", "--filter", "label=agent-devcontainer.slot").Output()
+	nOut, err := exec.CommandContext(ctx, "docker", netArgs...).Output()
 	if err == nil {
 		networks = strings.Fields(string(nOut))
 	}
 	return containers, networks, nil
+}
+
+func isDockerNotFoundOutput(out string) bool {
+	lo := strings.ToLower(out)
+	return strings.Contains(lo, "no such container") ||
+		strings.Contains(lo, "is not running") ||
+		strings.Contains(lo, "not found")
 }
 
 func (d *dockerCLIInspector) RemoveContainer(ctx context.Context, containerID string) error {

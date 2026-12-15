@@ -358,3 +358,99 @@ func TestEnsurePoolCgroupWritesCPUMax(t *testing.T) {
 		t.Fatalf("expected cpu.max not to be written when PoolCPULimit==0, err=%v", err)
 	}
 }
+
+func TestEnsurePoolCgroupEnablesSubtreeControllers(t *testing.T) {
+	parentDir := t.TempDir()
+	subtreeFile := filepath.Join(parentDir, "cgroup.subtree_control")
+	if err := os.WriteFile(subtreeFile, []byte("pids\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cgDir := filepath.Join(parentDir, "agent-devcontainer")
+	s := New(Config{
+		PoolLimitBytes:  10000,
+		PoolCPULimit:    4.0,
+		MemoryHighRatio: 0.85,
+		CgroupRoot:      cgDir,
+	})
+	if err := s.EnsurePoolCgroup(context.Background()); err != nil {
+		t.Fatalf("EnsurePoolCgroup failed: %v", err)
+	}
+	gotSubtree, err := os.ReadFile(subtreeFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Last write enables +cpu (after +memory).
+	if strings.TrimSpace(string(gotSubtree)) != "+cpu" {
+		t.Fatalf("expected subtree_control to receive +cpu, got %q", string(gotSubtree))
+	}
+	if _, err := os.Stat(filepath.Join(cgDir, "memory.high")); err != nil {
+		t.Fatalf("expected memory.high to exist: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(cgDir, "cpu.max")); err != nil {
+		t.Fatalf("expected cpu.max to exist: %v", err)
+	}
+}
+
+func TestCheckCgroupV2(t *testing.T) {
+	// 1. Missing cgroup.controllers
+	baseEmpty := t.TempDir()
+	status, _, hint := CheckCgroupV2(baseEmpty, filepath.Join(baseEmpty, "agent-devcontainer"), false)
+	if status != "warn" || hint == "" {
+		t.Fatalf("expected warn with hint when controllers missing, got status=%q hint=%q", status, hint)
+	}
+
+	// 2. cgroup.controllers missing memory
+	baseNoMem := t.TempDir()
+	if err := os.WriteFile(filepath.Join(baseNoMem, "cgroup.controllers"), []byte("cpu pids\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	status, _, _ = CheckCgroupV2(baseNoMem, filepath.Join(baseNoMem, "agent-devcontainer"), false)
+	if status != "warn" {
+		t.Fatalf("expected warn when memory controller missing, got %q", status)
+	}
+
+	// 3. cgroup.controllers has memory, but pool cgroup directory does not exist (false-ok regression)
+	baseMissingPool := t.TempDir()
+	if err := os.WriteFile(filepath.Join(baseMissingPool, "cgroup.controllers"), []byte("cpu memory pids\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	status, msg, hint := CheckCgroupV2(baseMissingPool, filepath.Join(baseMissingPool, "agent-devcontainer"), false)
+	if status != "warn" || !strings.Contains(hint, "cgroup: host") {
+		t.Fatalf("expected warn with actionable compose hint when pool dir missing, got status=%q msg=%q hint=%q", status, msg, hint)
+	}
+
+	// 4. Pool dir exists, but memory.high is missing
+	poolDir := filepath.Join(baseMissingPool, "agent-devcontainer")
+	if err := os.MkdirAll(poolDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	status, _, hint = CheckCgroupV2(baseMissingPool, poolDir, false)
+	if status != "warn" || !strings.Contains(hint, "cgroup.subtree_control") {
+		t.Fatalf("expected warn when memory.high missing, got status=%q hint=%q", status, hint)
+	}
+
+	// 5. memory.high exists and is writable -> ok (when CPU not required)
+	if err := os.WriteFile(filepath.Join(poolDir, "memory.high"), []byte("8500\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	status, _, _ = CheckCgroupV2(baseMissingPool, poolDir, false)
+	if status != "ok" {
+		t.Fatalf("expected ok when memory.high writable, got %q", status)
+	}
+
+	// 6. CPU required but cpu.max missing -> warn
+	status, _, hint = CheckCgroupV2(baseMissingPool, poolDir, true)
+	if status != "warn" || !strings.Contains(hint, "+cpu") {
+		t.Fatalf("expected warn when cpu.max missing with requireCPU=true, got status=%q hint=%q", status, hint)
+	}
+
+	// 7. cpu.max writable -> ok
+	if err := os.WriteFile(filepath.Join(poolDir, "cpu.max"), []byte("200000 100000\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	status, _, _ = CheckCgroupV2(baseMissingPool, poolDir, true)
+	if status != "ok" {
+		t.Fatalf("expected ok when memory.high and cpu.max writable, got %q", status)
+	}
+}

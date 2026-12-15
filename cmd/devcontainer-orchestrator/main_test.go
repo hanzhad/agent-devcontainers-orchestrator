@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -578,5 +579,198 @@ func TestLoadDaemonRuntimeConfig_PoolCPULimitAndDefaults(t *testing.T) {
 		if _, err := loadDaemonRuntimeConfig(); !contracts.IsCode(err, contracts.ErrInvalidArgument) {
 			t.Fatalf("expected ErrInvalidArgument for POOL_CPU_LIMIT=%q, got %v", bad, err)
 		}
+	}
+}
+
+type noopEngineClient struct {
+	lastMethod string
+	lastReq    any
+}
+
+func (c *noopEngineClient) Call(_ context.Context, method string, req any, _ any) error {
+	c.lastMethod = method
+	c.lastReq = req
+	return nil
+}
+
+func (c *noopEngineClient) CallStream(_ context.Context, method string, req any, _, _ io.Writer) error {
+	c.lastMethod = method
+	c.lastReq = req
+	return nil
+}
+
+func TestCLISubcommandHelp(t *testing.T) {
+	cases := [][]string{
+		{"--help"},
+		{"-h"},
+		{"acquire", "--help"},
+		{"acquire", "-h"},
+		{"exec", "--help"},
+		{"exec", "-h"},
+		{"park", "--help"},
+		{"resume", "--help"},
+		{"release", "--help"},
+		{"fs", "--help"},
+		{"fs", "-h"},
+		{"fs", "read", "--help"},
+		{"fs", "read", "@main", "--help"},
+		{"init", "--help"},
+		{"doctor", "--help"},
+		{"status", "--help"},
+		{"auth-unlock", "--help"},
+		{"set-remote", "--help"},
+		{"lease-check", "--help"},
+		{"project", "--help"},
+		{"project", "create", "--help"},
+		{"project", "sync", "--help"},
+		{"operator", "--help"},
+		{"operator", "pool", "--help"},
+		{"operator", "logs", "--help"},
+		{"operator", "pause", "--help"},
+		{"operator", "quota", "--help"},
+		{"operator", "quota", "get", "--help"},
+		{"operator", "cache", "--help"},
+		{"operator", "cache", "prune", "--help"},
+		{"rescue", "--help"},
+		{"rescue", "list", "--help"},
+		{"rescue", "inspect", "--help"},
+		{"rescue", "annotate", "--help"},
+		{"rescue", "purge", "--help"},
+	}
+
+	client := &noopEngineClient{}
+	for _, args := range cases {
+		t.Run(strings.Join(args, "_"), func(t *testing.T) {
+			var out, errOut bytes.Buffer
+			code, err := runCLIWithClient(context.Background(), args, client, strings.NewReader(""), &out, &errOut)
+			if err != nil || code != 0 {
+				t.Fatalf("args=%v expected exit 0 and nil err, got code=%d err=%v", args, code, err)
+			}
+			if !strings.Contains(out.String(), "Usage:") {
+				t.Fatalf("args=%v expected Usage output on stdout, got %q", args, out.String())
+			}
+		})
+	}
+}
+
+func TestCLIStdinJSON_BOMAndDecodeError(t *testing.T) {
+	client := &noopEngineClient{}
+	ctx := context.Background()
+
+	// 1. fs --stdin-json strips leading UTF-8 BOM
+	var out, errOut bytes.Buffer
+	bomFS := "\xef\xbb\xbf" + `{"path":"README.md","start_line":1}`
+	code, err := runCLIWithClient(ctx, []string{
+		"fs", "read", "@main", "--project", "demo", "--stdin-json",
+	}, client, strings.NewReader(bomFS), &out, &errOut)
+	if err != nil || code != 0 {
+		t.Fatalf("fs with UTF-8 BOM failed: code=%d err=%v", code, err)
+	}
+	fsReq, ok := client.lastReq.(contracts.SlotFSRequest)
+	if !ok || fsReq.Path != "README.md" || fsReq.StartLine != 1 {
+		t.Fatalf("unexpected SlotFSRequest: %#v", client.lastReq)
+	}
+
+	// 2. project sync --stdin-json strips leading UTF-8 BOM
+	out.Reset()
+	bomSync := "\xef\xbb\xbf" + `{"name":"demo","remote_url":"https://example.com/demo.git"}`
+	code, err = runCLIWithClient(ctx, []string{
+		"project", "sync", "--stdin-json",
+	}, client, strings.NewReader(bomSync), &out, &errOut)
+	if err != nil || code != 0 {
+		t.Fatalf("project sync with UTF-8 BOM failed: code=%d err=%v", code, err)
+	}
+	syncReq, ok := client.lastReq.(contracts.ProjectSyncRequest)
+	if !ok || syncReq.Name != "demo" {
+		t.Fatalf("unexpected ProjectSyncRequest: %#v", client.lastReq)
+	}
+
+	// 3. Invalid JSON includes underlying decode error in returned message
+	out.Reset()
+	code, err = runCLIWithClient(ctx, []string{
+		"fs", "read", "@main", "--project", "demo", "--stdin-json",
+	}, client, strings.NewReader(`{not-valid-json`), &out, &errOut)
+	if code == 0 || !contracts.IsCode(err, contracts.ErrInvalidArgument) {
+		t.Fatalf("expected ErrInvalidArgument for invalid fs JSON, got code=%d err=%v", code, err)
+	}
+	if !strings.Contains(err.Error(), "invalid character") {
+		t.Fatalf("expected underlying JSON decode error in message, got %q", err.Error())
+	}
+
+	out.Reset()
+	code, err = runCLIWithClient(ctx, []string{
+		"project", "sync", "--stdin-json",
+	}, client, strings.NewReader(`{not-valid-json`), &out, &errOut)
+	if code == 0 || !contracts.IsCode(err, contracts.ErrInvalidArgument) {
+		t.Fatalf("expected ErrInvalidArgument for invalid project sync JSON, got code=%d err=%v", code, err)
+	}
+	if !strings.Contains(err.Error(), "invalid character") {
+		t.Fatalf("expected underlying JSON decode error in message, got %q", err.Error())
+	}
+}
+
+func TestDoctorChecks_CgroupV2(t *testing.T) {
+	cgBase := t.TempDir()
+	if err := os.WriteFile(filepath.Join(cgBase, "cgroup.controllers"), []byte("cpu memory pids\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	poolDir := filepath.Join(cgBase, "agent-devcontainer")
+
+	findCgroupCheck := func(resp *contracts.DoctorResponse) contracts.DoctorCheck {
+		for _, c := range resp.Checks {
+			if c.Name == "cgroups_v2" {
+				return c
+			}
+		}
+		t.Fatal("cgroups_v2 check not found in doctor response")
+		return contracts.DoctorCheck{}
+	}
+
+	// Pool cgroup missing -> warn (must NOT report false ok)
+	h := &DaemonHandlers{
+		CgroupBase: cgBase,
+		CgroupRoot: poolDir,
+	}
+	chk := findCgroupCheck(runDoctorChecks(context.Background(), h, contracts.DoctorRequest{}))
+	if chk.Status != "warn" || chk.Hint == "" {
+		t.Fatalf("expected warn with hint when pool cgroup missing, got %+v", chk)
+	}
+
+	// Pool cgroup and memory.high exist and writable -> ok
+	if err := os.MkdirAll(poolDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(poolDir, "memory.high"), []byte("1024\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	chk = findCgroupCheck(runDoctorChecks(context.Background(), h, contracts.DoctorRequest{}))
+	if chk.Status != "ok" {
+		t.Fatalf("expected ok when pool cgroup memory.high writable, got %+v", chk)
+	}
+}
+
+func TestResolvePoolCgroupConfig_SystemdVsCgroupfs(t *testing.T) {
+	// systemd driver -> .slice without leading slash
+	root, parent := resolvePoolCgroupConfig("", "systemd")
+	if root != "/sys/fs/cgroup/agent-devcontainer.slice" || parent != "agent-devcontainer.slice" {
+		t.Fatalf("systemd: got root=%q parent=%q", root, parent)
+	}
+
+	// cgroupfs driver -> /agent-devcontainer
+	root, parent = resolvePoolCgroupConfig("", "cgroupfs")
+	if root != "/sys/fs/cgroup/agent-devcontainer" || parent != "/agent-devcontainer" {
+		t.Fatalf("cgroupfs: got root=%q parent=%q", root, parent)
+	}
+
+	// empty / fallback driver -> /agent-devcontainer
+	root, parent = resolvePoolCgroupConfig("", "")
+	if root != "/sys/fs/cgroup/agent-devcontainer" || parent != "/agent-devcontainer" {
+		t.Fatalf("empty driver: got root=%q parent=%q", root, parent)
+	}
+
+	// explicit POOL_CGROUP_PARENT overrides driver detection
+	root, parent = resolvePoolCgroupConfig("custom.slice", "cgroupfs")
+	if filepath.ToSlash(root) != "/sys/fs/cgroup/custom.slice" || parent != "custom.slice" {
+		t.Fatalf("explicit slice: got root=%q parent=%q", root, parent)
 	}
 }

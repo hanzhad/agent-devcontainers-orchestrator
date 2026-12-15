@@ -227,3 +227,103 @@ func parseMemorySpec(spec string) (int64, error) {
 	}
 	return val, nil
 }
+
+func enableSubtreeControllers(dir string, controllers []string) error {
+	subtreePath := filepath.Join(dir, "cgroup.subtree_control")
+	raw, err := os.ReadFile(subtreePath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	enabled := make(map[string]bool)
+	for _, tok := range strings.Fields(string(raw)) {
+		enabled[tok] = true
+	}
+	for _, ctrl := range controllers {
+		if enabled[ctrl] {
+			continue
+		}
+		if err := os.WriteFile(subtreePath, []byte("+"+ctrl), 0o644); err != nil {
+			return fmt.Errorf("enable +%s in %s: %w", ctrl, subtreePath, err)
+		}
+		enabled[ctrl] = true
+	}
+	return nil
+}
+
+func checkFileWritable(path string) error {
+	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	return f.Close()
+}
+
+func hasToken(content, target string) bool {
+	for _, tok := range strings.Fields(content) {
+		if tok == target {
+			return true
+		}
+	}
+	return false
+}
+
+// CheckCgroupV2 verifies cgroups v2 controller availability and pool cgroup writability.
+func CheckCgroupV2(cgroupBase, poolCgroupDir string, requireCPU bool) (status, message, hint string) {
+	if strings.TrimSpace(cgroupBase) == "" {
+		cgroupBase = "/sys/fs/cgroup"
+	}
+	if strings.TrimSpace(poolCgroupDir) == "" {
+		poolCgroupDir = DefaultCgroupRoot
+	}
+
+	raw, err := os.ReadFile(filepath.Join(cgroupBase, "cgroup.controllers"))
+	if err != nil {
+		return "warn",
+			"cgroups v2 controllers file not readable",
+			"Ensure Linux cgroup v2 is enabled and mount /sys/fs/cgroup:/sys/fs/cgroup:rw with cgroup: host."
+	}
+	if !hasToken(string(raw), "memory") {
+		return "warn",
+			"cgroups v2 memory controller not listed",
+			"Enable memory cgroup controller in kernel boot args."
+	}
+
+	info, err := os.Stat(poolCgroupDir)
+	if err != nil || !info.IsDir() {
+		return "warn",
+			fmt.Sprintf("pool cgroup directory %s does not exist (Layer 3 enforcement inactive)", poolCgroupDir),
+			"Mount /sys/fs/cgroup:/sys/fs/cgroup:rw and set cgroup: host in deploy/docker-compose.yml."
+	}
+
+	highPath := filepath.Join(poolCgroupDir, "memory.high")
+	if err := checkFileWritable(highPath); err != nil {
+		if os.IsNotExist(err) {
+			return "warn",
+				fmt.Sprintf("pool cgroup %s is missing memory.high (memory controller not delegated)", poolCgroupDir),
+				"Enable +memory in parent cgroup.subtree_control and mount /sys/fs/cgroup:/sys/fs/cgroup:rw with cgroup: host."
+		}
+		return "warn",
+			fmt.Sprintf("pool cgroup memory.high at %s is not writable: %v", highPath, err),
+			"Mount /sys/fs/cgroup:/sys/fs/cgroup:rw and set cgroup: host in deploy/docker-compose.yml."
+	}
+
+	if requireCPU {
+		cpuMaxPath := filepath.Join(poolCgroupDir, "cpu.max")
+		if err := checkFileWritable(cpuMaxPath); err != nil {
+			if os.IsNotExist(err) {
+				return "warn",
+					fmt.Sprintf("pool cgroup %s is missing cpu.max while POOL_CPU_LIMIT is set", poolCgroupDir),
+					"Enable +cpu in parent cgroup.subtree_control and mount /sys/fs/cgroup:/sys/fs/cgroup:rw with cgroup: host."
+			}
+			return "warn",
+				fmt.Sprintf("pool cgroup cpu.max at %s is not writable: %v", cpuMaxPath, err),
+				"Mount /sys/fs/cgroup:/sys/fs/cgroup:rw and set cgroup: host in deploy/docker-compose.yml."
+		}
+		return "ok", fmt.Sprintf("cgroups v2 memory and cpu controllers writable (%s)", poolCgroupDir), ""
+	}
+
+	return "ok", fmt.Sprintf("cgroups v2 memory controller writable (%s)", poolCgroupDir), ""
+}

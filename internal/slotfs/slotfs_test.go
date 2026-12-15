@@ -772,3 +772,74 @@ func TestManagerExecute_MainMountTranslationBindVolumeRetryAndOwnerRepo(t *testi
 		t.Fatalf("expected /host/Projects/pin-vault:/workspaces:ro for owner/repo, got args: %v", slugRunner.runArgs[0])
 	}
 }
+
+func TestRunOpOnRoot_GlobAndGrepHideAdoRepos(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+
+	if err := os.MkdirAll(filepath.Join(root, "app"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, ".ado-repos", "nested"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "app", "main.go"), []byte("package main\n// NEEDLE_TOKEN\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".ado-repos", "meta.json"), []byte(`{"token":"NEEDLE_TOKEN"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".ado-repos", "nested", "secret.go"), []byte("package secret\n// NEEDLE_TOKEN\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	globResp, err := RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
+		Op:      contracts.FSOpGlob,
+		Target:  "slot-1",
+		Pattern: "**/*",
+	}, nil)
+	if err != nil {
+		t.Fatalf("glob failed: %v", err)
+	}
+	if len(globResp.Matches) != 1 || globResp.Matches[0] != "app/main.go" {
+		t.Fatalf("expected only [app/main.go] from glob, got %v", globResp.Matches)
+	}
+
+	globSubResp, err := RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
+		Op:      contracts.FSOpGlob,
+		Target:  "slot-1",
+		Subdir:  ".ado-repos/nested",
+		Pattern: "**/*",
+	}, nil)
+	if err != nil {
+		t.Fatalf("glob in .ado-repos subdir failed: %v", err)
+	}
+	if len(globSubResp.Matches) != 0 {
+		t.Fatalf("expected 0 matches inside .ado-repos subdir, got %v", globSubResp.Matches)
+	}
+
+	grepResp, err := RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
+		Op:      contracts.FSOpGrep,
+		Target:  "slot-1",
+		Pattern: "NEEDLE_TOKEN",
+	}, nil)
+	if err != nil {
+		t.Fatalf("grep failed: %v", err)
+	}
+	if len(grepResp.Matches) != 1 || !strings.HasPrefix(grepResp.Matches[0], "app/main.go:") {
+		t.Fatalf("expected only app/main.go match from grep, got %v", grepResp.Matches)
+	}
+
+	grepSubResp, err := RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
+		Op:      contracts.FSOpGrep,
+		Target:  "slot-1",
+		Subdir:  ".ado-repos",
+		Pattern: "NEEDLE_TOKEN",
+	}, nil)
+	if err != nil {
+		t.Fatalf("grep in .ado-repos subdir failed: %v", err)
+	}
+	if len(grepSubResp.Matches) != 0 {
+		t.Fatalf("expected 0 grep matches inside .ado-repos, got %v", grepSubResp.Matches)
+	}
+}

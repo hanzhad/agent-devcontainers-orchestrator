@@ -653,9 +653,12 @@ func opGrep(canonRoot string, req contracts.SlotFSRequest) (*contracts.SlotFSRes
 	if sub == "" {
 		sub = req.Path
 	}
-	walkRoot, _, err := resolveSafeDirPath(canonRoot, sub)
+	walkRoot, baseRel, err := resolveSafeDirPath(canonRoot, sub)
 	if err != nil {
 		return nil, err
+	}
+	if hasHiddenMetadataSegment(baseRel) {
+		return &contracts.SlotFSResponse{Target: req.Target}, nil
 	}
 
 	var matches []string
@@ -664,7 +667,7 @@ func opGrep(canonRoot string, req contracts.SlotFSRequest) (*contracts.SlotFSRes
 		if wErr != nil {
 			return nil
 		}
-		if d.Name() == ".git" {
+		if isHiddenMetadataName(d.Name()) {
 			if d.IsDir() {
 				return filepath.SkipDir
 			}
@@ -739,6 +742,9 @@ func opGlob(canonRoot string, req contracts.SlotFSRequest) (*contracts.SlotFSRes
 	if err != nil {
 		return nil, err
 	}
+	if hasHiddenMetadataSegment(baseRel) {
+		return &contracts.SlotFSResponse{Target: req.Target}, nil
+	}
 
 	pattern := strings.TrimPrefix(path.Clean(strings.ReplaceAll(req.Pattern, "\\", "/")), "./")
 	var matches []string
@@ -747,7 +753,7 @@ func opGlob(canonRoot string, req contracts.SlotFSRequest) (*contracts.SlotFSRes
 		if wErr != nil {
 			return nil
 		}
-		if d.Name() == ".git" {
+		if isHiddenMetadataName(d.Name()) {
 			if d.IsDir() {
 				return filepath.SkipDir
 			}
@@ -1132,6 +1138,22 @@ func normalizeRepoRel(repo contracts.RepoStatus) string {
 		p = strings.TrimSpace(repo.Name)
 	}
 	return path.Clean(p)
+}
+
+func isHiddenMetadataName(name string) bool {
+	return name == ".git" || name == ".ado-repos"
+}
+
+func hasHiddenMetadataSegment(relPath string) bool {
+	if relPath == "" || relPath == "." {
+		return false
+	}
+	for _, seg := range strings.Split(filepath.ToSlash(relPath), "/") {
+		if isHiddenMetadataName(seg) {
+			return true
+		}
+	}
+	return false
 }
 
 func isValidOp(op contracts.FSOperation) bool {

@@ -18,6 +18,7 @@ import (
 
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/contracts"
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/operator"
+	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/scheduler"
 )
 
 // DaemonHandlers bundles subsystem interfaces served over the daemon Unix socket.
@@ -36,6 +37,8 @@ type DaemonHandlers struct {
 	ProjectsRoot string
 	StateDir     string
 	DockerBin    string
+	CgroupBase   string
+	CgroupRoot   string
 }
 
 type daemonRuntimeConfig struct {
@@ -60,10 +63,15 @@ func runDaemon(ctx context.Context, args []string) error {
 		return err
 	}
 	fsFlags := flag.NewFlagSet("daemon", flag.ContinueOnError)
+	fsFlags.SetOutput(io.Discard)
 	fsFlags.StringVar(&cfg.SocketPath, "socket", cfg.SocketPath, "Unix domain socket path")
 	fsFlags.StringVar(&cfg.ProjectsRoot, "projects-root", cfg.ProjectsRoot, "projects root directory")
 	fsFlags.StringVar(&cfg.StateDir, "state-dir", cfg.StateDir, "state directory")
 	if err := fsFlags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			printFlagUsage(os.Stdout, "Usage: devcontainer-orchestrator daemon [flags]", fsFlags)
+			return nil
+		}
 		return contracts.WrapError(contracts.ErrInvalidArgument, "parse daemon flags", err)
 	}
 
@@ -522,14 +530,10 @@ func runDoctorChecks(ctx context.Context, h *DaemonHandlers, req contracts.Docto
 		}
 	}
 
-	// 2. cgroups v2 visibility
-	if raw, err := os.ReadFile("/sys/fs/cgroup/cgroup.controllers"); err != nil {
-		add("cgroups_v2", "warn", "cgroups v2 controllers file not readable", "Ensure Linux cgroup v2 is enabled for MemoryHigh enforcement.")
-	} else if !strings.Contains(string(raw), "memory") {
-		add("cgroups_v2", "warn", "cgroups v2 memory controller not listed", "Enable memory cgroup controller in kernel boot args.")
-	} else {
-		add("cgroups_v2", "ok", "cgroups v2 memory controller available", "")
-	}
+	// 2. cgroups v2 visibility & Layer 3 pool cgroup writability
+	requireCPU := h.RAM != nil && h.RAM.PoolCPULimit() > 0
+	cgStatus, cgMsg, cgHint := scheduler.CheckCgroupV2(h.CgroupBase, h.CgroupRoot, requireCPU)
+	add("cgroups_v2", cgStatus, cgMsg, cgHint)
 
 	// 3. Directories
 	for _, dir := range []struct {

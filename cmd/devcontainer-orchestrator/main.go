@@ -3,8 +3,10 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"strconv"
@@ -64,6 +66,7 @@ func main() {
 
 func runGatewayCmd(ctx context.Context, args []string) error {
 	fsFlags := flag.NewFlagSet("gateway", flag.ContinueOnError)
+	fsFlags.SetOutput(io.Discard)
 	slotID := fsFlags.String("slot", "", "slot identifier")
 	listenAddr := fsFlags.String("listen", ":3128", "proxy listen address")
 	allowlistFile := fsFlags.String("allowlist-file", "", "path to allowed_hosts.json")
@@ -75,6 +78,10 @@ func runGatewayCmd(ctx context.Context, args []string) error {
 	fsFlags.Var(&forwardPorts, "forward-port", "container port to forward (repeatable)")
 
 	if err := fsFlags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			printFlagUsage(os.Stdout, "Usage: devcontainer-orchestrator gateway [flags]", fsFlags)
+			return nil
+		}
 		return contracts.WrapError(contracts.ErrInvalidArgument, "parse gateway flags", err)
 	}
 	_ = *slotID
@@ -99,9 +106,14 @@ func runGatewayCmd(ctx context.Context, args []string) error {
 
 func runCachePruneHelper(args []string) error {
 	fsFlags := flag.NewFlagSet("cache-prune-helper", flag.ContinueOnError)
+	fsFlags.SetOutput(io.Discard)
 	dir := fsFlags.String("dir", "/cache", "cache directory to prune")
 	limitBytes := fsFlags.Int64("limit-bytes", 0, "maximum retained bytes")
 	if err := fsFlags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			printFlagUsage(os.Stdout, "Usage: devcontainer-orchestrator cache-prune-helper [flags]", fsFlags)
+			return nil
+		}
 		return contracts.WrapError(contracts.ErrInvalidArgument, "parse cache-prune-helper flags", err)
 	}
 	reclaimed, remaining, err := cache.PruneDirectoryStats(*dir, *limitBytes, time.Now())
@@ -123,7 +135,11 @@ func runCachePruneHelper(args []string) error {
 }
 
 func printUsage() {
-	fmt.Fprintln(os.Stderr, `Usage: devcontainer-orchestrator <command> [flags]
+	printUsageTo(os.Stderr)
+}
+
+func printUsageTo(w io.Writer) {
+	fmt.Fprintln(w, `Usage: devcontainer-orchestrator <command> [flags]
 
 Daemon & Helpers:
   daemon               Run PID 1 orchestrator daemon on /run/devcontainer-orchestrator/orchestrator.sock

@@ -455,3 +455,165 @@ func TestProxySIGHUPRevokesAllowlistedDomain(t *testing.T) {
 	}
 	t.Fatal("expected temp-lease.test to be revoked (403) after SIGHUP reload")
 }
+
+func TestStartGatewayDooDBindMountAndInstanceLabel(t *testing.T) {
+	stateDir := t.TempDir()
+	normStateDir := filepath.ToSlash(stateDir)
+	mountsJSON := fmt.Sprintf(`[{"Type":"bind","Source":"/Users/alice/ado-state","Destination":%q}]`, normStateDir)
+
+	runner := &mockDockerRunner{
+		hook: func(name string, args []string) (string, string, error) {
+			joined := strings.Join(args, " ")
+			switch {
+			case strings.HasPrefix(joined, "inspect --format {{json .Mounts}}"):
+				return mountsJSON + "\n", "", nil
+			case strings.HasPrefix(joined, "run -d"):
+				return "gw-dood-1\n", "", nil
+			default:
+				return "", "", nil
+			}
+		},
+	}
+
+	mgr := New(Config{
+		EngineImage: "devcontainer-orchestrator:test",
+		ExternalNet: "bridge",
+		StateDir:    stateDir,
+		InstanceID:  "inst-mac-1",
+		Runner:      runner,
+	})
+
+	if _, _, _, err := mgr.StartGateway(context.Background(), "slot-dood", []string{"example.com"}, nil); err != nil {
+		t.Fatalf("StartGateway failed: %v", err)
+	}
+
+	runner.mu.Lock()
+	calls := append([]recordedCmd(nil), runner.calls...)
+	runner.mu.Unlock()
+
+	var sawNetLabel, sawHostBindMount, sawAllowlistFlag, sawRunLabel bool
+	for _, c := range calls {
+		cmd := strings.Join(c.args, " ")
+		if strings.HasPrefix(cmd, "network create") && strings.Contains(cmd, "--label ado.instance=inst-mac-1") {
+			sawNetLabel = true
+		}
+		if strings.HasPrefix(cmd, "run -d") {
+			if strings.Contains(cmd, "-v /Users/alice/ado-state/gateway/slot-dood:/run/gateway:ro") {
+				sawHostBindMount = true
+			}
+			if strings.Contains(cmd, "--allowlist-file /run/gateway/allowed_hosts.json") {
+				sawAllowlistFlag = true
+			}
+			if strings.Contains(cmd, "--label ado.instance=inst-mac-1") {
+				sawRunLabel = true
+			}
+		}
+	}
+	if !sawNetLabel || !sawHostBindMount || !sawAllowlistFlag || !sawRunLabel {
+		t.Fatalf("expected DooD host mount and instance labels: netLabel=%v hostBind=%v allowlist=%v runLabel=%v calls=%+v",
+			sawNetLabel, sawHostBindMount, sawAllowlistFlag, sawRunLabel, calls)
+	}
+}
+
+func TestStartGatewayDooDVolumeMountTranslation(t *testing.T) {
+	stateDir := t.TempDir()
+	normStateDir := filepath.ToSlash(stateDir)
+	mountsJSON := fmt.Sprintf(`[{"Type":"volume","Name":"ado_state_vol","Destination":%q}]`, normStateDir)
+
+	runner := &mockDockerRunner{
+		hook: func(name string, args []string) (string, string, error) {
+			joined := strings.Join(args, " ")
+			switch {
+			case strings.HasPrefix(joined, "inspect --format {{json .Mounts}}"):
+				return mountsJSON + "\n", "", nil
+			case strings.HasPrefix(joined, "run -d"):
+				return "gw-vol-1\n", "", nil
+			default:
+				return "", "", nil
+			}
+		},
+	}
+
+	mgr := New(Config{
+		EngineImage: "devcontainer-orchestrator:test",
+		StateDir:    stateDir,
+		Runner:      runner,
+	})
+
+	if _, _, _, err := mgr.StartGateway(context.Background(), "slot-vol", []string{"example.com"}, nil); err != nil {
+		t.Fatalf("StartGateway failed: %v", err)
+	}
+
+	runner.mu.Lock()
+	calls := append([]recordedCmd(nil), runner.calls...)
+	runner.mu.Unlock()
+
+	var sawVolMount, sawVolAllowlist bool
+	for _, c := range calls {
+		cmd := strings.Join(c.args, " ")
+		if strings.HasPrefix(cmd, "run -d") {
+			if strings.Contains(cmd, "-v ado_state_vol:/run/gateway:ro") {
+				sawVolMount = true
+			}
+			if strings.Contains(cmd, "--allowlist-file /run/gateway/gateway/slot-vol/allowed_hosts.json") {
+				sawVolAllowlist = true
+			}
+		}
+	}
+	if !sawVolMount || !sawVolAllowlist {
+		t.Fatalf("expected named volume mount and relative allowlist path: volMount=%v volAllowlist=%v calls=%+v",
+			sawVolMount, sawVolAllowlist, calls)
+	}
+}
+
+func TestPauseAndResumeGateway(t *testing.T) {
+	stateDir := t.TempDir()
+	startFails := false
+	runner := &mockDockerRunner{
+		hook: func(name string, args []string) (string, string, error) {
+			joined := strings.Join(args, " ")
+			switch {
+			case strings.HasPrefix(joined, "start gateway-slot-p"):
+				if startFails {
+					return "", "Error response from daemon: No such container: gateway-slot-p", fmt.Errorf("exit status 1")
+				}
+				return "gateway-slot-p\n", "", nil
+			case strings.HasPrefix(joined, "inspect --format {{.Id}} gateway-slot-p"):
+				return "gw-existing-id\n", "", nil
+			case strings.HasPrefix(joined, "run -d"):
+				return "gw-recreated-id\n", "", nil
+			case strings.HasPrefix(joined, "port gateway-slot-p"):
+				return "3000/tcp -> 127.0.0.1:43000\n", "", nil
+			default:
+				return "", "", nil
+			}
+		},
+	}
+
+	mgr := New(Config{
+		EngineImage: "devcontainer-orchestrator:test",
+		StateDir:    stateDir,
+		Runner:      runner,
+	})
+
+	if err := mgr.PauseGateway(context.Background(), "slot-p"); err != nil {
+		t.Fatalf("PauseGateway failed: %v", err)
+	}
+	cid, _, mappings, recreated, err := mgr.ResumeGateway(context.Background(), "slot-p", []string{"example.com"}, []contracts.PortSpec{{Port: 3000}})
+	if err != nil {
+		t.Fatalf("ResumeGateway (existing) failed: %v", err)
+	}
+	if recreated || cid != "gw-existing-id" || mappings["3000"] != "127.0.0.1:43000" {
+		t.Fatalf("unexpected existing resume result: cid=%q recreated=%v mappings=%+v", cid, recreated, mappings)
+	}
+
+	// Simulate vanished gateway container -> ResumeGateway recreates it.
+	startFails = true
+	cid2, _, _, recreated2, err := mgr.ResumeGateway(context.Background(), "slot-p", []string{"example.com"}, []contracts.PortSpec{{Port: 3000}})
+	if err != nil {
+		t.Fatalf("ResumeGateway (vanished) failed: %v", err)
+	}
+	if !recreated2 || cid2 != "gw-recreated-id" {
+		t.Fatalf("expected recreated gateway, got cid=%q recreated=%v", cid2, recreated2)
+	}
+}

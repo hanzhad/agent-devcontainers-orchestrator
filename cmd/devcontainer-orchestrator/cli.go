@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -14,6 +16,8 @@ import (
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/contracts"
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/operator"
 )
+
+var utf8BOM = []byte{0xef, 0xbb, 0xbf}
 
 type stringListFlag []string
 
@@ -52,6 +56,9 @@ func runCLIWithClient(ctx context.Context, args []string, client contracts.Engin
 	}
 
 	switch sub {
+	case "-h", "--help", "help":
+		printUsageTo(stdout)
+		return 0, nil
 	case "auth-unlock":
 		return cliAuthUnlock(ctx, rest, getClient, stdin, stdout)
 	case "doctor":
@@ -92,8 +99,10 @@ func cliAuthUnlock(ctx context.Context, args []string, getClient func(string) co
 	socket := fsFlags.String("socket", defaultSocket(), "daemon socket path")
 	project := fsFlags.String("project", "", "project key, label, or path")
 	jsonOut := fsFlags.Bool("json", false, "output JSON")
-	if err := parseFlexibleFlags(fsFlags, args, map[string]bool{"socket": true, "project": true}); err != nil {
+	if helped, err := parseFlexibleFlags(fsFlags, args, map[string]bool{"socket": true, "project": true}, stdout, "Usage: devcontainer-orchestrator auth-unlock --project <key|label|path> [flags]"); err != nil {
 		return 1, err
+	} else if helped {
+		return 0, nil
 	}
 	if strings.TrimSpace(*project) == "" {
 		return 1, contracts.NewError(contracts.ErrInvalidArgument, "--project is required")
@@ -126,8 +135,10 @@ func cliDoctor(ctx context.Context, args []string, getClient func(string) contra
 	project := fsFlags.String("project", "", "project path, label, or key")
 	live := fsFlags.Bool("live", false, "verify remote credentials live")
 	jsonOut := fsFlags.Bool("json", false, "output JSON")
-	if err := parseFlexibleFlags(fsFlags, args, map[string]bool{"socket": true, "project": true}); err != nil {
+	if helped, err := parseFlexibleFlags(fsFlags, args, map[string]bool{"socket": true, "project": true}, stdout, "Usage: devcontainer-orchestrator doctor [flags]"); err != nil {
 		return 1, err
+	} else if helped {
+		return 0, nil
 	}
 	var resp contracts.DoctorResponse
 	if err := getClient(*socket).Call(ctx, contracts.MethodDoctor, contracts.DoctorRequest{
@@ -163,8 +174,10 @@ func cliInit(ctx context.Context, args []string, getClient func(string) contract
 	project := fsFlags.String("project", "", "project path")
 	force := fsFlags.Bool("force", false, "overwrite existing templates")
 	jsonOut := fsFlags.Bool("json", false, "output JSON")
-	if err := parseFlexibleFlags(fsFlags, args, map[string]bool{"socket": true, "project": true}); err != nil {
+	if helped, err := parseFlexibleFlags(fsFlags, args, map[string]bool{"socket": true, "project": true}, stdout, "Usage: devcontainer-orchestrator init --project <path> [flags]"); err != nil {
 		return 1, err
+	} else if helped {
+		return 0, nil
 	}
 	if strings.TrimSpace(*project) == "" {
 		return 1, contracts.NewError(contracts.ErrInvalidArgument, "--project is required")
@@ -180,6 +193,10 @@ func cliInit(ctx context.Context, args []string, getClient func(string) contract
 }
 
 func cliProject(ctx context.Context, args []string, getClient func(string) contracts.EngineClient, stdin io.Reader, stdout io.Writer) (int, error) {
+	if len(args) > 0 && isHelpFlag(args[0]) {
+		_, _ = fmt.Fprintln(stdout, "Usage: devcontainer-orchestrator project <create|sync> [flags]\n\nSubcommands:\n  create   Create a new project repository in PROJECTS_ROOT\n  sync     Import or sync a project repository archive")
+		return 0, nil
+	}
 	if len(args) == 0 {
 		return 1, contracts.NewError(contracts.ErrInvalidArgument, "project subcommand required (create|sync)")
 	}
@@ -191,8 +208,10 @@ func cliProject(ctx context.Context, args []string, getClient func(string) contr
 		socket := fsFlags.String("socket", defaultSocket(), "daemon socket path")
 		holder := fsFlags.String("holder", "", "optional holder")
 		jsonOut := fsFlags.Bool("json", false, "output JSON")
-		if err := parseFlexibleFlags(fsFlags, rest, map[string]bool{"socket": true, "holder": true}); err != nil {
+		if helped, err := parseFlexibleFlags(fsFlags, rest, map[string]bool{"socket": true, "holder": true}, stdout, "Usage: devcontainer-orchestrator project create <name> [flags]"); err != nil {
 			return 1, err
+		} else if helped {
+			return 0, nil
 		}
 		if fsFlags.NArg() < 1 {
 			return 1, contracts.NewError(contracts.ErrInvalidArgument, "project name is required")
@@ -213,13 +232,15 @@ func cliProject(ctx context.Context, args []string, getClient func(string) contr
 		remoteURL := fsFlags.String("remote", "", "optional origin remote URL")
 		stdinJSON := fsFlags.Bool("stdin-json", false, "read ProjectSyncRequest JSON from stdin")
 		jsonOut := fsFlags.Bool("json", false, "output JSON")
-		if err := parseFlexibleFlags(fsFlags, rest, map[string]bool{"socket": true, "archive-base64": true, "remote": true}); err != nil {
+		if helped, err := parseFlexibleFlags(fsFlags, rest, map[string]bool{"socket": true, "archive-base64": true, "remote": true}, stdout, "Usage: devcontainer-orchestrator project sync [name] [flags]"); err != nil {
 			return 1, err
+		} else if helped {
+			return 0, nil
 		}
 		var req contracts.ProjectSyncRequest
 		if *stdinJSON {
-			if err := json.NewDecoder(stdin).Decode(&req); err != nil {
-				return 1, contracts.WrapError(contracts.ErrInvalidArgument, "decode stdin JSON", err)
+			if err := decodeStdinJSON(stdin, &req, false); err != nil {
+				return 1, err
 			}
 		}
 		if req.Name == "" && fsFlags.NArg() > 0 {
@@ -251,8 +272,10 @@ func cliSetRemote(ctx context.Context, args []string, getClient func(string) con
 	project := fsFlags.String("project", "", "project path, label, or key")
 	remote := fsFlags.String("remote", "", "origin remote URL")
 	jsonOut := fsFlags.Bool("json", false, "output JSON")
-	if err := parseFlexibleFlags(fsFlags, args, map[string]bool{"socket": true, "project": true, "remote": true}); err != nil {
+	if helped, err := parseFlexibleFlags(fsFlags, args, map[string]bool{"socket": true, "project": true, "remote": true}, stdout, "Usage: devcontainer-orchestrator set-remote --project <path|label|key> --remote <url> [flags]"); err != nil {
 		return 1, err
+	} else if helped {
+		return 0, nil
 	}
 	if strings.TrimSpace(*project) == "" || strings.TrimSpace(*remote) == "" {
 		return 1, contracts.NewError(contracts.ErrInvalidArgument, "--project and --remote are required")
@@ -284,11 +307,13 @@ func cliAcquire(ctx context.Context, args []string, getClient func(string) contr
 	var allowHosts stringListFlag
 	fsFlags.Var(&allowHosts, "allow-host", "extra allowed domain (repeatable)")
 
-	if err := parseFlexibleFlags(fsFlags, args, map[string]bool{
+	if helped, err := parseFlexibleFlags(fsFlags, args, map[string]bool{
 		"socket": true, "project": true, "holder": true, "session": true,
 		"slot": true, "timeout": true, "allow-host": true, "inline-json": true,
-	}); err != nil {
+	}, stdout, "Usage: devcontainer-orchestrator acquire --holder <id> [flags]"); err != nil {
 		return 1, err
+	} else if helped {
+		return 0, nil
 	}
 	if strings.TrimSpace(*holder) == "" {
 		return 1, contracts.NewError(contracts.ErrInvalidArgument, "--holder is required")
@@ -323,8 +348,10 @@ func cliRelease(ctx context.Context, args []string, getClient func(string) contr
 	holder := fsFlags.String("holder", "", "holder identifier")
 	discard := fsFlags.Bool("discard", false, "discard dirty or undelivered changes")
 	jsonOut := fsFlags.Bool("json", false, "output JSON")
-	if err := parseFlexibleFlags(fsFlags, args, map[string]bool{"socket": true, "holder": true}); err != nil {
+	if helped, err := parseFlexibleFlags(fsFlags, args, map[string]bool{"socket": true, "holder": true}, stdout, "Usage: devcontainer-orchestrator release <slot_id> --holder <id> [flags]"); err != nil {
 		return 1, err
+	} else if helped {
+		return 0, nil
 	}
 	if fsFlags.NArg() < 1 || strings.TrimSpace(*holder) == "" {
 		return 1, contracts.NewError(contracts.ErrInvalidArgument, "usage: devcontainer-orchestrator release <slot_id> --holder <id> [--discard]")
@@ -346,8 +373,10 @@ func cliPark(ctx context.Context, args []string, getClient func(string) contract
 	holder := fsFlags.String("holder", "", "holder identifier")
 	reason := fsFlags.String("reason", "", "optional park reason")
 	jsonOut := fsFlags.Bool("json", false, "output JSON")
-	if err := parseFlexibleFlags(fsFlags, args, map[string]bool{"socket": true, "holder": true, "reason": true}); err != nil {
+	if helped, err := parseFlexibleFlags(fsFlags, args, map[string]bool{"socket": true, "holder": true, "reason": true}, stdout, "Usage: devcontainer-orchestrator park <slot_id> --holder <id> [flags]"); err != nil {
 		return 1, err
+	} else if helped {
+		return 0, nil
 	}
 	if fsFlags.NArg() < 1 || strings.TrimSpace(*holder) == "" {
 		return 1, contracts.NewError(contracts.ErrInvalidArgument, "usage: devcontainer-orchestrator park <slot_id> --holder <id> [--reason <text>]")
@@ -372,10 +401,12 @@ func cliResume(ctx context.Context, args []string, getClient func(string) contra
 	jsonOut := fsFlags.Bool("json", false, "output JSON")
 	var allowHosts stringListFlag
 	fsFlags.Var(&allowHosts, "allow-host", "extra allowed domain (repeatable)")
-	if err := parseFlexibleFlags(fsFlags, args, map[string]bool{
+	if helped, err := parseFlexibleFlags(fsFlags, args, map[string]bool{
 		"socket": true, "project": true, "holder": true, "session": true, "allow-host": true,
-	}); err != nil {
+	}, stdout, "Usage: devcontainer-orchestrator resume <target> --holder <id> [flags]"); err != nil {
 		return 1, err
+	} else if helped {
+		return 0, nil
 	}
 	if fsFlags.NArg() < 1 || strings.TrimSpace(*holder) == "" {
 		return 1, contracts.NewError(contracts.ErrInvalidArgument, "usage: devcontainer-orchestrator resume <target> [--project <path>] --holder <id>")
@@ -414,10 +445,12 @@ func cliExec(ctx context.Context, args []string, getClient func(string) contract
 	cwd := fsFlags.String("cwd", "", "relative working directory inside /workspaces")
 	timeoutStr := fsFlags.String("timeout", "", "command timeout duration")
 	jsonOut := fsFlags.Bool("json", false, "output JSON")
-	if err := parseFlexibleFlags(fsFlags, head, map[string]bool{
+	if helped, err := parseFlexibleFlags(fsFlags, head, map[string]bool{
 		"socket": true, "lease-token": true, "cwd": true, "timeout": true,
-	}); err != nil {
+	}, stdout, "Usage: devcontainer-orchestrator exec <slot_id> --lease-token <tok> [flags] -- <cmd...>"); err != nil {
 		return 1, err
+	} else if helped {
+		return 0, nil
 	}
 	if fsFlags.NArg() < 1 || strings.TrimSpace(*leaseToken) == "" {
 		return 1, contracts.NewError(contracts.ErrInvalidArgument, "usage: devcontainer-orchestrator exec <slot_id> --lease-token <tok> -- <cmd...>")
@@ -460,6 +493,17 @@ func cliExec(ctx context.Context, args []string, getClient func(string) contract
 }
 
 func cliFS(ctx context.Context, args []string, getClient func(string) contracts.EngineClient, stdin io.Reader, stdout io.Writer) (int, error) {
+	fsFlags := newFlagSet("fs")
+	socket := fsFlags.String("socket", defaultSocket(), "daemon socket path")
+	project := fsFlags.String("project", "", "project path, label, or key (required for @main)")
+	stdinJSON := fsFlags.Bool("stdin-json", false, "read SlotFSRequest parameters from stdin JSON")
+	jsonOut := fsFlags.Bool("json", false, "output JSON")
+	fsUsage := "Usage: devcontainer-orchestrator fs <read|grep|glob|diff|write|edit|put|get> <slot_id|@main> [flags]"
+
+	if (len(args) > 0 && isHelpFlag(args[0])) || (len(args) >= 2 && isHelpFlag(args[1])) {
+		printFlagUsage(stdout, fsUsage, fsFlags)
+		return 0, nil
+	}
 	if len(args) < 2 {
 		return 1, contracts.NewError(contracts.ErrInvalidArgument, "usage: devcontainer-orchestrator fs <read|grep|glob|diff|write|edit|put|get> <slot_id|@main> [--project <path>] --stdin-json")
 	}
@@ -467,25 +511,16 @@ func cliFS(ctx context.Context, args []string, getClient func(string) contracts.
 	target := args[1]
 	rest := args[2:]
 
-	fsFlags := newFlagSet("fs")
-	socket := fsFlags.String("socket", defaultSocket(), "daemon socket path")
-	project := fsFlags.String("project", "", "project path, label, or key (required for @main)")
-	stdinJSON := fsFlags.Bool("stdin-json", false, "read SlotFSRequest parameters from stdin JSON")
-	jsonOut := fsFlags.Bool("json", false, "output JSON")
-	if err := parseFlexibleFlags(fsFlags, rest, map[string]bool{"socket": true, "project": true}); err != nil {
+	if helped, err := parseFlexibleFlags(fsFlags, rest, map[string]bool{"socket": true, "project": true}, stdout, fsUsage); err != nil {
 		return 1, err
+	} else if helped {
+		return 0, nil
 	}
 
 	var req contracts.SlotFSRequest
 	if *stdinJSON {
-		raw, err := io.ReadAll(stdin)
-		if err != nil {
-			return 1, contracts.WrapError(contracts.ErrInvalidArgument, "read --stdin-json", err)
-		}
-		if len(strings.TrimSpace(string(raw))) > 0 {
-			if err := json.Unmarshal(raw, &req); err != nil {
-				return 1, contracts.WrapError(contracts.ErrInvalidArgument, "decode --stdin-json", err)
-			}
+		if err := decodeStdinJSON(stdin, &req, true); err != nil {
+			return 1, err
 		}
 	}
 	req.Op = op
@@ -511,10 +546,12 @@ func cliLeaseCheck(ctx context.Context, args []string, getClient func(string) co
 	session := fsFlags.String("session", "", "session ID")
 	tokenSHA := fsFlags.String("token-sha256", "", "sha256 hex digest of lease_token")
 	jsonOut := fsFlags.Bool("json", false, "output JSON")
-	if err := parseFlexibleFlags(fsFlags, args, map[string]bool{
+	if helped, err := parseFlexibleFlags(fsFlags, args, map[string]bool{
 		"socket": true, "project": true, "session": true, "token-sha256": true,
-	}); err != nil {
+	}, stdout, "Usage: devcontainer-orchestrator lease-check <slot_id> [flags]"); err != nil {
 		return 1, err
+	} else if helped {
+		return 0, nil
 	}
 	if fsFlags.NArg() < 1 {
 		return 1, contracts.NewError(contracts.ErrInvalidArgument, "slot_id is required")
@@ -546,8 +583,10 @@ func cliStatus(ctx context.Context, args []string, getClient func(string) contra
 	socket := fsFlags.String("socket", defaultSocket(), "daemon socket path")
 	project := fsFlags.String("project", "", "project path, label, or key filter")
 	jsonOut := fsFlags.Bool("json", false, "output JSON")
-	if err := parseFlexibleFlags(fsFlags, args, map[string]bool{"socket": true, "project": true}); err != nil {
+	if helped, err := parseFlexibleFlags(fsFlags, args, map[string]bool{"socket": true, "project": true}, stdout, "Usage: devcontainer-orchestrator status [flags]"); err != nil {
 		return 1, err
+	} else if helped {
+		return 0, nil
 	}
 	var resp contracts.PoolStatusV1
 	if err := getClient(*socket).Call(ctx, contracts.MethodStatus, contracts.StatusRequest{
@@ -559,6 +598,10 @@ func cliStatus(ctx context.Context, args []string, getClient func(string) contra
 }
 
 func cliOperator(ctx context.Context, args []string, getClient func(string) contracts.EngineClient, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
+	if len(args) > 0 && isHelpFlag(args[0]) {
+		_, _ = fmt.Fprintln(stdout, "Usage: devcontainer-orchestrator operator <subcommand> [flags]\n\nSubcommands:\n  pool|status|fs|acquire|resume|park|release|exec|lease-check|logs|pause|quota|cache|rescue")
+		return 0, nil
+	}
 	if len(args) == 0 {
 		return 1, contracts.NewError(contracts.ErrInvalidArgument, "operator subcommand required (pool|status|fs|acquire|resume|park|release|exec|lease-check|logs|pause|quota|cache|rescue)")
 	}
@@ -587,8 +630,10 @@ func cliOperator(ctx context.Context, args []string, getClient func(string) cont
 		socket := fsFlags.String("socket", defaultSocket(), "daemon socket path")
 		project := fsFlags.String("project", "", "project filter")
 		jsonOut := fsFlags.Bool("json", false, "output JSON")
-		if err := parseFlexibleFlags(fsFlags, rest, map[string]bool{"socket": true, "project": true}); err != nil {
+		if helped, err := parseFlexibleFlags(fsFlags, rest, map[string]bool{"socket": true, "project": true}, stdout, "Usage: devcontainer-orchestrator operator pool [flags]"); err != nil {
 			return 1, err
+		} else if helped {
+			return 0, nil
 		}
 		var resp contracts.PoolStatusV1
 		if err := getClient(*socket).Call(ctx, contracts.MethodOperatorPool, contracts.StatusRequest{Project: *project}, &resp); err != nil {
@@ -602,8 +647,10 @@ func cliOperator(ctx context.Context, args []string, getClient func(string) cont
 		service := fsFlags.String("service", "", "optional service name")
 		tail := fsFlags.Int("tail", 200, "trailing log lines")
 		jsonOut := fsFlags.Bool("json", false, "output JSON")
-		if err := parseFlexibleFlags(fsFlags, rest, map[string]bool{"socket": true, "service": true, "tail": true}); err != nil {
+		if helped, err := parseFlexibleFlags(fsFlags, rest, map[string]bool{"socket": true, "service": true, "tail": true}, stdout, "Usage: devcontainer-orchestrator operator logs <slot_id> [flags]"); err != nil {
 			return 1, err
+		} else if helped {
+			return 0, nil
 		}
 		if fsFlags.NArg() < 1 {
 			return 1, contracts.NewError(contracts.ErrInvalidArgument, "slot_id is required")
@@ -628,8 +675,10 @@ func cliOperator(ctx context.Context, args []string, getClient func(string) cont
 		onFlag := fsFlags.Bool("on", false, "pause acquires")
 		offFlag := fsFlags.Bool("off", false, "resume acquires")
 		jsonOut := fsFlags.Bool("json", false, "output JSON")
-		if err := parseFlexibleFlags(fsFlags, rest, map[string]bool{"socket": true}); err != nil {
+		if helped, err := parseFlexibleFlags(fsFlags, rest, map[string]bool{"socket": true}, stdout, "Usage: devcontainer-orchestrator operator pause <true|false|--on|--off> [flags]"); err != nil {
 			return 1, err
+		} else if helped {
+			return 0, nil
 		}
 		paused := *onFlag
 		if !*onFlag && !*offFlag {
@@ -656,8 +705,10 @@ func cliOperator(ctx context.Context, args []string, getClient func(string) cont
 				fsFlags := newFlagSet("operator quota get")
 				socket := fsFlags.String("socket", defaultSocket(), "daemon socket path")
 				jsonOut := fsFlags.Bool("json", false, "output JSON")
-				if err := parseFlexibleFlags(fsFlags, rest, map[string]bool{"socket": true}); err != nil {
+				if helped, err := parseFlexibleFlags(fsFlags, rest, map[string]bool{"socket": true}, stdout, "Usage: devcontainer-orchestrator operator quota get [flags]"); err != nil {
 					return 1, err
+				} else if helped {
+					return 0, nil
 				}
 				var resp contracts.QuotaResponseV1
 				if err := getClient(*socket).Call(ctx, contracts.MethodOperatorQuotaGet, contracts.OperatorQuotaRequest{}, &resp); err != nil {
@@ -671,8 +722,10 @@ func cliOperator(ctx context.Context, args []string, getClient func(string) cont
 		holder := fsFlags.String("holder", "", "holder prefix")
 		maxSlots := fsFlags.Int("max", -1, "max slots (0 pauses subtree)")
 		jsonOut := fsFlags.Bool("json", false, "output JSON")
-		if err := parseFlexibleFlags(fsFlags, rest, map[string]bool{"socket": true, "holder": true, "max": true}); err != nil {
+		if helped, err := parseFlexibleFlags(fsFlags, rest, map[string]bool{"socket": true, "holder": true, "max": true}, stdout, "Usage: devcontainer-orchestrator operator quota [get|set] [flags]"); err != nil {
 			return 1, err
+		} else if helped {
+			return 0, nil
 		}
 		if *holder == "" {
 			var resp contracts.QuotaResponseV1
@@ -694,6 +747,10 @@ func cliOperator(ctx context.Context, args []string, getClient func(string) cont
 		return 0, writeResult(stdout, *jsonOut, resp)
 
 	case "cache":
+		if len(rest) > 0 && isHelpFlag(rest[0]) {
+			_, _ = fmt.Fprintln(stdout, "Usage: devcontainer-orchestrator operator cache prune [--wait] [--json]")
+			return 0, nil
+		}
 		if len(rest) == 0 || rest[0] != "prune" {
 			return 1, contracts.NewError(contracts.ErrInvalidArgument, "usage: devcontainer-orchestrator operator cache prune [--wait] [--json]")
 		}
@@ -701,8 +758,10 @@ func cliOperator(ctx context.Context, args []string, getClient func(string) cont
 		socket := fsFlags.String("socket", defaultSocket(), "daemon socket path")
 		wait := fsFlags.Bool("wait", false, "wait for prune completion")
 		jsonOut := fsFlags.Bool("json", false, "output JSON")
-		if err := parseFlexibleFlags(fsFlags, rest[1:], map[string]bool{"socket": true}); err != nil {
+		if helped, err := parseFlexibleFlags(fsFlags, rest[1:], map[string]bool{"socket": true}, stdout, "Usage: devcontainer-orchestrator operator cache prune [flags]"); err != nil {
 			return 1, err
+		} else if helped {
+			return 0, nil
 		}
 		var resp contracts.CachePruneResponseV1
 		if err := getClient(*socket).Call(ctx, contracts.MethodOperatorCachePrune, contracts.OperatorCachePruneRequest{Wait: *wait}, &resp); err != nil {
@@ -719,6 +778,10 @@ func cliOperator(ctx context.Context, args []string, getClient func(string) cont
 }
 
 func cliRescue(ctx context.Context, args []string, getClient func(string) contracts.EngineClient, stdout io.Writer) (int, error) {
+	if len(args) > 0 && isHelpFlag(args[0]) {
+		_, _ = fmt.Fprintln(stdout, "Usage: devcontainer-orchestrator rescue <list|inspect|annotate|purge> [flags]\n\nSubcommands:\n  list       List rescue archives\n  inspect    Inspect a rescue archive\n  annotate   Attach an annotation to a rescue archive\n  purge      Purge a rescue archive")
+		return 0, nil
+	}
 	if len(args) == 0 {
 		return 1, contracts.NewError(contracts.ErrInvalidArgument, "rescue subcommand required (list|inspect|annotate|purge)")
 	}
@@ -731,8 +794,10 @@ func cliRescue(ctx context.Context, args []string, getClient func(string) contra
 		socket := fsFlags.String("socket", defaultSocket(), "daemon socket path")
 		project := fsFlags.String("project", "", "optional project filter")
 		jsonOut := fsFlags.Bool("json", false, "output JSON")
-		if err := parseFlexibleFlags(fsFlags, rest, map[string]bool{"socket": true, "project": true}); err != nil {
+		if helped, err := parseFlexibleFlags(fsFlags, rest, map[string]bool{"socket": true, "project": true}, stdout, "Usage: devcontainer-orchestrator rescue list [flags]"); err != nil {
 			return 1, err
+		} else if helped {
+			return 0, nil
 		}
 		var resp []contracts.RescueMetadata
 		if err := getClient(*socket).Call(ctx, contracts.MethodRescueList, contracts.RescueListRequest{Project: *project}, &resp); err != nil {
@@ -744,8 +809,10 @@ func cliRescue(ctx context.Context, args []string, getClient func(string) contra
 		fsFlags := newFlagSet("rescue inspect")
 		socket := fsFlags.String("socket", defaultSocket(), "daemon socket path")
 		jsonOut := fsFlags.Bool("json", false, "output JSON")
-		if err := parseFlexibleFlags(fsFlags, rest, map[string]bool{"socket": true}); err != nil {
+		if helped, err := parseFlexibleFlags(fsFlags, rest, map[string]bool{"socket": true}, stdout, "Usage: devcontainer-orchestrator rescue inspect <archive_id> [flags]"); err != nil {
 			return 1, err
+		} else if helped {
+			return 0, nil
 		}
 		if fsFlags.NArg() < 1 {
 			return 1, contracts.NewError(contracts.ErrInvalidArgument, "archive_id is required")
@@ -762,8 +829,10 @@ func cliRescue(ctx context.Context, args []string, getClient func(string) contra
 		note := fsFlags.String("note", "", "annotation text")
 		author := fsFlags.String("author", "", "annotation author")
 		jsonOut := fsFlags.Bool("json", false, "output JSON")
-		if err := parseFlexibleFlags(fsFlags, rest, map[string]bool{"socket": true, "note": true, "author": true}); err != nil {
+		if helped, err := parseFlexibleFlags(fsFlags, rest, map[string]bool{"socket": true, "note": true, "author": true}, stdout, "Usage: devcontainer-orchestrator rescue annotate <archive_id> --note <text> [flags]"); err != nil {
 			return 1, err
+		} else if helped {
+			return 0, nil
 		}
 		if fsFlags.NArg() < 1 || strings.TrimSpace(*note) == "" {
 			return 1, contracts.NewError(contracts.ErrInvalidArgument, "usage: devcontainer-orchestrator rescue annotate <archive_id> --note <text>")
@@ -783,8 +852,10 @@ func cliRescue(ctx context.Context, args []string, getClient func(string) contra
 		socket := fsFlags.String("socket", defaultSocket(), "daemon socket path")
 		force := fsFlags.Bool("force", false, "force purge")
 		jsonOut := fsFlags.Bool("json", false, "output JSON")
-		if err := parseFlexibleFlags(fsFlags, rest, map[string]bool{"socket": true}); err != nil {
+		if helped, err := parseFlexibleFlags(fsFlags, rest, map[string]bool{"socket": true}, stdout, "Usage: devcontainer-orchestrator rescue purge <archive_id> [flags]"); err != nil {
 			return 1, err
+		} else if helped {
+			return 0, nil
 		}
 		if fsFlags.NArg() < 1 {
 			return 1, contracts.NewError(contracts.ErrInvalidArgument, "archive_id is required")
@@ -803,6 +874,47 @@ func cliRescue(ctx context.Context, args []string, getClient func(string) contra
 	}
 }
 
+func isHelpFlag(arg string) bool {
+	return arg == "-h" || arg == "--help" || arg == "-help"
+}
+
+func printFlagUsage(out io.Writer, usageLine string, fsFlags *flag.FlagSet) {
+	if out == nil {
+		return
+	}
+	if usageLine != "" {
+		_, _ = fmt.Fprintln(out, usageLine)
+	}
+	if fsFlags != nil {
+		hasFlags := false
+		fsFlags.VisitAll(func(*flag.Flag) { hasFlags = true })
+		if hasFlags {
+			_, _ = fmt.Fprintln(out, "\nFlags:")
+			fsFlags.SetOutput(out)
+			fsFlags.PrintDefaults()
+			fsFlags.SetOutput(io.Discard)
+		}
+	}
+}
+
+func decodeStdinJSON(r io.Reader, dst any, allowEmpty bool) error {
+	raw, err := io.ReadAll(r)
+	if err != nil {
+		return contracts.WrapError(contracts.ErrInvalidArgument, fmt.Sprintf("read --stdin-json: %v", err), err)
+	}
+	raw = bytes.TrimPrefix(raw, utf8BOM)
+	if len(bytes.TrimSpace(raw)) == 0 {
+		if allowEmpty {
+			return nil
+		}
+		return contracts.WrapError(contracts.ErrInvalidArgument, "decode --stdin-json: unexpected end of JSON input", io.EOF)
+	}
+	if err := json.Unmarshal(raw, dst); err != nil {
+		return contracts.WrapError(contracts.ErrInvalidArgument, fmt.Sprintf("decode --stdin-json: %v", err), err)
+	}
+	return nil
+}
+
 func newFlagSet(name string) *flag.FlagSet {
 	fsFlags := flag.NewFlagSet(name, flag.ContinueOnError)
 	fsFlags.SetOutput(io.Discard)
@@ -810,7 +922,7 @@ func newFlagSet(name string) *flag.FlagSet {
 }
 
 // parseFlexibleFlags reorders flags before positional arguments so callers can mix flag/positional ordering.
-func parseFlexibleFlags(fsFlags *flag.FlagSet, args []string, valueFlags map[string]bool) error {
+func parseFlexibleFlags(fsFlags *flag.FlagSet, args []string, valueFlags map[string]bool, out io.Writer, usageLine string) (bool, error) {
 	var flagArgs, posArgs []string
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -831,9 +943,13 @@ func parseFlexibleFlags(fsFlags *flag.FlagSet, args []string, valueFlags map[str
 	}
 	reordered := append(flagArgs, posArgs...)
 	if err := fsFlags.Parse(reordered); err != nil {
-		return contracts.WrapError(contracts.ErrInvalidArgument, err.Error(), err)
+		if errors.Is(err, flag.ErrHelp) {
+			printFlagUsage(out, usageLine, fsFlags)
+			return true, nil
+		}
+		return false, contracts.WrapError(contracts.ErrInvalidArgument, err.Error(), err)
 	}
-	return nil
+	return false, nil
 }
 
 func parseDurationSeconds(raw string) (int64, error) {

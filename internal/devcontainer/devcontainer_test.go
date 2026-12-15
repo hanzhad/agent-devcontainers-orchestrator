@@ -313,3 +313,96 @@ func TestLogsPrefersPrimaryAndExcludesGatewayFallback(t *testing.T) {
 		t.Fatalf("expected logs from slot-ctr-1 (excluding gateway), got %q", out)
 	}
 }
+
+func TestExecWrapsDevcontainerCLIFailuresWithoutStackTraces(t *testing.T) {
+	nodeNotFoundErr := `[2026-12-15T19:00:00.000Z] @devcontainers/cli 0.72.0. Node.js v20.18.0. linux 6.6.0 x64.
+Error: Dev container not found.
+    at yQ (/usr/local/lib/node_modules/@devcontainers/cli/dist/spec-node/devContainersSpecCLI.js:465:1234)
+    at async sQ (/usr/local/lib/node_modules/@devcontainers/cli/dist/spec-node/devContainersSpecCLI.js:462:567)
+Node.js v20.18.0`
+
+	nodeCrashErr := `[2026-12-15T19:00:00.000Z] @devcontainers/cli 0.72.0. Node.js v20.18.0.
+Error: Unexpected Docker API failure
+    at run (/usr/local/lib/node_modules/@devcontainers/cli/dist/spec-node/devContainersSpecCLI.js:99:12)`
+
+	t.Run("missing container maps to ErrSlotNotFound without stack trace", func(t *testing.T) {
+		runner := &mockRunner{
+			hook: func(cwd string, env map[string]string, name string, args []string) (int, string, string, error) {
+				return 1, "", nodeNotFoundErr, fmt.Errorf("exit status 1")
+			},
+		}
+		r := New(Config{Runner: runner})
+		code, stdout, stderr, err := r.Exec(context.Background(), "slot-dead", "", []string{"echo", "hi"}, nil)
+		if !contracts.IsCode(err, contracts.ErrSlotNotFound) {
+			t.Fatalf("expected ErrSlotNotFound, got %v", err)
+		}
+		if code != -1 || stdout != "" || stderr != "" {
+			t.Fatalf("expected empty output on CLI failure, got code=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+		if strings.Contains(err.Error(), "\n") || strings.Contains(err.Error(), "devContainersSpecCLI.js") {
+			t.Fatalf("error must not leak multi-line Node.js stack trace, got: %q", err.Error())
+		}
+	})
+
+	t.Run("generic CLI crash maps to ErrInternal without stack trace", func(t *testing.T) {
+		runner := &mockRunner{
+			hook: func(cwd string, env map[string]string, name string, args []string) (int, string, string, error) {
+				return 1, "", nodeCrashErr, fmt.Errorf("exit status 1")
+			},
+		}
+		r := New(Config{Runner: runner})
+		_, _, _, err := r.Exec(context.Background(), "slot-err", "", []string{"echo", "hi"}, nil)
+		if !contracts.IsCode(err, contracts.ErrInternal) {
+			t.Fatalf("expected ErrInternal, got %v", err)
+		}
+		if strings.Contains(err.Error(), "\n") || strings.Contains(err.Error(), "devContainersSpecCLI.js") {
+			t.Fatalf("error must not leak multi-line Node.js stack trace, got: %q", err.Error())
+		}
+	})
+}
+
+func TestInstanceIDLabelPropagation(t *testing.T) {
+	runner := &mockRunner{
+		hook: func(cwd string, env map[string]string, name string, args []string) (int, string, string, error) {
+			joined := strings.Join(args, " ")
+			if strings.HasPrefix(joined, "up ") {
+				return 0, `{"outcome":"success","containerId":"cid-inst-1"}`, "", nil
+			}
+			return 0, "", "", nil
+		},
+	}
+
+	r := New(Config{InstanceID: "inst-iso-1", Runner: runner})
+	ctx := context.Background()
+
+	if _, err := r.Up(ctx, "slot-1", "/ws", "/cfg/devcontainer.json"); err != nil {
+		t.Fatalf("Up failed: %v", err)
+	}
+	if _, err := r.ListLabeledSlots(ctx); err != nil {
+		t.Fatalf("ListLabeledSlots failed: %v", err)
+	}
+	if err := r.Down(ctx, "slot-1", "", true); err != nil {
+		t.Fatalf("Down failed: %v", err)
+	}
+
+	runner.mu.Lock()
+	calls := append([]recordedCall(nil), runner.calls...)
+	runner.mu.Unlock()
+
+	var sawUpLabel, sawListFilter, sawDownPsFilter bool
+	for _, c := range calls {
+		cmd := strings.Join(c.args, " ")
+		if strings.HasPrefix(cmd, "up ") && strings.Contains(cmd, "--id-label ado.instance=inst-iso-1") {
+			sawUpLabel = true
+		}
+		if strings.HasPrefix(cmd, "ps -a ") && strings.Contains(cmd, "--filter label=ado.instance=inst-iso-1") {
+			sawListFilter = true
+		}
+		if strings.HasPrefix(cmd, "ps -aq ") && strings.Contains(cmd, "--filter label=ado.instance=inst-iso-1") {
+			sawDownPsFilter = true
+		}
+	}
+	if !sawUpLabel || !sawListFilter || !sawDownPsFilter {
+		t.Fatalf("expected ado.instance label propagation: up=%v list=%v down=%v", sawUpLabel, sawListFilter, sawDownPsFilter)
+	}
+}

@@ -494,6 +494,13 @@ if [ -n "$remote" ]; then
   ref="origin/$branch"
   if ! git -c safe.directory=* -C "$p" show-ref --verify --quiet "refs/remotes/$ref"; then
     def=$(git -c safe.directory=* -C "$p" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's|^origin/||')
+    if [ -z "$def" ]; then
+      if git -c safe.directory=* -C "$p" show-ref --verify --quiet refs/remotes/origin/main; then
+        def=main
+      elif git -c safe.directory=* -C "$p" show-ref --verify --quiet refs/remotes/origin/master; then
+        def=master
+      fi
+    fi
     if [ -n "$def" ]; then ref="origin/$def"; fi
   fi
   if git -c safe.directory=* -C "$p" show-ref --verify --quiet "refs/remotes/$ref"; then
@@ -520,6 +527,8 @@ git -c safe.directory=* -C "$p" status --porcelain 2>/dev/null || true`, shellQu
 	out := repo
 	out.Dirty = false
 	out.Untracked = 0
+	out.Ahead = 0
+	out.Behind = 0
 
 	inStatus := false
 	scanner := bufio.NewScanner(strings.NewReader(stdout))

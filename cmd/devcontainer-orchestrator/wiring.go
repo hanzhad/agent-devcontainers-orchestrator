@@ -3,9 +3,11 @@ package main
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/auth"
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/cache"
@@ -106,17 +108,24 @@ func buildDaemonHandlers(cfg daemonRuntimeConfig) (*DaemonHandlers, error) {
 	cfgVal := validator.NewValidator()
 	projMgr := project.NewManager(cfg.ProjectsRoot, cfg.StateDir)
 
+	var dockerCgroupDriver string
+	if strings.TrimSpace(cfg.CgroupParent) == "" {
+		dockerCgroupDriver = detectDockerCgroupDriver(context.Background(), cfg.DockerBin)
+	}
+	cgroupRoot, defaultCgroupParent := resolvePoolCgroupConfig(cfg.CgroupParent, dockerCgroupDriver)
+
 	ramSched := scheduler.New(scheduler.Config{
 		PoolLimitBytes: cfg.PoolRAMLimitBytes,
 		PoolCPULimit:   cfg.PoolCPULimit,
+		CgroupRoot:     cgroupRoot,
 	})
 	if err := ramSched.EnsurePoolCgroup(context.Background()); err != nil {
 		_, _ = os.Stderr.WriteString("daemon warning: EnsurePoolCgroup: " + err.Error() + "\n")
 	}
-	cgroupParent := cfg.CgroupParent
+	cgroupParent := strings.TrimSpace(cfg.CgroupParent)
 	if cgroupParent == "" {
-		if info, err := os.Stat("/sys/fs/cgroup/agent-devcontainer"); err == nil && info.IsDir() {
-			cgroupParent = "/agent-devcontainer"
+		if info, err := os.Stat(cgroupRoot); err == nil && info.IsDir() {
+			cgroupParent = defaultCgroupParent
 		}
 	}
 	cacheMgr := cache.New(cache.Config{
@@ -200,7 +209,36 @@ func buildDaemonHandlers(cfg daemonRuntimeConfig) (*DaemonHandlers, error) {
 		ProjectsRoot: cfg.ProjectsRoot,
 		StateDir:     cfg.StateDir,
 		DockerBin:    cfg.DockerBin,
+		CgroupRoot:   cgroupRoot,
 	}, nil
+}
+
+func detectDockerCgroupDriver(ctx context.Context, dockerBin string) string {
+	bin := strings.TrimSpace(dockerBin)
+	if bin == "" {
+		bin = "docker"
+	}
+	tctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(tctx, bin, "info", "--format", "{{.CgroupDriver}}").Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func resolvePoolCgroupConfig(configuredParent, dockerCgroupDriver string) (cgroupRoot, defaultCgroupParent string) {
+	p := strings.TrimSpace(configuredParent)
+	if p != "" {
+		if strings.HasPrefix(p, "/sys/fs/cgroup/") {
+			return p, p
+		}
+		return filepath.Join("/sys/fs/cgroup", strings.TrimPrefix(p, "/")), p
+	}
+	if strings.EqualFold(strings.TrimSpace(dockerCgroupDriver), "systemd") {
+		return "/sys/fs/cgroup/agent-devcontainer.slice", "agent-devcontainer.slice"
+	}
+	return scheduler.DefaultCgroupRoot, "/agent-devcontainer"
 }
 
 func envOrDefault(key, def string) string {

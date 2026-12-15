@@ -104,8 +104,21 @@ func (s *Scheduler) EnsurePoolCgroup(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return wrapContextErr(err)
 	}
+	controllers := []string{"memory"}
+	if s.cfg.PoolCPULimit > 0 {
+		controllers = append(controllers, "cpu")
+	}
+	parentDir := filepath.Dir(filepath.Clean(s.cfg.CgroupRoot))
+	if parentDir != "" && parentDir != "." && parentDir != s.cfg.CgroupRoot {
+		if err := enableSubtreeControllers(parentDir, controllers); err != nil {
+			return contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("enable cgroup subtree_control in %q", parentDir), err)
+		}
+	}
 	if err := os.MkdirAll(s.cfg.CgroupRoot, 0o755); err != nil {
 		return contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("create pool cgroup directory %q", s.cfg.CgroupRoot), err)
+	}
+	if err := enableSubtreeControllers(s.cfg.CgroupRoot, controllers); err != nil {
+		return contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("enable cgroup subtree_control in %q", s.cfg.CgroupRoot), err)
 	}
 	memoryHigh := s.memoryHighBytes()
 	highPath := filepath.Join(s.cfg.CgroupRoot, "memory.high")
@@ -123,6 +136,11 @@ func (s *Scheduler) EnsurePoolCgroup(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// CgroupRoot returns the configured pool parent cgroup v2 directory.
+func (s *Scheduler) CgroupRoot() string {
+	return s.cfg.CgroupRoot
 }
 
 // PoolCPULimit returns the configured pool CPU limit in cores (0 means unlimited).

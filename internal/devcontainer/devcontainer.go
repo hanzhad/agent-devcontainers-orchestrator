@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/contracts"
 )
@@ -29,6 +31,7 @@ type Config struct {
 	DevcontainerBin string
 	DockerBin       string
 	CgroupParent    string
+	InstanceID      string
 	Runner          CommandRunner
 }
 
@@ -36,6 +39,9 @@ type Config struct {
 // label discovery, and cleanup helpers.
 type Runner struct {
 	cfg Config
+
+	instanceMu sync.RWMutex
+	instanceID string
 }
 
 var _ contracts.DevcontainerRunner = (*Runner)(nil)
@@ -56,7 +62,30 @@ func New(cfg Config) *Runner {
 	if cfg.Runner == nil {
 		cfg.Runner = processGroupRunner{}
 	}
-	return &Runner{cfg: cfg}
+	instID := contracts.ResolveInstanceID(cfg.InstanceID, "")
+	return &Runner{
+		cfg:        cfg,
+		instanceID: instID,
+	}
+}
+
+// SetInstanceID overrides the instance ID label when not explicitly configured.
+func (r *Runner) SetInstanceID(id string) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return
+	}
+	r.instanceMu.Lock()
+	if r.cfg.InstanceID == "" {
+		r.instanceID = id
+	}
+	r.instanceMu.Unlock()
+}
+
+func (r *Runner) currentInstanceID() string {
+	r.instanceMu.RLock()
+	defer r.instanceMu.RUnlock()
+	return r.instanceID
 }
 
 // ReadConfiguration invokes `devcontainer read-configuration` and decodes the resolved config.
@@ -127,6 +156,9 @@ func (r *Runner) Up(ctx context.Context, slotID string, workspaceFolder string, 
 		args = append(args, "--config", configPath)
 	}
 	args = append(args, "--id-label", primaryLabelKey+"="+slotID)
+	if instID := r.currentInstanceID(); instID != "" {
+		args = append(args, "--id-label", contracts.InstanceLabelKey+"="+instID)
+	}
 
 	_, stdout, stderr, err := r.cfg.Runner.Run(ctx, "", nil, r.cfg.DevcontainerBin, args...)
 	if err != nil {
@@ -190,6 +222,9 @@ func (r *Runner) Exec(ctx context.Context, slotID string, cwd string, command []
 	}
 	if err != nil && exitCode < 0 {
 		return exitCode, stdout, stderr, wrapRunnerErr("devcontainer exec", stderr, err)
+	}
+	if err != nil && exitCode != 0 && isDevcontainerCLIFailure(stdout, stderr) {
+		return -1, "", "", wrapDevcontainerExecCLIError(slotID, stdout, stderr, err)
 	}
 	return exitCode, stdout, stderr, nil
 }
@@ -343,8 +378,12 @@ func (r *Runner) CleanupSlotContainersAndVolumes(ctx context.Context, slotID str
 
 // ListLabeledSlots returns a sorted, deduplicated list of slot IDs discovered via Docker labels.
 func (r *Runner) ListLabeledSlots(ctx context.Context) ([]string, error) {
-	_, stdout, stderr, err := r.cfg.Runner.Run(ctx, "", nil, r.cfg.DockerBin,
-		"ps", "-a", "--filter", "label="+slotLabelKey, "--format", `{{.Label "agent-devcontainer.slot"}}`)
+	args := []string{"ps", "-a", "--filter", "label=" + slotLabelKey}
+	if instID := r.currentInstanceID(); instID != "" {
+		args = append(args, "--filter", "label="+contracts.InstanceLabelKey+"="+instID)
+	}
+	args = append(args, "--format", `{{.Label "agent-devcontainer.slot"}}`)
+	_, stdout, stderr, err := r.cfg.Runner.Run(ctx, "", nil, r.cfg.DockerBin, args...)
 	if err != nil {
 		return nil, wrapRunnerErr("docker ps", stderr, err)
 	}
@@ -367,8 +406,11 @@ func (r *Runner) ListLabeledSlots(ctx context.Context) ([]string, error) {
 }
 
 func (r *Runner) removeLabeledContainers(ctx context.Context, slotID string) error {
-	_, psOut, stderr, err := r.cfg.Runner.Run(ctx, "", nil, r.cfg.DockerBin,
-		"ps", "-aq", "--filter", "label="+slotLabelKey+"="+slotID)
+	args := []string{"ps", "-aq", "--filter", "label=" + slotLabelKey + "=" + slotID}
+	if instID := r.currentInstanceID(); instID != "" {
+		args = append(args, "--filter", "label="+contracts.InstanceLabelKey+"="+instID)
+	}
+	_, psOut, stderr, err := r.cfg.Runner.Run(ctx, "", nil, r.cfg.DockerBin, args...)
 	if err != nil {
 		return wrapRunnerErr("docker ps", stderr, err)
 	}
@@ -397,8 +439,11 @@ func (r *Runner) removeLabeledVolumes(ctx context.Context, slotID string, explic
 		}
 	}
 
-	_, lsOut, _, lsErr := r.cfg.Runner.Run(ctx, "", nil, r.cfg.DockerBin,
-		"volume", "ls", "-q", "--filter", "label="+slotLabelKey+"="+slotID)
+	volArgs := []string{"volume", "ls", "-q", "--filter", "label=" + slotLabelKey + "=" + slotID}
+	if instID := r.currentInstanceID(); instID != "" {
+		volArgs = append(volArgs, "--filter", "label="+contracts.InstanceLabelKey+"="+instID)
+	}
+	_, lsOut, _, lsErr := r.cfg.Runner.Run(ctx, "", nil, r.cfg.DockerBin, volArgs...)
 	if lsErr == nil {
 		for _, v := range splitNonEmptyLines(lsOut) {
 			if _, ok := seen[v]; !ok {
@@ -420,8 +465,11 @@ func (r *Runner) removeLabeledVolumes(ctx context.Context, slotID string, explic
 }
 
 func (r *Runner) removeLabeledNetworks(ctx context.Context, slotID string) error {
-	_, lsOut, _, lsErr := r.cfg.Runner.Run(ctx, "", nil, r.cfg.DockerBin,
-		"network", "ls", "-q", "--filter", "label="+slotLabelKey+"="+slotID)
+	netArgs := []string{"network", "ls", "-q", "--filter", "label=" + slotLabelKey + "=" + slotID}
+	if instID := r.currentInstanceID(); instID != "" {
+		netArgs = append(netArgs, "--filter", "label="+contracts.InstanceLabelKey+"="+instID)
+	}
+	_, lsOut, _, lsErr := r.cfg.Runner.Run(ctx, "", nil, r.cfg.DockerBin, netArgs...)
 	if lsErr != nil {
 		return nil
 	}
@@ -707,11 +755,114 @@ func isNotFound(stderr string) bool {
 		strings.Contains(lo, "not found")
 }
 
+var (
+	nodeStackFrameRe = regexp.MustCompile(`^\s*at\s+`)
+	nodeVersionRe    = regexp.MustCompile(`^Node\.js\s+v\d+`)
+	dcBannerLineRe   = regexp.MustCompile(`^\[[^\]]+\]\s*@devcontainers/cli\b`)
+)
+
+func isDevcontainerCLIFailure(stdout, stderr string) bool {
+	combined := stderr + "\n" + stdout
+	lo := strings.ToLower(combined)
+	if strings.Contains(lo, "@devcontainers/cli") || strings.Contains(lo, "devcontainersspeccli") {
+		return true
+	}
+	if strings.Contains(lo, "dev container not found") ||
+		strings.Contains(lo, "no running container found") ||
+		strings.Contains(lo, "container is not running") ||
+		(strings.Contains(lo, "error response from daemon") && strings.Contains(lo, "is not running")) ||
+		(strings.Contains(lo, "error response from daemon") && strings.Contains(lo, "no such container")) {
+		return true
+	}
+	if jsonStr := extractJSONObject(combined); jsonStr != "" {
+		var res struct {
+			Outcome string `json:"outcome"`
+		}
+		if json.Unmarshal([]byte(jsonStr), &res) == nil && strings.EqualFold(res.Outcome, "error") {
+			return true
+		}
+	}
+	return false
+}
+
+func wrapDevcontainerExecCLIError(slotID, stdout, stderr string, cause error) error {
+	summary := sanitizeCLIErrorMessage(stdout, stderr)
+	lo := strings.ToLower(summary + " " + stderr + " " + stdout)
+	if strings.Contains(lo, "dev container not found") ||
+		strings.Contains(lo, "no running container found") ||
+		strings.Contains(lo, "no such container") ||
+		strings.Contains(lo, "is not running") {
+		msg := fmt.Sprintf("slot %q container is not running", slotID)
+		if summary != "" {
+			msg = fmt.Sprintf("slot %q container is not running: %s", slotID, summary)
+		}
+		return contracts.WrapError(contracts.ErrSlotNotFound, msg, cause).
+			WithHint("Run resume or acquire to start or recreate the slot container.")
+	}
+	if summary == "" {
+		return contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("devcontainer exec failed for slot %q", slotID), cause)
+	}
+	return contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("devcontainer exec failed: %s", summary), cause)
+}
+
+func sanitizeCLIErrorMessage(stdout, stderr string) string {
+	combined := strings.TrimSpace(stderr)
+	if combined == "" {
+		combined = strings.TrimSpace(stdout)
+	}
+	if combined == "" {
+		return ""
+	}
+	if jsonStr := extractJSONObject(combined); jsonStr != "" {
+		var res struct {
+			Outcome     string `json:"outcome"`
+			Message     string `json:"message"`
+			Description string `json:"description"`
+		}
+		if json.Unmarshal([]byte(jsonStr), &res) == nil && strings.EqualFold(res.Outcome, "error") {
+			msg := strings.TrimSpace(res.Message)
+			if msg == "" {
+				msg = strings.TrimSpace(res.Description)
+			}
+			if msg != "" {
+				return collapseSingleLine(msg, 240)
+			}
+		}
+	}
+	// First pass: look for an explicit Error: / Dev container / Command failed line.
+	var firstMeaningful string
+	for _, rawLine := range strings.Split(combined, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || nodeStackFrameRe.MatchString(rawLine) || nodeVersionRe.MatchString(line) || dcBannerLineRe.MatchString(line) {
+			continue
+		}
+		if strings.HasPrefix(line, "{") && json.Valid([]byte(line)) {
+			continue
+		}
+		if firstMeaningful == "" {
+			firstMeaningful = line
+		}
+		lo := strings.ToLower(line)
+		if strings.HasPrefix(lo, "error:") || strings.Contains(lo, "dev container not found") || strings.Contains(lo, "no running container") || strings.Contains(lo, "not running") || strings.Contains(lo, "no such container") {
+			return collapseSingleLine(line, 240)
+		}
+	}
+	return collapseSingleLine(firstMeaningful, 240)
+}
+
+func collapseSingleLine(s string, maxLen int) string {
+	cleaned := strings.Join(strings.Fields(s), " ")
+	if maxLen > 0 && len(cleaned) > maxLen {
+		return cleaned[:maxLen-3] + "..."
+	}
+	return cleaned
+}
+
 func wrapRunnerErr(op, stderr string, err error) error {
 	if _, ok := contracts.AsEngineError(err); ok {
 		return err
 	}
-	msg := strings.TrimSpace(stderr)
+	msg := sanitizeCLIErrorMessage("", stderr)
 	if msg == "" {
 		return contracts.WrapError(contracts.ErrInternal, op+" failed", err)
 	}

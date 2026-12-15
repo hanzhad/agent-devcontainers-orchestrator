@@ -8,11 +8,13 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/contracts"
 )
@@ -45,12 +47,27 @@ type Config struct {
 	DockerBin   string
 	ExternalNet string
 	StateDir    string
+	InstanceID  string
 	Runner      CommandRunner
+}
+
+type dockerMount struct {
+	Type        string `json:"Type"`
+	Name        string `json:"Name"`
+	Source      string `json:"Source"`
+	Destination string `json:"Destination"`
 }
 
 // Manager implements contracts.GatewayManager.
 type Manager struct {
 	cfg Config
+
+	instanceMu sync.RWMutex
+	instanceID string
+
+	mountsMu     sync.Mutex
+	cachedMounts []dockerMount
+	mountsLoaded bool
 }
 
 var _ contracts.GatewayManager = (*Manager)(nil)
@@ -69,7 +86,30 @@ func New(cfg Config) *Manager {
 	if cfg.Runner == nil {
 		cfg.Runner = execRunner{}
 	}
-	return &Manager{cfg: cfg}
+	instID := contracts.ResolveInstanceID(cfg.InstanceID, cfg.StateDir)
+	return &Manager{
+		cfg:        cfg,
+		instanceID: instID,
+	}
+}
+
+// SetInstanceID overrides the instance ID label when not explicitly configured.
+func (m *Manager) SetInstanceID(id string) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return
+	}
+	m.instanceMu.Lock()
+	if m.cfg.InstanceID == "" {
+		m.instanceID = id
+	}
+	m.instanceMu.Unlock()
+}
+
+func (m *Manager) currentInstanceID() string {
+	m.instanceMu.RLock()
+	defer m.instanceMu.RUnlock()
+	return m.instanceID
 }
 
 // NetworkName returns the deterministic internal Docker network name for a slot.
@@ -93,13 +133,18 @@ func (m *Manager) StartGateway(ctx context.Context, slotID string, allowedDomain
 	netName := NetworkName(slotID)
 	gwName := ContainerName(slotID)
 
-	if _, stderr, err := m.cfg.Runner.Run(ctx, m.cfg.DockerBin,
+	netArgs := []string{
 		"network", "create",
 		"--driver", "bridge",
 		"--internal",
-		"--label", "agent-devcontainer.slot="+slotID,
-		netName,
-	); err != nil {
+		"--label", "agent-devcontainer.slot=" + slotID,
+	}
+	if instID := m.currentInstanceID(); instID != "" {
+		netArgs = append(netArgs, "--label", contracts.InstanceLabelKey+"="+instID)
+	}
+	netArgs = append(netArgs, netName)
+
+	if _, stderr, err := m.cfg.Runner.Run(ctx, m.cfg.DockerBin, netArgs...); err != nil {
 		return "", "", nil, contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("create internal network %q (%s)", netName, strings.TrimSpace(stderr)), err)
 	}
 
@@ -127,10 +172,15 @@ func (m *Manager) StartGateway(ctx context.Context, slotID string, allowedDomain
 		"--name", gwName,
 		"--label", "agent-devcontainer.slot=" + slotID,
 		"--label", "agent-devcontainer.role=gateway",
+	}
+	if instID := m.currentInstanceID(); instID != "" {
+		args = append(args, "--label", contracts.InstanceLabelKey+"="+instID)
+	}
+	args = append(args,
 		"--cap-drop=ALL",
 		"--security-opt=no-new-privileges",
 		"--network", m.cfg.ExternalNet,
-	}
+	)
 
 	for _, fp := range forwardPorts {
 		if fp.Port > 0 && fp.Port <= 65535 {
@@ -138,8 +188,11 @@ func (m *Manager) StartGateway(ctx context.Context, slotID string, allowedDomain
 		}
 	}
 
+	containerAllowlistPath := "/run/gateway/allowed_hosts.json"
 	if gwDir != "" {
-		args = append(args, "-v", fmt.Sprintf("%s:/run/gateway:ro", gwDir))
+		mountSrc, resolvedAllowlist := m.resolveGatewayMount(ctx, gwDir)
+		containerAllowlistPath = resolvedAllowlist
+		args = append(args, "-v", fmt.Sprintf("%s:/run/gateway:ro", mountSrc))
 	}
 
 	args = append(args, m.cfg.EngineImage,
@@ -149,7 +202,7 @@ func (m *Manager) StartGateway(ctx context.Context, slotID string, allowedDomain
 		"--forward-target", "slot-"+slotID,
 	)
 	if allowlistPath != "" {
-		args = append(args, "--allowlist-file", "/run/gateway/allowed_hosts.json")
+		args = append(args, "--allowlist-file", containerAllowlistPath)
 	} else {
 		for _, d := range normalizeDomains(allowedDomains) {
 			args = append(args, "--allow-host", d)
@@ -214,6 +267,64 @@ func (m *Manager) UpdateAllowedHosts(ctx context.Context, slotID string, allowed
 		return contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("signal SIGHUP to %q (%s)", gwName, strings.TrimSpace(stderr)), err)
 	}
 	return nil
+}
+
+// PauseGateway stops the slot's gateway container while preserving its network and state directory.
+func (m *Manager) PauseGateway(ctx context.Context, slotID string) error {
+	if strings.TrimSpace(slotID) == "" {
+		return contracts.NewError(contracts.ErrInvalidArgument, "slotID is required")
+	}
+	gwName := ContainerName(slotID)
+	if _, stderr, err := m.cfg.Runner.Run(ctx, m.cfg.DockerBin, "stop", gwName); err != nil {
+		if !isDockerNotFound(stderr) {
+			return contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("stop gateway container %q (%s)", gwName, strings.TrimSpace(stderr)), err)
+		}
+	}
+	return nil
+}
+
+// ResumeGateway restarts a stopped gateway container or recreates it if vanished.
+// It returns (containerID, networkName, mappings, recreated, err).
+func (m *Manager) ResumeGateway(ctx context.Context, slotID string, allowedDomains []string, forwardPorts []contracts.PortSpec) (string, string, map[string]string, bool, error) {
+	if strings.TrimSpace(slotID) == "" {
+		return "", "", nil, false, contracts.NewError(contracts.ErrInvalidArgument, "slotID is required")
+	}
+	if m.cfg.StateDir != "" {
+		gwDir := filepath.Join(m.cfg.StateDir, "gateway", slotID)
+		if err := os.MkdirAll(gwDir, 0o755); err != nil {
+			return "", "", nil, false, contracts.WrapError(contracts.ErrInternal, "create gateway state dir", err)
+		}
+		allowlistPath := filepath.Join(gwDir, "allowed_hosts.json")
+		if err := writeAllowlistFile(allowlistPath, allowedDomains); err != nil {
+			return "", "", nil, false, contracts.WrapError(contracts.ErrInternal, "write gateway allowlist file", err)
+		}
+	}
+
+	gwName := ContainerName(slotID)
+	netName := NetworkName(slotID)
+	if _, _, err := m.cfg.Runner.Run(ctx, m.cfg.DockerBin, "start", gwName); err == nil {
+		// Signal SIGHUP in case the container was already running with an older allowlist.
+		_, _, _ = m.cfg.Runner.Run(ctx, m.cfg.DockerBin, "kill", "-s", "HUP", gwName)
+		cid := gwName
+		if idOut, _, idErr := m.cfg.Runner.Run(ctx, m.cfg.DockerBin, "inspect", "--format", "{{.Id}}", gwName); idErr == nil {
+			if trimmed := strings.TrimSpace(idOut); trimmed != "" {
+				cid = trimmed
+			}
+		}
+		mappings, pErr := m.InspectPorts(ctx, slotID, forwardPorts)
+		if pErr != nil {
+			return "", "", nil, false, pErr
+		}
+		return cid, netName, mappings, false, nil
+	}
+
+	// Gateway container vanished or failed to start; recreate network and gateway cleanly.
+	_ = m.StopGateway(ctx, slotID)
+	cid, newNet, mappings, err := m.StartGateway(ctx, slotID, allowedDomains, forwardPorts)
+	if err != nil {
+		return "", "", nil, false, err
+	}
+	return cid, newNet, mappings, true, nil
 }
 
 // StopGateway removes the slot's gateway container, internal network, and state directory.
@@ -397,4 +508,153 @@ func isDockerNotFound(stderr string) bool {
 	return strings.Contains(lo, "no such container") ||
 		strings.Contains(lo, "not found") ||
 		strings.Contains(lo, "no such network")
+}
+
+var (
+	mountinfoContainerIDRe = regexp.MustCompile(`/containers/([0-9a-f]{12,64})/`)
+	cgroupContainerIDRe    = regexp.MustCompile(`(?:docker[-/]|containers/|cri-containerd[-/])([0-9a-f]{12,64})(?:\.scope|/|$)`)
+)
+
+func (m *Manager) resolveGatewayMount(ctx context.Context, gwDir string) (mountSrc string, containerAllowlistPath string) {
+	mounts := m.selfMounts(ctx)
+	if len(mounts) == 0 {
+		return gwDir, "/run/gateway/allowed_hosts.json"
+	}
+	return translateGatewayMount(gwDir, mounts)
+}
+
+func (m *Manager) selfMounts(ctx context.Context) []dockerMount {
+	if m.cfg.Runner == nil {
+		return nil
+	}
+	m.mountsMu.Lock()
+	if m.mountsLoaded {
+		mounts := append([]dockerMount(nil), m.cachedMounts...)
+		m.mountsMu.Unlock()
+		return mounts
+	}
+	m.mountsMu.Unlock()
+
+	for _, cand := range selfContainerCandidates() {
+		stdout, _, err := m.cfg.Runner.Run(ctx, m.cfg.DockerBin, "inspect", "--format", "{{json .Mounts}}", cand)
+		if err != nil {
+			continue
+		}
+		trimmed := strings.TrimSpace(stdout)
+		if trimmed == "" {
+			continue
+		}
+		var parsed []dockerMount
+		if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
+			continue
+		}
+		m.mountsMu.Lock()
+		m.cachedMounts = append([]dockerMount(nil), parsed...)
+		m.mountsLoaded = true
+		m.mountsMu.Unlock()
+		return parsed
+	}
+	return nil
+}
+
+func selfContainerCandidates() []string {
+	var out []string
+	seen := make(map[string]struct{})
+	add := func(s string) {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return
+		}
+		if _, ok := seen[s]; ok {
+			return
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+
+	if h, err := os.Hostname(); err == nil {
+		add(h)
+	}
+	add(os.Getenv("DEVCONTAINER_ORCHESTRATOR_CONTAINER"))
+
+	if data, err := os.ReadFile("/proc/self/mountinfo"); err == nil {
+		for _, match := range mountinfoContainerIDRe.FindAllStringSubmatch(string(data), -1) {
+			if len(match) > 1 {
+				add(match[1])
+			}
+		}
+	}
+	if data, err := os.ReadFile("/proc/self/cgroup"); err == nil {
+		for _, match := range cgroupContainerIDRe.FindAllStringSubmatch(string(data), -1) {
+			if len(match) > 1 {
+				add(match[1])
+			}
+		}
+	}
+	return out
+}
+
+func translateGatewayMount(gwDir string, mounts []dockerMount) (mountSrc string, containerAllowlistPath string) {
+	normDir := path.Clean(strings.ReplaceAll(strings.TrimSpace(gwDir), "\\", "/"))
+	bestLen := -1
+	var bestMount dockerMount
+	var bestRel string
+
+	for _, mt := range mounts {
+		dest := strings.TrimSpace(mt.Destination)
+		if dest == "" {
+			continue
+		}
+		if (mt.Type != "bind" || strings.TrimSpace(mt.Source) == "") &&
+			(mt.Type != "volume" || strings.TrimSpace(mt.Name) == "") {
+			continue
+		}
+		normDest := path.Clean(strings.ReplaceAll(dest, "\\", "/"))
+		var rel string
+		switch {
+		case normDest == "/":
+			if normDir == "/" {
+				rel = "."
+			} else if strings.HasPrefix(normDir, "/") {
+				rel = strings.TrimPrefix(normDir, "/")
+			} else {
+				continue
+			}
+		case normDir == normDest:
+			rel = "."
+		case strings.HasPrefix(normDir, normDest+"/"):
+			rel = strings.TrimPrefix(normDir, normDest+"/")
+		default:
+			continue
+		}
+		if len(normDest) > bestLen {
+			bestLen = len(normDest)
+			bestMount = mt
+			bestRel = rel
+		}
+	}
+
+	if bestLen < 0 {
+		return gwDir, "/run/gateway/allowed_hosts.json"
+	}
+
+	switch bestMount.Type {
+	case "bind":
+		src := strings.TrimSpace(bestMount.Source)
+		if bestRel == "." || bestRel == "" {
+			return src, "/run/gateway/allowed_hosts.json"
+		}
+		if strings.HasPrefix(src, "/") {
+			return path.Join(src, bestRel), "/run/gateway/allowed_hosts.json"
+		}
+		return filepath.Join(src, filepath.FromSlash(bestRel)), "/run/gateway/allowed_hosts.json"
+	case "volume":
+		name := strings.TrimSpace(bestMount.Name)
+		if bestRel == "." || bestRel == "" {
+			return name, "/run/gateway/allowed_hosts.json"
+		}
+		return name, path.Join("/run/gateway", bestRel, "allowed_hosts.json")
+	default:
+		return gwDir, "/run/gateway/allowed_hosts.json"
+	}
 }
