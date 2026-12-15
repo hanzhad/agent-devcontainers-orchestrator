@@ -24,9 +24,10 @@ import (
 )
 
 const (
-	defaultGitHubAPIBase = "https://api.github.com"
-	defaultEngineImage   = "devcontainer-orchestrator:local"
-	sshSubDir            = ".ssh"
+	defaultGitHubAPIBase    = "https://api.github.com"
+	defaultEngineImage      = "devcontainer-orchestrator:local"
+	defaultSlotGHSourcePath = "/usr/local/bin/ado-gh"
+	sshSubDir               = ".ssh"
 )
 
 var validRemoteUserRe = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
@@ -43,6 +44,7 @@ type Config struct {
 	HTTPClient        *http.Client
 	GitHubAPIBase     string
 	EngineImage       string
+	SlotGHSourcePath  string
 	WorkspaceVolumeFn func(slotID string) string
 }
 
@@ -53,6 +55,7 @@ type Manager struct {
 	httpClient        *http.Client
 	githubAPIBase     string
 	engineImage       string
+	slotGHSourcePath  string
 	workspaceVolumeFn func(slotID string) string
 }
 
@@ -84,12 +87,17 @@ func New(cfg Config) *Manager {
 			return "ado-ws-" + slotID
 		}
 	}
+	ghSrc := strings.TrimSpace(cfg.SlotGHSourcePath)
+	if ghSrc == "" {
+		ghSrc = defaultSlotGHSourcePath
+	}
 	return &Manager{
 		dockerExec:        dockerExec,
 		gitExec:           gitExec,
 		httpClient:        client,
 		githubAPIBase:     apiBase,
 		engineImage:       img,
+		slotGHSourcePath:  ghSrc,
 		workspaceVolumeFn: volFn,
 	}
 }
@@ -233,7 +241,42 @@ func (m *Manager) SetupSlotRepos(
 		statuses = append(statuses, subStatus)
 	}
 
+	_ = m.InstallSlotGH(ctx, slotID)
+
 	return statuses, nil
+}
+
+// InstallSlotGH installs the zero-secret ado-gh binary at /usr/local/bin/gh inside a running slot container.
+func (m *Manager) InstallSlotGH(ctx context.Context, slotID string) error {
+	if strings.TrimSpace(slotID) == "" || m.slotGHSourcePath == "" {
+		return nil
+	}
+	info, err := os.Stat(m.slotGHSourcePath)
+	if err != nil || info.IsDir() {
+		return nil
+	}
+	psOut, _, psErr := m.dockerExec(
+		ctx, "", nil, nil,
+		"docker", "ps",
+		"--filter", "label=agent-devcontainer.slot="+slotID,
+		"--format", "{{.ID}}\t{{.Label \"agent-devcontainer.role\"}}",
+	)
+	if psErr != nil {
+		return nil
+	}
+	containerID := pickNonGatewayContainerID(psOut)
+	if containerID == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(m.slotGHSourcePath)
+	if err != nil {
+		return contracts.WrapError(contracts.ErrInternal, "read ado-gh binary", err)
+	}
+	const installScript = "mkdir -p /usr/local/bin && cat > /usr/local/bin/gh.tmp && chmod 0755 /usr/local/bin/gh.tmp && mv -f /usr/local/bin/gh.tmp /usr/local/bin/gh"
+	if _, stderr, err := m.dockerExec(ctx, "", nil, raw, "docker", "exec", "-u", "0", "-i", containerID, "sh", "-c", installScript); err != nil {
+		return contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("install /usr/local/bin/gh in slot %s (%s)", slotID, strings.TrimSpace(stderr)), err)
+	}
+	return nil
 }
 
 // InspectSlotRepos inspects branch, HEAD, dirty status, untracked count, stashes, ahead/behind, and remote URL.

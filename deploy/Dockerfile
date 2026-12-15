@@ -8,7 +8,8 @@ RUN go mod download
 
 COPY . .
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/devcontainer-orchestrator ./cmd/devcontainer-orchestrator \
- && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/agent-mcp ./cmd/agent-mcp
+ && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/agent-mcp ./cmd/agent-mcp \
+ && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/ado-gh ./cmd/ado-gh
 
 FROM node:24-bookworm-slim AS runtime
 
@@ -40,6 +41,7 @@ RUN git config --system --add safe.directory '*'
 
 COPY --from=builder /out/devcontainer-orchestrator /usr/local/bin/devcontainer-orchestrator
 COPY --from=builder /out/agent-mcp /usr/local/bin/agent-mcp
+COPY --from=builder /out/ado-gh /usr/local/bin/ado-gh
 
 RUN mkdir -p /projects /state /run/devcontainer-orchestrator \
  && chmod 0700 /run/devcontainer-orchestrator

@@ -74,6 +74,10 @@ type gatewayGitProxyController interface {
 	UpdateGitRepos(ctx context.Context, slotID string, repos []gateway.GitRepoRule) error
 }
 
+type slotGHInstaller interface {
+	InstallSlotGH(ctx context.Context, slotID string) error
+}
+
 var validRemoteUserRe = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 
 type instanceIDSetter interface {
@@ -1180,6 +1184,9 @@ func (m *Manager) Resume(ctx context.Context, req contracts.ResumeRequest) (*con
 			return nil, ensureErr
 		}
 		m.syncGatewayGitPolicy(ctx, snap.SlotID, snap.Repos)
+		if ghInst, ok := m.deps.GitOps.(slotGHInstaller); ok {
+			_ = ghInst.InstallSlotGH(ctx, snap.SlotID)
+		}
 
 		leaseToken, err := generateRandomHex(32)
 		if err != nil {

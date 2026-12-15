@@ -331,3 +331,182 @@ func TestGatewayManagerTokenBrokerAndGitPolicyLifecycle(t *testing.T) {
 		t.Fatalf("expected rollback to remove token.sock, stat err=%v", err)
 	}
 }
+
+func TestGitReverseProxy_GitHubAPIProxyPolicyAndRedaction(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	stateDir := t.TempDir()
+	policyPath := filepath.Join(stateDir, "git_policy.json")
+	if err := writeGitPolicyFile(policyPath, []GitRepoRule{
+		{Owner: "acme", Repo: "app", Mode: contracts.RepoModeRW},
+		{Owner: "acme", Repo: "shared-lib", Mode: contracts.RepoModeRO},
+	}); err != nil {
+		t.Fatalf("writeGitPolicyFile: %v", err)
+	}
+
+	var failBroker atomic.Bool
+	const secretLeakToken = "ghp_apiSecretTokenLeak987654321"
+	const activeToken = "ghp_apiActiveToken1234567890"
+
+	sockPath := filepath.Join(stateDir, "auth", "token.sock")
+	broker, err := startTokenBroker(sockPath, "slot-api", func(_ context.Context, _ string) (string, error) {
+		if failBroker.Load() {
+			return secretLeakToken, fmt.Errorf("broker failed with Authorization: Bearer %s", secretLeakToken)
+		}
+		return activeToken, nil
+	})
+	if err != nil {
+		t.Fatalf("startTokenBroker: %v", err)
+	}
+	defer broker.Close()
+
+	var mu sync.Mutex
+	var lastMethod, lastPath, lastAuth, lastCookie, lastAccept, lastAPIVer, lastBody string
+	apiUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		lastMethod = r.Method
+		lastPath = r.URL.Path
+		lastAuth = r.Header.Get("Authorization")
+		lastCookie = r.Header.Get("Cookie")
+		lastAccept = r.Header.Get("Accept")
+		lastAPIVer = r.Header.Get("X-GitHub-Api-Version")
+		lastBody = string(b)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = io.WriteString(w, `{"number":42,"html_url":"https://github.com/acme/app/pull/42"}`)
+	}))
+	defer apiUpstream.Close()
+
+	readyCh := make(chan string, 1)
+	gitReadyCh := make(chan string, 1)
+	go func() {
+		_ = RunProxyServer(ctx, ProxyConfig{
+			ListenAddr:            "127.0.0.1:0",
+			GitListenAddr:         "127.0.0.1:0",
+			GitPolicyFile:         policyPath,
+			GitTokenSocket:        sockPath,
+			GitAPIUpstreamBaseURL: apiUpstream.URL,
+			OnReady:               func(addr string) { readyCh <- addr },
+			OnGitReady:            func(addr string) { gitReadyCh <- addr },
+		})
+	}()
+
+	<-readyCh
+	gitAddr := <-gitReadyCh
+	client := &http.Client{Timeout: 5 * time.Second}
+
+	// 1. Allowed RW repo POST /api/repos/acme/app/pulls succeeds with injected Bearer token and strips client auth/cookie.
+	prReq, err := http.NewRequest(http.MethodPost, "http://"+gitAddr+"/api/repos/acme/app/pulls", strings.NewReader(`{"title":"feat: test","head":"feat","base":"main"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	prReq.Header.Set("Authorization", "Bearer evil_spoofed_token")
+	prReq.Header.Set("Cookie", "session=spoofed")
+	prResp, err := client.Do(prReq)
+	if err != nil {
+		t.Fatalf("POST pulls failed: %v", err)
+	}
+	prRespBody, _ := io.ReadAll(prResp.Body)
+	prResp.Body.Close()
+	if prResp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST pulls status = %d, want 201 (body=%s)", prResp.StatusCode, string(prRespBody))
+	}
+	mu.Lock()
+	if lastMethod != http.MethodPost || lastPath != "/repos/acme/app/pulls" {
+		t.Fatalf("unexpected upstream call: %s %s", lastMethod, lastPath)
+	}
+	if lastAuth != "Bearer "+activeToken {
+		t.Fatalf("upstream Authorization = %q, want Bearer %s", lastAuth, activeToken)
+	}
+	if lastCookie != "" {
+		t.Fatalf("expected Cookie stripped, got %q", lastCookie)
+	}
+	if lastAccept != "application/vnd.github+json" || lastAPIVer != "2022-11-28" {
+		t.Fatalf("unexpected GitHub headers: Accept=%q X-GitHub-Api-Version=%q", lastAccept, lastAPIVer)
+	}
+	if !strings.Contains(lastBody, `"feat: test"`) {
+		t.Fatalf("unexpected upstream body: %s", lastBody)
+	}
+	mu.Unlock()
+
+	// 2. RO repo allows GET and blocks POST with 403.
+	roGet, err := client.Get("http://" + gitAddr + "/api/repos/acme/shared-lib/pulls")
+	if err != nil {
+		t.Fatalf("RO GET pulls failed: %v", err)
+	}
+	roGet.Body.Close()
+	if roGet.StatusCode != http.StatusCreated {
+		t.Fatalf("RO GET pulls status = %d, want 201 from mock upstream", roGet.StatusCode)
+	}
+
+	roPost, err := client.Post("http://"+gitAddr+"/api/repos/acme/shared-lib/pulls", "application/json", strings.NewReader(`{"title":"nope"}`))
+	if err != nil {
+		t.Fatalf("RO POST pulls failed: %v", err)
+	}
+	roPost.Body.Close()
+	if roPost.StatusCode != http.StatusForbidden {
+		t.Fatalf("RO POST pulls status = %d, want 403", roPost.StatusCode)
+	}
+
+	// 3. Allowed GET /api/user and /api/rate_limit succeed; POST /api/user blocked.
+	for _, okPath := range []string{"/api/user", "/api/rate_limit", "/api/repos/acme/app", "/api/repos/acme/app/actions/runs"} {
+		resp, err := client.Get("http://" + gitAddr + okPath)
+		if err != nil {
+			t.Fatalf("GET %s failed: %v", okPath, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("GET %s status = %d, want 201 from mock upstream", okPath, resp.StatusCode)
+		}
+	}
+
+	// 4. Unlisted repo, PR merge endpoints, GraphQL, unlisted paths, and traversal return 403.
+	blockedCases := []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/api/repos/other/secret/pulls"},
+		{http.MethodPut, "/api/repos/acme/app/pulls/1/merge"},
+		{http.MethodPut, "/api/repos/acme/app/pulls/1/auto-merge"},
+		{http.MethodPost, "/api/graphql"},
+		{http.MethodGet, "/api/user/keys"},
+		{http.MethodPost, "/api/user"},
+		{http.MethodGet, "/api/orgs/acme"},
+		{http.MethodDelete, "/api/repos/acme/app"},
+		{http.MethodGet, "/api/repos/acme/app/actions/secrets"},
+		{http.MethodGet, "/api/repos/acme/../other/pulls"},
+		{http.MethodGet, "/api/repos/acme/app%2f..%2fsecret/pulls"},
+	}
+	for _, tc := range blockedCases {
+		req, err := http.NewRequest(tc.method, "http://"+gitAddr+tc.path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s failed: %v", tc.method, tc.path, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("%s %s status = %d, want 403", tc.method, tc.path, resp.StatusCode)
+		}
+	}
+
+	// 5. Token redaction on broker error.
+	failBroker.Store(true)
+	errResp, err := client.Get("http://" + gitAddr + "/api/repos/acme/app/pulls")
+	if err != nil {
+		t.Fatalf("broker error request failed: %v", err)
+	}
+	errBody, _ := io.ReadAll(errResp.Body)
+	errResp.Body.Close()
+	if errResp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("expected 502 on broker failure, got %d", errResp.StatusCode)
+	}
+	if strings.Contains(string(errBody), secretLeakToken) {
+		t.Fatalf("secret token leaked in API error response: %s", string(errBody))
+	}
+}

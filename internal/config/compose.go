@@ -223,6 +223,9 @@ func buildEngineOverrideCompose(serviceNames map[string]struct{}, primaryService
 			env["http_proxy"] = proxyURL
 			env["https_proxy"] = proxyURL
 		}
+		if opts.GatewayHost != "" {
+			env["ADO_GITHUB_API_URL"] = fmt.Sprintf("http://%s:3129/api", opts.GatewayHost)
+		}
 
 		svcOverride := map[string]any{
 			"environment": env,
@@ -333,6 +336,9 @@ func injectProxyEnvInJSON(outConfig map[string]any, proxyURL, gatewayHost string
 			m["HTTPS_PROXY"] = proxyURL
 			m["http_proxy"] = proxyURL
 			m["https_proxy"] = proxyURL
+		}
+		if gatewayHost != "" {
+			m["ADO_GITHUB_API_URL"] = fmt.Sprintf("http://%s:3129/api", gatewayHost)
 		}
 		outConfig[envKey] = m
 	}

@@ -18,9 +18,13 @@ import (
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/contracts"
 )
 
-const defaultGitUpstreamBaseURL = "https://github.com"
+const (
+	defaultGitUpstreamBaseURL    = "https://github.com"
+	defaultGitAPIUpstreamBaseURL = "https://api.github.com"
+	prMergeBlockedMessage        = "PR merges are blocked inside slots; use the host merge gate (gate_merge)"
+)
 
-var gitTokenSanitizeRe = regexp.MustCompile(`(gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,}|Authorization:\s*Basic\s+[A-Za-z0-9+/=]+)`)
+var gitTokenSanitizeRe = regexp.MustCompile(`(gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,}|Authorization:\s*(?:Basic|Bearer)\s+[A-Za-z0-9+/=._-]+)`)
 
 type gitPolicyStore struct {
 	mu          sync.RWMutex
@@ -93,11 +97,13 @@ func (s *gitPolicyStore) lookup(owner, repo string) (contracts.RepoMode, bool) {
 }
 
 type gitReverseProxy struct {
-	policy       *gitPolicyStore
-	upstreamBase *url.URL
-	tokenFetcher func(ctx context.Context) (string, error)
-	transport    http.RoundTripper
-	lookup       func(ctx context.Context, host string) ([]net.IPAddr, error)
+	policy          *gitPolicyStore
+	upstreamBase    *url.URL
+	apiUpstreamBase *url.URL
+	tokenFetcher    func(ctx context.Context) (string, error)
+	transport       http.RoundTripper
+	apiTransport    http.RoundTripper
+	lookup          func(ctx context.Context, host string) ([]net.IPAddr, error)
 }
 
 func newGitReverseProxy(cfg ProxyConfig, policy *gitPolicyStore, lookup func(ctx context.Context, host string) ([]net.IPAddr, error)) (*gitReverseProxy, error) {
@@ -108,6 +114,15 @@ func newGitReverseProxy(cfg ProxyConfig, policy *gitPolicyStore, lookup func(ctx
 	parsedBase, err := url.Parse(rawBase)
 	if err != nil || parsedBase.Scheme == "" || parsedBase.Host == "" {
 		return nil, contracts.WrapError(contracts.ErrInvalidArgument, fmt.Sprintf("invalid git upstream base URL %q", rawBase), err)
+	}
+
+	rawAPIBase := strings.TrimRight(strings.TrimSpace(cfg.GitAPIUpstreamBaseURL), "/")
+	if rawAPIBase == "" {
+		rawAPIBase = defaultGitAPIUpstreamBaseURL
+	}
+	parsedAPIBase, err := url.Parse(rawAPIBase)
+	if err != nil || parsedAPIBase.Scheme == "" || parsedAPIBase.Host == "" {
+		return nil, contracts.WrapError(contracts.ErrInvalidArgument, fmt.Sprintf("invalid git API upstream base URL %q", rawAPIBase), err)
 	}
 
 	fetcher := cfg.GitTokenFetcher
@@ -124,45 +139,59 @@ func newGitReverseProxy(cfg ProxyConfig, policy *gitPolicyStore, lookup func(ctx
 
 	tr := cfg.GitTransport
 	if tr == nil {
-		baseTransport := &http.Transport{
-			DisableCompression:    true,
-			ForceAttemptHTTP2:     true,
-			MaxIdleConns:          16,
-			IdleConnTimeout:       60 * time.Second,
-			TLSHandshakeTimeout:   15 * time.Second,
-			ResponseHeaderTimeout: 60 * time.Second,
-		}
-		if rawBase == defaultGitUpstreamBaseURL {
-			baseTransport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-				host, port, err := splitHostPortWithDefault(addr, "443")
-				if err != nil {
-					return nil, err
-				}
-				addrs, err := lookup(ctx, host)
-				if err != nil || len(addrs) == 0 {
-					return nil, fmt.Errorf("resolve %q: %w", host, err)
-				}
-				for _, a := range addrs {
-					if IsBlockedIP(a.IP) {
-						return nil, contracts.NewError(contracts.ErrSSRFBlocked, fmt.Sprintf("resolved IP %s for %q is blocked", a.IP.String(), host))
-					}
-				}
-				return dialValidatedIP(ctx, addrs[0].IP, port)
-			}
-		}
-		tr = baseTransport
+		tr = newGitUpstreamTransport(rawBase == defaultGitUpstreamBaseURL, lookup)
+	}
+	apiTr := cfg.GitTransport
+	if apiTr == nil {
+		apiTr = newGitUpstreamTransport(rawAPIBase == defaultGitAPIUpstreamBaseURL, lookup)
 	}
 
 	return &gitReverseProxy{
-		policy:       policy,
-		upstreamBase: parsedBase,
-		tokenFetcher: fetcher,
-		transport:    tr,
-		lookup:       lookup,
+		policy:          policy,
+		upstreamBase:    parsedBase,
+		apiUpstreamBase: parsedAPIBase,
+		tokenFetcher:    fetcher,
+		transport:       tr,
+		apiTransport:    apiTr,
+		lookup:          lookup,
 	}, nil
 }
 
+func newGitUpstreamTransport(ssrfGuard bool, lookup func(ctx context.Context, host string) ([]net.IPAddr, error)) *http.Transport {
+	baseTransport := &http.Transport{
+		DisableCompression:    true,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          16,
+		IdleConnTimeout:       60 * time.Second,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ResponseHeaderTimeout: 60 * time.Second,
+	}
+	if ssrfGuard {
+		baseTransport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := splitHostPortWithDefault(addr, "443")
+			if err != nil {
+				return nil, err
+			}
+			addrs, err := lookup(ctx, host)
+			if err != nil || len(addrs) == 0 {
+				return nil, fmt.Errorf("resolve %q: %w", host, err)
+			}
+			for _, a := range addrs {
+				if IsBlockedIP(a.IP) {
+					return nil, contracts.NewError(contracts.ErrSSRFBlocked, fmt.Sprintf("resolved IP %s for %q is blocked", a.IP.String(), host))
+				}
+			}
+			return dialValidatedIP(ctx, addrs[0].IP, port)
+		}
+	}
+	return baseTransport
+}
+
 func (p *gitReverseProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/api" || strings.HasPrefix(r.URL.Path, "/api/") {
+		p.serveGitHubAPI(w, r)
+		return
+	}
 	owner, repo, rest, ok := parseGitHubProxyPath(r.URL.Path, r.URL.RawPath)
 	if !ok {
 		http.Error(w, "invalid git proxy path", http.StatusForbidden)
@@ -293,4 +322,180 @@ func redactSecret(text, token string) string {
 		out = strings.ReplaceAll(out, basic, "[REDACTED]")
 	}
 	return gitTokenSanitizeRe.ReplaceAllString(out, "[REDACTED]")
+}
+
+type githubAPIRoute struct {
+	isRepoScoped bool
+	owner        string
+	repo         string
+	upstreamPath string
+	readOnlyOnly bool
+	mergeBlocked bool
+}
+
+func (p *gitReverseProxy) serveGitHubAPI(w http.ResponseWriter, r *http.Request) {
+	route, ok := parseGitHubAPIPath(r.URL.Path, r.URL.RawPath)
+	if !ok {
+		if route.mergeBlocked {
+			writeAPIErrorJSON(w, http.StatusForbidden, prMergeBlockedMessage)
+			return
+		}
+		writeAPIErrorJSON(w, http.StatusForbidden, "GitHub API path is not allowed for this slot")
+		return
+	}
+
+	isReadMethod := r.Method == http.MethodGet || r.Method == http.MethodHead
+	if route.readOnlyOnly && !isReadMethod {
+		writeAPIErrorJSON(w, http.StatusForbidden, fmt.Sprintf("HTTP method %s is not allowed for this GitHub API endpoint", r.Method))
+		return
+	}
+
+	if route.isRepoScoped {
+		mode, allowed := p.policy.lookup(route.owner, route.repo)
+		if !allowed {
+			writeAPIErrorJSON(w, http.StatusForbidden, fmt.Sprintf("repository %s/%s is not allowed for this slot", route.owner, route.repo))
+			return
+		}
+		if !isReadMethod && mode != contracts.RepoModeRW {
+			writeAPIErrorJSON(w, http.StatusForbidden, fmt.Sprintf("write API request to read-only repository %s/%s is forbidden", route.owner, route.repo))
+			return
+		}
+	}
+
+	token, err := p.tokenFetcher(r.Context())
+	if err != nil {
+		writeAPIErrorJSON(w, http.StatusBadGateway, "github API authentication failed: "+redactSecret(err.Error(), token))
+		return
+	}
+
+	upstreamURL := *p.apiUpstreamBase
+	upstreamURL.Path = strings.TrimRight(p.apiUpstreamBase.Path, "/") + route.upstreamPath
+	upstreamURL.RawPath = ""
+	upstreamURL.RawQuery = r.URL.RawQuery
+
+	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, upstreamURL.String(), r.Body)
+	if err != nil {
+		writeAPIErrorJSON(w, http.StatusBadGateway, "build upstream github API request failed")
+		return
+	}
+	outReq.ContentLength = r.ContentLength
+
+	copyHeaders(outReq.Header, r.Header)
+	stripHopByHopHeaders(outReq.Header)
+	outReq.Header.Del("Authorization")
+	outReq.Header.Del("Cookie")
+	if token != "" {
+		outReq.Header.Set("Authorization", "Bearer "+token)
+	}
+	if accept := strings.TrimSpace(outReq.Header.Get("Accept")); accept == "" || accept == "*/*" {
+		outReq.Header.Set("Accept", "application/vnd.github+json")
+	}
+	if strings.TrimSpace(outReq.Header.Get("X-GitHub-Api-Version")) == "" {
+		outReq.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	}
+	if strings.TrimSpace(outReq.Header.Get("User-Agent")) == "" {
+		outReq.Header.Set("User-Agent", "ado-gateway")
+	}
+
+	client := &http.Client{
+		Transport: p.apiTransport,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	resp, err := client.Do(outReq)
+	if err != nil {
+		writeAPIErrorJSON(w, http.StatusBadGateway, "upstream github API request failed: "+redactSecret(err.Error(), token))
+		return
+	}
+	defer resp.Body.Close()
+
+	stripHopByHopHeaders(resp.Header)
+	copyHeaders(w.Header(), resp.Header)
+	w.WriteHeader(resp.StatusCode)
+	_, _ = io.Copy(w, resp.Body)
+}
+
+func parseGitHubAPIPath(decodedPath, rawPath string) (githubAPIRoute, bool) {
+	if rawPath != "" {
+		lo := strings.ToLower(rawPath)
+		if strings.Contains(lo, "%2f") || strings.Contains(lo, "%5c") || strings.Contains(lo, "%2e") || strings.Contains(rawPath, "..") {
+			return githubAPIRoute{}, false
+		}
+	}
+	if strings.ContainsRune(decodedPath, 0) || strings.Contains(decodedPath, "\\") {
+		return githubAPIRoute{}, false
+	}
+	if !strings.HasPrefix(decodedPath, "/api/") {
+		return githubAPIRoute{}, false
+	}
+
+	trimmed := strings.TrimSuffix(strings.TrimPrefix(decodedPath, "/api/"), "/")
+	if trimmed == "" {
+		return githubAPIRoute{}, false
+	}
+	parts := strings.Split(trimmed, "/")
+	for _, seg := range parts {
+		if seg == "" || seg == "." || seg == ".." {
+			return githubAPIRoute{}, false
+		}
+	}
+
+	if len(parts) == 1 && (parts[0] == "user" || parts[0] == "rate_limit") {
+		return githubAPIRoute{
+			isRepoScoped: false,
+			upstreamPath: "/" + parts[0],
+			readOnlyOnly: true,
+		}, true
+	}
+
+	if len(parts) < 3 || parts[0] != "repos" {
+		return githubAPIRoute{}, false
+	}
+
+	owner := strings.TrimSpace(parts[1])
+	repo := strings.TrimSpace(parts[2])
+	if owner == "" || repo == "" {
+		return githubAPIRoute{}, false
+	}
+
+	rest := parts[3:]
+	if len(rest) == 0 {
+		return githubAPIRoute{
+			isRepoScoped: true,
+			owner:        owner,
+			repo:         repo,
+			upstreamPath: "/repos/" + owner + "/" + repo,
+			readOnlyOnly: true,
+		}, true
+	}
+
+	switch rest[0] {
+	case "pulls":
+		if len(rest) >= 3 && (strings.EqualFold(rest[2], "merge") || strings.EqualFold(rest[2], "auto-merge")) {
+			return githubAPIRoute{mergeBlocked: true}, false
+		}
+	case "issues", "commits", "branches", "check-runs", "statuses", "labels", "milestones", "releases", "compare":
+		// allowed repo sub-resources
+	case "actions":
+		if len(rest) < 2 || rest[1] != "runs" {
+			return githubAPIRoute{}, false
+		}
+	default:
+		return githubAPIRoute{}, false
+	}
+
+	return githubAPIRoute{
+		isRepoScoped: true,
+		owner:        owner,
+		repo:         repo,
+		upstreamPath: "/repos/" + strings.Join(parts[1:], "/"),
+	}, true
+}
+
+func writeAPIErrorJSON(w http.ResponseWriter, status int, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]string{"message": msg})
 }

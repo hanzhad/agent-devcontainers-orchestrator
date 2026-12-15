@@ -377,3 +377,76 @@ func TestHostRequirementsCPUsValidationAndPropagation(t *testing.T) {
 		t.Fatalf("expected cpus=1.5 in override compose, got %#v", appSvc["cpus"])
 	}
 }
+
+func TestGenerateSlotConfigInjectsADOGitHubAPIURL(t *testing.T) {
+	loader := NewLoader()
+
+	// 1. Non-compose devcontainer injects ADO_GITHUB_API_URL into containerEnv and remoteEnv.
+	discInline, err := loader.Discover(context.Background(), "", `{"image":"golang:1.25"}`)
+	if err != nil {
+		t.Fatalf("Discover inline failed: %v", err)
+	}
+	planInline, err := loader.GenerateSlotConfig(context.Background(), discInline, contracts.ComposeGenOptions{
+		SlotID:      "slot-gh-inline",
+		StateDir:    t.TempDir(),
+		GatewayHost: "gateway-slot-gh-inline",
+		GatewayPort: 3128,
+	})
+	if err != nil {
+		t.Fatalf("GenerateSlotConfig inline failed: %v", err)
+	}
+	dcBytes, err := os.ReadFile(planInline.DevcontainerJSONPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dcMap map[string]any
+	if err := json.Unmarshal(dcBytes, &dcMap); err != nil {
+		t.Fatal(err)
+	}
+	wantAPIURL := "http://gateway-slot-gh-inline:3129/api"
+	for _, key := range []string{"containerEnv", "remoteEnv"} {
+		envMap, _ := dcMap[key].(map[string]any)
+		if envMap["ADO_GITHUB_API_URL"] != wantAPIURL {
+			t.Fatalf("%s[ADO_GITHUB_API_URL] = %#v, want %q", key, envMap["ADO_GITHUB_API_URL"], wantAPIURL)
+		}
+	}
+
+	// 2. Compose devcontainer injects ADO_GITHUB_API_URL into service environment.
+	tmp := t.TempDir()
+	agentDir := filepath.Join(tmp, ".devcontainer", "agent-devcontainer")
+	if err := os.MkdirAll(agentDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(agentDir, "docker-compose.yml"), []byte("services:\n  app:\n    image: alpine:3.20\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(agentDir, "devcontainer.json"), []byte(`{"dockerComposeFile":["docker-compose.yml"],"service":"app"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	discCompose, err := loader.Discover(context.Background(), tmp, "")
+	if err != nil {
+		t.Fatalf("Discover compose failed: %v", err)
+	}
+	planCompose, err := loader.GenerateSlotConfig(context.Background(), discCompose, contracts.ComposeGenOptions{
+		SlotID:      "slot-gh-compose",
+		StateDir:    t.TempDir(),
+		GatewayHost: "gateway-slot-gh-compose",
+		GatewayPort: 3128,
+	})
+	if err != nil {
+		t.Fatalf("GenerateSlotConfig compose failed: %v", err)
+	}
+	ovBytes, err := os.ReadFile(planCompose.OverrideComposeFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ovDoc map[string]any
+	if err := yaml.Unmarshal(ovBytes, &ovDoc); err != nil {
+		t.Fatal(err)
+	}
+	appEnv := ovDoc["services"].(map[string]any)["app"].(map[string]any)["environment"].(map[string]any)
+	wantComposeAPIURL := "http://gateway-slot-gh-compose:3129/api"
+	if appEnv["ADO_GITHUB_API_URL"] != wantComposeAPIURL {
+		t.Fatalf("compose environment[ADO_GITHUB_API_URL] = %#v, want %q", appEnv["ADO_GITHUB_API_URL"], wantComposeAPIURL)
+	}
+}

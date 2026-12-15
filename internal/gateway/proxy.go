@@ -61,13 +61,14 @@ type ProxyConfig struct {
 	ForwardTargetHost  string
 	LookupIP           func(ctx context.Context, host string) ([]net.IPAddr, error)
 	OnReady            func(proxyAddr string)
-	GitListenAddr      string
-	GitPolicyFile      string
-	GitTokenSocket     string
-	GitUpstreamBaseURL string
-	GitTokenFetcher    func(ctx context.Context) (string, error)
-	GitTransport       http.RoundTripper
-	OnGitReady         func(gitAddr string)
+	GitListenAddr         string
+	GitPolicyFile         string
+	GitTokenSocket        string
+	GitUpstreamBaseURL    string
+	GitAPIUpstreamBaseURL string
+	GitTokenFetcher       func(ctx context.Context) (string, error)
+	GitTransport          http.RoundTripper
+	OnGitReady            func(gitAddr string)
 }
 
 type allowlistStore struct {
