@@ -35,6 +35,8 @@ RUN apt-get update \
 RUN npm install -g "@devcontainers/cli@${DEVCONTAINERS_CLI_VERSION}" --ignore-scripts \
  && npm cache clean --force
 
+RUN git config --system --add safe.directory '*'
+
 COPY --from=builder /out/devcontainer-orchestrator /usr/local/bin/devcontainer-orchestrator
 COPY --from=builder /out/agent-mcp /usr/local/bin/agent-mcp
 

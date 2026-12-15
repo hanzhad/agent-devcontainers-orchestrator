@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -42,6 +43,23 @@ func buildBinaries(t *testing.T, root string) (orchestratorBin, agentMCPBin stri
 	return orchestratorBin, agentMCPBin
 }
 
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.String()
+}
+
 func startDaemonProcess(t *testing.T, orchestratorBin, projectsRoot, stateDir, sockPath string, extraEnv []string) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -57,7 +75,7 @@ func startDaemonProcess(t *testing.T, orchestratorBin, projectsRoot, stateDir, s
 		"DEVCONTAINER_ORCHESTRATOR_SOCKET="+sockPath,
 	)
 	cmd.Env = env
-	var stderr bytes.Buffer
+	var stderr syncBuffer
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
 		cancel()
@@ -69,7 +87,7 @@ func startDaemonProcess(t *testing.T, orchestratorBin, projectsRoot, stateDir, s
 		waitDone <- cmd.Wait()
 	}()
 
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(20 * time.Second)
 	ready := false
 	for time.Now().Before(deadline) {
 		if _, err := os.Stat(sockPath); err == nil {
@@ -90,6 +108,12 @@ func startDaemonProcess(t *testing.T, orchestratorBin, projectsRoot, stateDir, s
 	}
 	if !ready {
 		cancel()
+		select {
+		case <-waitDone:
+		case <-time.After(2 * time.Second):
+			_ = cmd.Process.Kill()
+			<-waitDone
+		}
 		t.Fatalf("timed out waiting for daemon socket %s\nstderr: %s", sockPath, stderr.String())
 	}
 

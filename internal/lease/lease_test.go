@@ -1148,3 +1148,147 @@ func TestAcquireEnsuresWorkspaceAndDataVolumesBeforeUp(t *testing.T) {
 		t.Fatalf("expected Devcontainer.Up not called after EnsureVolume failure, got %v", dcFail.upWS)
 	}
 }
+
+func TestExecCwdResolutionDefaultWrappingAndEscapeRejection(t *testing.T) {
+	ctx := context.Background()
+	stateDir := t.TempDir()
+	projectsRoot := t.TempDir()
+	projRoot := setupTestProject(t, projectsRoot, stateDir)
+
+	dc := &fakeDevcontainer{}
+	sched := &fakeScheduler{}
+	mgr := lease.New(lease.Dependencies{
+		StateDir:     stateDir,
+		ProjectMgr:   project.NewManager(projectsRoot, stateDir),
+		Scheduler:    sched,
+		Gateway:      &fakeGateway{},
+		Devcontainer: dc,
+		Auth:         auth.New(auth.Config{StateDir: stateDir, DockerExec: func(context.Context, []byte, string, ...string) (string, string, error) { return "", "", nil }}),
+	})
+
+	// Single-repo slot (project "demo").
+	acqProj, err := mgr.Acquire(ctx, contracts.AcquireRequest{
+		Project: projRoot,
+		Holder:  "cwd-holder",
+		SlotID:  "slot-cwd-proj",
+	})
+	if err != nil {
+		t.Fatalf("Acquire project failed: %v", err)
+	}
+
+	// Inline slot.
+	acqInline, err := mgr.Acquire(ctx, contracts.AcquireRequest{
+		Holder:     "cwd-holder",
+		SlotID:     "slot-cwd-inline",
+		InlineJSON: `{"image":"node:24.11-alpine3.22"}`,
+	})
+	if err != nil {
+		t.Fatalf("Acquire inline failed: %v", err)
+	}
+
+	// 1. Relative cwd resolves against /workspaces.
+	if _, err := mgr.Exec(ctx, contracts.ExecRequest{
+		SlotID:     acqProj.SlotID,
+		LeaseToken: acqProj.LeaseToken,
+		Cwd:        "pin-vault",
+		Command:    []string{"pwd"},
+	}); err != nil {
+		t.Fatalf("relative cwd Exec failed: %v", err)
+	}
+	if dc.lastExecCwd != "/workspaces/pin-vault" {
+		t.Fatalf("expected cwd /workspaces/pin-vault, got %q", dc.lastExecCwd)
+	}
+	if len(dc.lastExecCmd) != 1 || dc.lastExecCmd[0] != "pwd" {
+		t.Fatalf("expected unwrapped command [pwd] for explicit cwd, got %v", dc.lastExecCmd)
+	}
+
+	// 2. "." resolves to /workspaces, and "/workspaces/sub" passes through cleaned.
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{".", "/workspaces"},
+		{"/workspaces/sub/", "/workspaces/sub"},
+		{"/workspaces", "/workspaces"},
+	} {
+		if _, err := mgr.Exec(ctx, contracts.ExecRequest{
+			SlotID:     acqProj.SlotID,
+			LeaseToken: acqProj.LeaseToken,
+			Cwd:        tc.in,
+			Command:    []string{"pwd"},
+		}); err != nil {
+			t.Fatalf("cwd %q Exec failed: %v", tc.in, err)
+		}
+		if dc.lastExecCwd != tc.want {
+			t.Fatalf("cwd %q -> got %q, want %q", tc.in, dc.lastExecCwd, tc.want)
+		}
+	}
+
+	// 3. Invalid cwd rejects with ERR_PATH_ESCAPE BEFORE entering Scheduler.AdmitExec.
+	admitBefore := sched.admitCall
+	for _, badCwd := range []string{
+		"../etc",
+		"sub/../../etc",
+		"sub/../ok",
+		"/etc",
+		"/workspaces/../etc",
+		"/workspaces-evil",
+		`C:\temp`,
+		"C:/workspaces",
+		"bad\x00cwd",
+	} {
+		_, err := mgr.Exec(ctx, contracts.ExecRequest{
+			SlotID:     acqProj.SlotID,
+			LeaseToken: acqProj.LeaseToken,
+			Cwd:        badCwd,
+			Command:    []string{"pwd"},
+		})
+		if !contracts.IsCode(err, contracts.ErrPathEscape) {
+			t.Fatalf("cwd %q: expected ERR_PATH_ESCAPE, got %v", badCwd, err)
+		}
+	}
+	if sched.admitCall != admitBefore {
+		t.Fatalf("invalid cwd must fail before Scheduler.AdmitExec (admit calls %d -> %d)", admitBefore, sched.admitCall)
+	}
+
+	// 4. Omitted and whitespace-only cwd on single-repo slot wraps command preferring /workspaces/demo then /workspaces.
+	for _, blank := range []string{"", "   \t "} {
+		if _, err := mgr.Exec(ctx, contracts.ExecRequest{
+			SlotID:     acqProj.SlotID,
+			LeaseToken: acqProj.LeaseToken,
+			Cwd:        blank,
+			Command:    []string{"echo", "hello"},
+		}); err != nil {
+			t.Fatalf("blank cwd %q Exec failed: %v", blank, err)
+		}
+		if dc.lastExecCwd != "" {
+			t.Fatalf("expected empty cwd passed to Devcontainer.Exec for wrapped default, got %q", dc.lastExecCwd)
+		}
+		if len(dc.lastExecCmd) != 6 || dc.lastExecCmd[0] != "sh" || dc.lastExecCmd[1] != "-c" || dc.lastExecCmd[3] != "_" || dc.lastExecCmd[4] != "echo" || dc.lastExecCmd[5] != "hello" {
+			t.Fatalf("unexpected wrapped command: %v", dc.lastExecCmd)
+		}
+		script := dc.lastExecCmd[2]
+		if !stringsContain(script, "'/workspaces/demo'") || !stringsContain(script, "cd /workspaces") {
+			t.Fatalf("expected /workspaces/demo and /workspaces fallback in wrapper script, got: %s", script)
+		}
+	}
+
+	// 5. Omitted cwd on inline slot wraps command using /workspaces only (never /workspaces/workspace).
+	if _, err := mgr.Exec(ctx, contracts.ExecRequest{
+		SlotID:     acqInline.SlotID,
+		LeaseToken: acqInline.LeaseToken,
+		Command:    []string{"pwd"},
+	}); err != nil {
+		t.Fatalf("inline default cwd Exec failed: %v", err)
+	}
+	if dc.lastExecCwd != "" {
+		t.Fatalf("expected empty cwd passed to Devcontainer.Exec for inline slot, got %q", dc.lastExecCwd)
+	}
+	if len(dc.lastExecCmd) != 5 || dc.lastExecCmd[0] != "sh" || dc.lastExecCmd[1] != "-c" || dc.lastExecCmd[4] != "pwd" {
+		t.Fatalf("unexpected inline wrapped command: %v", dc.lastExecCmd)
+	}
+	inlineScript := dc.lastExecCmd[2]
+	if stringsContain(inlineScript, "/workspaces/workspace") || !stringsContain(inlineScript, "cd /workspaces") {
+		t.Fatalf("expected inline wrapper script to use /workspaces only, got: %s", inlineScript)
+	}
+}

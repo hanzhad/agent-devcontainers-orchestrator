@@ -491,3 +491,61 @@ func TestExecInSlotUsesRootWorkdirAndCloneScriptsCDRootBeforeRm(t *testing.T) {
 		t.Fatalf("expected both main and sub repo clone scripts, sawMain=%v sawSub=%v", sawMainClone, sawSubClone)
 	}
 }
+
+
+func TestGitOpsPassesSafeDirectory(t *testing.T) {
+	ctx := context.Background()
+	_, hostRepo := setupBareAndClone(t)
+	sim := newSlotSim(t)
+
+	var gitCalls [][]string
+	mgr := gitops.New(gitops.Config{
+		DockerExec: sim.dockerExec,
+		GitExec: func(ctx context.Context, dir string, env []string, stdin []byte, name string, args ...string) (string, string, error) {
+			gitCalls = append(gitCalls, append([]string{name}, args...))
+			cmd := exec.CommandContext(ctx, name, args...)
+			if dir != "" {
+				cmd.Dir = dir
+			}
+			cmd.Env = append(os.Environ(), env...)
+			var outBuf, errBuf bytes.Buffer
+			cmd.Stdout = &outBuf
+			cmd.Stderr = &errBuf
+			err := cmd.Run()
+			return outBuf.String(), errBuf.String(), err
+		},
+	})
+
+	repos, err := mgr.SetupSlotRepos(ctx, "slot-safe", hostRepo, nil, "")
+	if err != nil {
+		t.Fatalf("SetupSlotRepos failed: %v", err)
+	}
+	if len(gitCalls) < 4 {
+		t.Fatalf("expected at least 4 host git calls, got %d", len(gitCalls))
+	}
+	for i, call := range gitCalls {
+		joined := strings.Join(call, " ")
+		if !strings.Contains(joined, "-c safe.directory=*") {
+			t.Fatalf("host git call %d missing -c safe.directory=*: %v", i, call)
+		}
+	}
+
+	sim.seenArgs = nil
+	if _, err := mgr.InspectSlotRepos(ctx, "slot-safe", repos, "ghp_tok123456"); err != nil {
+		t.Fatalf("InspectSlotRepos failed: %v", err)
+	}
+	sawFetchSafeDir := false
+	for _, argv := range sim.seenArgs {
+		for i := 0; i+1 < len(argv); i++ {
+			if argv[i] == "-c" && strings.Contains(argv[i+1], "fetch origin --prune") {
+				if !strings.Contains(argv[i+1], "-c 'safe.directory=*'") {
+					t.Fatalf("InspectSlotRepos fetch script missing -c 'safe.directory=*': %s", argv[i+1])
+				}
+				sawFetchSafeDir = true
+			}
+		}
+	}
+	if !sawFetchSafeDir {
+		t.Fatal("expected InspectSlotRepos to run fetch origin --prune with safe.directory=*")
+	}
+}

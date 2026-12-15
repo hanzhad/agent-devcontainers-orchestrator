@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -1147,10 +1148,18 @@ func (m *Manager) Exec(ctx context.Context, req contracts.ExecRequest) (*contrac
 		m.mu.Unlock()
 		return nil, contracts.NewError(contracts.ErrLeaseTokenInvalid, "invalid lease_token for slot "+req.SlotID)
 	}
+	resolvedCwd, err := resolveExecCwd(req.Cwd)
+	if err != nil {
+		m.mu.Unlock()
+		return nil, err
+	}
 	peakBytes := rec.RAMPeakBytes
 	if peakBytes <= 0 {
 		peakBytes = defaultSlotMemoryBytes
 	}
+	copiedRepos := append([]contracts.RepoStatus(nil), rec.Repos...)
+	mainRepoName := rec.MainRepoName
+	inlineConfig := rec.InlineConfig
 	rec.LastActivityAt = time.Now().UTC()
 	m.activeExecs[req.SlotID]++
 	m.mu.Unlock()
@@ -1207,8 +1216,27 @@ func (m *Manager) Exec(ctx context.Context, req contracts.ExecRequest) (*contrac
 	// Never inject forge tokens into slot_exec; copy caller-supplied env only.
 	safeEnv := copyEnvWithoutForgeTokens(req.Env)
 
+	execCwd := resolvedCwd
+	cmdToRun := req.Command
+	if execCwd == "" {
+		mainDir := ""
+		if len(copiedRepos) > 0 && strings.TrimSpace(copiedRepos[0].Path) != "" {
+			mainDir = strings.TrimSpace(copiedRepos[0].Path)
+		} else if !inlineConfig && strings.TrimSpace(mainRepoName) != "" {
+			mainDir = "/workspaces/" + strings.TrimSpace(mainRepoName)
+		}
+		var shellCmd string
+		if mainDir != "" {
+			qDir := "'" + strings.ReplaceAll(mainDir, "'", `'\''`) + "'"
+			shellCmd = fmt.Sprintf("if [ -d %s ]; then cd %s; elif [ -d /workspaces ]; then cd /workspaces; fi; exec \"$@\"", qDir, qDir)
+		} else {
+			shellCmd = `if [ -d /workspaces ]; then cd /workspaces; fi; exec "$@"`
+		}
+		cmdToRun = append([]string{"sh", "-c", shellCmd, "_"}, req.Command...)
+	}
+
 	start := time.Now()
-	code, stdout, stderr, err := m.deps.Devcontainer.Exec(execCtx, req.SlotID, req.Cwd, req.Command, safeEnv)
+	code, stdout, stderr, err := m.deps.Devcontainer.Exec(execCtx, req.SlotID, execCwd, cmdToRun, safeEnv)
 	durMs := time.Since(start).Milliseconds()
 	if err != nil {
 		if errors.Is(execCtx.Err(), context.DeadlineExceeded) {
@@ -1230,6 +1258,43 @@ func (m *Manager) Exec(ctx context.Context, req contracts.ExecRequest) (*contrac
 		Stderr:     stderr,
 		DurationMs: durMs,
 	}, nil
+}
+
+func resolveExecCwd(rawCwd string) (string, error) {
+	trimmed := strings.TrimSpace(rawCwd)
+	if trimmed == "" {
+		return "", nil
+	}
+	if strings.ContainsRune(trimmed, 0) {
+		return "", contracts.NewError(contracts.ErrPathEscape, "exec cwd must not contain NUL bytes")
+	}
+	if len(trimmed) >= 2 && ((trimmed[0] >= 'A' && trimmed[0] <= 'Z') || (trimmed[0] >= 'a' && trimmed[0] <= 'z')) && trimmed[1] == ':' {
+		return "", contracts.NewError(contracts.ErrPathEscape, fmt.Sprintf("exec cwd %q escapes /workspaces", rawCwd))
+	}
+	norm := strings.ReplaceAll(trimmed, "\\", "/")
+	if strings.HasPrefix(norm, "//") {
+		return "", contracts.NewError(contracts.ErrPathEscape, fmt.Sprintf("exec cwd %q escapes /workspaces", rawCwd))
+	}
+	for _, seg := range strings.Split(norm, "/") {
+		if seg == ".." {
+			return "", contracts.NewError(contracts.ErrPathEscape, fmt.Sprintf("exec cwd %q contains parent traversal", rawCwd))
+		}
+	}
+	if strings.HasPrefix(norm, "/") {
+		cleaned := path.Clean(norm)
+		if cleaned != "/workspaces" && !strings.HasPrefix(cleaned, "/workspaces/") {
+			return "", contracts.NewError(contracts.ErrPathEscape, fmt.Sprintf("exec cwd %q must be inside /workspaces", rawCwd))
+		}
+		return cleaned, nil
+	}
+	cleaned := path.Clean(norm)
+	if cleaned == "." || cleaned == "" {
+		return "/workspaces", nil
+	}
+	if cleaned == ".." || strings.HasPrefix(cleaned, "../") {
+		return "", contracts.NewError(contracts.ErrPathEscape, fmt.Sprintf("exec cwd %q escapes /workspaces", rawCwd))
+	}
+	return path.Join("/workspaces", cleaned), nil
 }
 
 // LeaseCheck verifies an active lease and optional project, session_id (sha256), and token_sha256.

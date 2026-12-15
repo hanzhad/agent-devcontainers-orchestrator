@@ -19,6 +19,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/contracts"
 )
@@ -61,9 +62,20 @@ type Config struct {
 	Runner          CommandRunner
 }
 
+type dockerMount struct {
+	Type        string `json:"Type"`
+	Name        string `json:"Name"`
+	Source      string `json:"Source"`
+	Destination string `json:"Destination"`
+}
+
 // Manager implements contracts.SlotFS by running file ops inside --rm --network none helper containers.
 type Manager struct {
 	cfg Config
+
+	mountsMu     sync.Mutex
+	cachedMounts []dockerMount
+	mountsLoaded bool
 }
 
 // New constructs a SlotFS Manager.
@@ -103,7 +115,8 @@ func (m *Manager) Execute(ctx context.Context, req contracts.SlotFSRequest) (*co
 
 	mutating := isMutatingOp(req.Op)
 	var mountSrc string
-	var mountMode = "ro"
+	helperRoot := "/workspaces"
+	mountMode := "ro"
 	var repos []contracts.RepoStatus
 	var isMain bool
 
@@ -123,7 +136,7 @@ func (m *Manager) Execute(ctx context.Context, req contracts.SlotFSRequest) (*co
 		if err != nil {
 			return nil, err
 		}
-		mountSrc = id.CanonicalRoot
+		mountSrc, helperRoot = m.resolveMainMount(ctx, id.CanonicalRoot)
 	} else {
 		if m.cfg.LeaseLookup == nil {
 			return nil, contracts.NewError(contracts.ErrInternal, "lease lookup is not configured")
@@ -151,7 +164,7 @@ func (m *Manager) Execute(ctx context.Context, req contracts.SlotFSRequest) (*co
 	}
 
 	in := helperInput{
-		Root:   "/workspaces",
+		Root:   helperRoot,
 		Req:    req,
 		Repos:  repos,
 		IsMain: isMain,
@@ -166,7 +179,7 @@ func (m *Manager) Execute(ctx context.Context, req contracts.SlotFSRequest) (*co
 		"--network", "none",
 		"-v", fmt.Sprintf("%s:/workspaces:%s", mountSrc, mountMode),
 		m.cfg.EngineImage,
-		"slotfs-helper", "--root", "/workspaces",
+		"slotfs-helper", "--root", helperRoot,
 	}
 
 	stdout, stderr, runErr := m.cfg.Runner.Run(ctx, payload, m.cfg.DockerBin, args...)
@@ -185,6 +198,155 @@ func (m *Manager) Execute(ctx context.Context, req contracts.SlotFSRequest) (*co
 		return nil, contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("slotfs helper container failed: %s", strings.TrimSpace(stderr)), runErr)
 	}
 	return nil, contracts.NewError(contracts.ErrInternal, "slotfs helper returned empty output")
+}
+
+var (
+	mountinfoContainerIDRe = regexp.MustCompile(`/containers/([0-9a-f]{12,64})/`)
+	cgroupContainerIDRe    = regexp.MustCompile(`(?:docker[-/]|containers/|cri-containerd[-/])([0-9a-f]{12,64})(?:\.scope|/|$)`)
+)
+
+func (m *Manager) resolveMainMount(ctx context.Context, canonicalRoot string) (string, string) {
+	mounts := m.selfMounts(ctx)
+	if len(mounts) == 0 {
+		return canonicalRoot, "/workspaces"
+	}
+	return translateMainMount(canonicalRoot, mounts)
+}
+
+func (m *Manager) selfMounts(ctx context.Context) []dockerMount {
+	if m.cfg.Runner == nil {
+		return nil
+	}
+	m.mountsMu.Lock()
+	if m.mountsLoaded {
+		mounts := append([]dockerMount(nil), m.cachedMounts...)
+		m.mountsMu.Unlock()
+		return mounts
+	}
+	m.mountsMu.Unlock()
+
+	for _, cand := range selfContainerCandidates() {
+		stdout, _, err := m.cfg.Runner.Run(ctx, nil, m.cfg.DockerBin, "inspect", "--format", "{{json .Mounts}}", cand)
+		if err != nil {
+			continue
+		}
+		trimmed := strings.TrimSpace(stdout)
+		if trimmed == "" {
+			continue
+		}
+		var parsed []dockerMount
+		if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
+			continue
+		}
+		m.mountsMu.Lock()
+		m.cachedMounts = append([]dockerMount(nil), parsed...)
+		m.mountsLoaded = true
+		m.mountsMu.Unlock()
+		return parsed
+	}
+	return nil
+}
+
+func selfContainerCandidates() []string {
+	var out []string
+	seen := make(map[string]struct{})
+	add := func(s string) {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return
+		}
+		if _, ok := seen[s]; ok {
+			return
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+
+	if h, err := os.Hostname(); err == nil {
+		add(h)
+	}
+	add(os.Getenv("DEVCONTAINER_ORCHESTRATOR_CONTAINER"))
+
+	if data, err := os.ReadFile("/proc/self/mountinfo"); err == nil {
+		for _, match := range mountinfoContainerIDRe.FindAllStringSubmatch(string(data), -1) {
+			if len(match) > 1 {
+				add(match[1])
+			}
+		}
+	}
+	if data, err := os.ReadFile("/proc/self/cgroup"); err == nil {
+		for _, match := range cgroupContainerIDRe.FindAllStringSubmatch(string(data), -1) {
+			if len(match) > 1 {
+				add(match[1])
+			}
+		}
+	}
+	return out
+}
+
+func translateMainMount(canonicalRoot string, mounts []dockerMount) (mountSrc string, helperRoot string) {
+	normRoot := path.Clean(strings.ReplaceAll(strings.TrimSpace(canonicalRoot), "\\", "/"))
+	bestLen := -1
+	var bestMount dockerMount
+	var bestRel string
+
+	for _, mt := range mounts {
+		dest := strings.TrimSpace(mt.Destination)
+		if dest == "" {
+			continue
+		}
+		if (mt.Type != "bind" || strings.TrimSpace(mt.Source) == "") &&
+			(mt.Type != "volume" || strings.TrimSpace(mt.Name) == "") {
+			continue
+		}
+		normDest := path.Clean(strings.ReplaceAll(dest, "\\", "/"))
+		var rel string
+		switch {
+		case normDest == "/":
+			if normRoot == "/" {
+				rel = "."
+			} else if strings.HasPrefix(normRoot, "/") {
+				rel = strings.TrimPrefix(normRoot, "/")
+			} else {
+				continue
+			}
+		case normRoot == normDest:
+			rel = "."
+		case strings.HasPrefix(normRoot, normDest+"/"):
+			rel = strings.TrimPrefix(normRoot, normDest+"/")
+		default:
+			continue
+		}
+		if len(normDest) > bestLen {
+			bestLen = len(normDest)
+			bestMount = mt
+			bestRel = rel
+		}
+	}
+
+	if bestLen < 0 {
+		return canonicalRoot, "/workspaces"
+	}
+
+	switch bestMount.Type {
+	case "bind":
+		src := strings.TrimSpace(bestMount.Source)
+		if bestRel == "." || bestRel == "" {
+			return src, "/workspaces"
+		}
+		if strings.HasPrefix(src, "/") {
+			return path.Join(src, bestRel), "/workspaces"
+		}
+		return filepath.Join(src, filepath.FromSlash(bestRel)), "/workspaces"
+	case "volume":
+		name := strings.TrimSpace(bestMount.Name)
+		if bestRel == "." || bestRel == "" {
+			return name, "/workspaces"
+		}
+		return name, path.Join("/workspaces", bestRel)
+	default:
+		return canonicalRoot, "/workspaces"
+	}
 }
 
 // RunHelper is the entrypoint invoked inside `devcontainer-orchestrator slotfs-helper`.

@@ -427,12 +427,12 @@ echo "${pre_head}|${pre_branch}"`, shellQuote(slotPath))
 		for _, f := range tarFiles {
 			rb.WriteString(fmt.Sprintf("rm -f \"$p\"/%s 2>/dev/null || true\n", shellQuote(f)))
 		}
-		rb.WriteString("git -C \"$p\" reset --hard HEAD >/dev/null 2>&1 || true\n")
+		rb.WriteString("git -c 'safe.directory=*' -C \"$p\" reset --hard HEAD >/dev/null 2>&1 || true\n")
 		if preBranch != "" {
-			rb.WriteString(fmt.Sprintf("git -C \"$p\" checkout %s >/dev/null 2>&1 || true\n", shellQuote(preBranch)))
+			rb.WriteString(fmt.Sprintf("git -c 'safe.directory=*' -C \"$p\" checkout %s >/dev/null 2>&1 || true\n", shellQuote(preBranch)))
 		}
 		if preHead != "" {
-			rb.WriteString(fmt.Sprintf("git -C \"$p\" reset --hard %s >/dev/null 2>&1 || true\n", shellQuote(preHead)))
+			rb.WriteString(fmt.Sprintf("git -c 'safe.directory=*' -C \"$p\" reset --hard %s >/dev/null 2>&1 || true\n", shellQuote(preHead)))
 		}
 		_, _, _ = m.execInSlot(ctx, slotID, nil, nil, rb.String())
 	}
@@ -700,7 +700,7 @@ func (m *Manager) verifyRepoDeliveredHost(
 	remoteURL := strings.TrimSpace(repo.RemoteURL)
 	if remoteURL == "" && meta.RepoRoot != "" {
 		if out, _, err := m.runner(ctx, meta.RepoRoot, []string{"GIT_TERMINAL_PROMPT=0"}, nil,
-			"git", "-c", "core.hooksPath=/dev/null", "remote", "get-url", "origin"); err == nil {
+			"git", "-c", "safe.directory=*", "-c", "core.hooksPath=/dev/null", "remote", "get-url", "origin"); err == nil {
 			remoteURL = strings.TrimSpace(out)
 		}
 	}
@@ -715,20 +715,20 @@ func (m *Manager) verifyRepoDeliveredHost(
 	defer os.RemoveAll(tmpBare)
 
 	hostEnv := ephemeralTokenEnv(token)
-	if _, _, err := m.runner(ctx, tmpBare, hostEnv, nil, "git", "-c", "core.hooksPath=/dev/null", "init", "--bare"); err != nil {
+	if _, _, err := m.runner(ctx, tmpBare, hostEnv, nil, "git", "-c", "safe.directory=*", "-c", "core.hooksPath=/dev/null", "init", "--bare"); err != nil {
 		return false, err
 	}
-	if _, _, err := m.runner(ctx, tmpBare, hostEnv, nil, "git", "-c", "core.hooksPath=/dev/null", "remote", "add", "origin", remoteURL); err != nil {
+	if _, _, err := m.runner(ctx, tmpBare, hostEnv, nil, "git", "-c", "safe.directory=*", "-c", "core.hooksPath=/dev/null", "remote", "add", "origin", remoteURL); err != nil {
 		return false, err
 	}
-	if _, _, err := m.runner(ctx, tmpBare, hostEnv, nil, "git", "-c", "core.hooksPath=/dev/null", "fetch", "origin", "+refs/heads/*:refs/remotes/origin/*", "--prune"); err == nil {
+	if _, _, err := m.runner(ctx, tmpBare, hostEnv, nil, "git", "-c", "safe.directory=*", "-c", "core.hooksPath=/dev/null", "fetch", "origin", "+refs/heads/*:refs/remotes/origin/*", "--prune"); err == nil {
 		bundlePath := filepath.Join(repoArchiveDir, "commits.bundle")
 		if info, bErr := os.Stat(bundlePath); bErr == nil && info.Size() != 0 {
-			_, _, _ = m.runner(ctx, tmpBare, hostEnv, nil, "git", "-c", "core.hooksPath=/dev/null", "fetch", bundlePath, "refs/heads/*:refs/rescue/*")
+			_, _, _ = m.runner(ctx, tmpBare, hostEnv, nil, "git", "-c", "safe.directory=*", "-c", "core.hooksPath=/dev/null", "fetch", bundlePath, "refs/heads/*:refs/rescue/*")
 		}
 
 		defBranch := ""
-		if lsOut, _, lsErr := m.runner(ctx, tmpBare, hostEnv, nil, "git", "-c", "core.hooksPath=/dev/null", "ls-remote", "--symref", "origin", "HEAD"); lsErr == nil {
+		if lsOut, _, lsErr := m.runner(ctx, tmpBare, hostEnv, nil, "git", "-c", "safe.directory=*", "-c", "core.hooksPath=/dev/null", "ls-remote", "--symref", "origin", "HEAD"); lsErr == nil {
 			for _, ln := range strings.Split(lsOut, "\n") {
 				if strings.HasPrefix(ln, "ref: refs/heads/") {
 					rest := strings.TrimPrefix(ln, "ref: refs/heads/")
@@ -740,28 +740,28 @@ func (m *Manager) verifyRepoDeliveredHost(
 			}
 		}
 		if defBranch == "" {
-			if _, _, err := m.runner(ctx, tmpBare, hostEnv, nil, "git", "-c", "core.hooksPath=/dev/null", "show-ref", "--verify", "--quiet", "refs/remotes/origin/main"); err == nil {
+			if _, _, err := m.runner(ctx, tmpBare, hostEnv, nil, "git", "-c", "safe.directory=*", "-c", "core.hooksPath=/dev/null", "show-ref", "--verify", "--quiet", "refs/remotes/origin/main"); err == nil {
 				defBranch = "main"
-			} else if _, _, err := m.runner(ctx, tmpBare, hostEnv, nil, "git", "-c", "core.hooksPath=/dev/null", "show-ref", "--verify", "--quiet", "refs/remotes/origin/master"); err == nil {
+			} else if _, _, err := m.runner(ctx, tmpBare, hostEnv, nil, "git", "-c", "safe.directory=*", "-c", "core.hooksPath=/dev/null", "show-ref", "--verify", "--quiet", "refs/remotes/origin/master"); err == nil {
 				defBranch = "master"
 			}
 		}
 
 		// (a) Ancestor check against origin/<default> or origin/<branch>.
 		if defBranch != "" {
-			if _, _, err := m.runner(ctx, tmpBare, hostEnv, nil, "git", "-c", "core.hooksPath=/dev/null", "merge-base", "--is-ancestor", repo.HeadSHA, "origin/"+defBranch); err == nil {
+			if _, _, err := m.runner(ctx, tmpBare, hostEnv, nil, "git", "-c", "safe.directory=*", "-c", "core.hooksPath=/dev/null", "merge-base", "--is-ancestor", repo.HeadSHA, "origin/"+defBranch); err == nil {
 				return true, nil
 			}
 		}
 		if repo.Branch != "" && repo.Branch != "HEAD" {
-			if _, _, err := m.runner(ctx, tmpBare, hostEnv, nil, "git", "-c", "core.hooksPath=/dev/null", "merge-base", "--is-ancestor", repo.HeadSHA, "origin/"+repo.Branch); err == nil {
+			if _, _, err := m.runner(ctx, tmpBare, hostEnv, nil, "git", "-c", "safe.directory=*", "-c", "core.hooksPath=/dev/null", "merge-base", "--is-ancestor", repo.HeadSHA, "origin/"+repo.Branch); err == nil {
 				return true, nil
 			}
 		}
 
 		// (b) git cherry and (c) git merge-tree --write-tree Squash & Merge check.
 		if defBranch != "" {
-			if chOut, _, chErr := m.runner(ctx, tmpBare, hostEnv, nil, "git", "-c", "core.hooksPath=/dev/null", "cherry", "origin/"+defBranch, repo.HeadSHA); chErr == nil {
+			if chOut, _, chErr := m.runner(ctx, tmpBare, hostEnv, nil, "git", "-c", "safe.directory=*", "-c", "core.hooksPath=/dev/null", "cherry", "origin/"+defBranch, repo.HeadSHA); chErr == nil {
 				hasUnmerged := false
 				for _, ln := range strings.Split(strings.TrimSpace(chOut), "\n") {
 					if strings.HasPrefix(strings.TrimSpace(ln), "+") {
@@ -774,8 +774,8 @@ func (m *Manager) verifyRepoDeliveredHost(
 				}
 			}
 
-			defTree, _, dtErr := m.runner(ctx, tmpBare, hostEnv, nil, "git", "-c", "core.hooksPath=/dev/null", "rev-parse", "origin/"+defBranch+"^{tree}")
-			mtOut, _, mtErr := m.runner(ctx, tmpBare, hostEnv, nil, "git", "-c", "core.hooksPath=/dev/null", "merge-tree", "--write-tree", "origin/"+defBranch, repo.HeadSHA)
+			defTree, _, dtErr := m.runner(ctx, tmpBare, hostEnv, nil, "git", "-c", "safe.directory=*", "-c", "core.hooksPath=/dev/null", "rev-parse", "origin/"+defBranch+"^{tree}")
+			mtOut, _, mtErr := m.runner(ctx, tmpBare, hostEnv, nil, "git", "-c", "safe.directory=*", "-c", "core.hooksPath=/dev/null", "merge-tree", "--write-tree", "origin/"+defBranch, repo.HeadSHA)
 			if dtErr == nil && mtErr == nil {
 				firstLine := strings.TrimSpace(strings.Split(mtOut, "\n")[0])
 				if firstLine != "" && firstLine == strings.TrimSpace(defTree) {
@@ -885,19 +885,19 @@ git -c safe.directory=* -C "$p" rev-parse --abbrev-ref HEAD 2>/dev/null || echo 
 	branch = strings.TrimSpace(brOut)
 
 	bundleOut, _, bErr := m.execInSlot(ctx, slotID, nil, nil,
-		fmt.Sprintf("p=%s; if git -C \"$p\" rev-parse --verify HEAD >/dev/null 2>&1; then git -C \"$p\" bundle create - --all 2>/dev/null; fi", shellQuote(repoPath)))
+		fmt.Sprintf("p=%s; if git -c 'safe.directory=*' -C \"$p\" rev-parse --verify HEAD >/dev/null 2>&1; then git -c 'safe.directory=*' -C \"$p\" bundle create - --all 2>/dev/null; fi", shellQuote(repoPath)))
 	if bErr == nil {
 		bundleBytes = []byte(bundleOut)
 	}
 
 	patchOut, _, pErr := m.execInSlot(ctx, slotID, nil, nil,
-		fmt.Sprintf("p=%s; git -C \"$p\" diff HEAD 2>/dev/null || true", shellQuote(repoPath)))
+		fmt.Sprintf("p=%s; git -c 'safe.directory=*' -C \"$p\" diff HEAD 2>/dev/null || true", shellQuote(repoPath)))
 	if pErr == nil {
 		patchBytes = []byte(patchOut)
 	}
 
 	lsOut, _, lsErr := m.execInSlot(ctx, slotID, nil, nil,
-		fmt.Sprintf("p=%s; git -C \"$p\" ls-files --others --exclude-standard 2>/dev/null || true", shellQuote(repoPath)))
+		fmt.Sprintf("p=%s; git -c 'safe.directory=*' -C \"$p\" ls-files --others --exclude-standard 2>/dev/null || true", shellQuote(repoPath)))
 	if lsErr == nil && strings.TrimSpace(lsOut) != "" {
 		for _, line := range strings.Split(strings.TrimSpace(lsOut), "\n") {
 			if trimmed := strings.TrimSpace(line); trimmed != "" {
@@ -905,7 +905,7 @@ git -c safe.directory=* -C "$p" rev-parse --abbrev-ref HEAD 2>/dev/null || echo 
 			}
 		}
 		tarOut, _, tErr := m.execInSlot(ctx, slotID, nil, nil,
-			fmt.Sprintf("p=%s; git -C \"$p\" ls-files --others --exclude-standard -z | tar -C \"$p\" --null -T - -cf -", shellQuote(repoPath)))
+			fmt.Sprintf("p=%s; git -c 'safe.directory=*' -C \"$p\" ls-files --others --exclude-standard -z | tar -C \"$p\" --null -T - -cf -", shellQuote(repoPath)))
 		if tErr == nil {
 			tarBytes = []byte(tarOut)
 		}

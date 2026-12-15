@@ -492,3 +492,156 @@ func TestRescueSkipsGatewayContainerWithoutNegatedLabelFilter(t *testing.T) {
 		}
 	}
 }
+
+
+func TestRescuePassesSafeDirectory(t *testing.T) {
+	ctx := context.Background()
+	stateDir := t.TempDir()
+	sim := newSlotSim(t)
+
+	repoDir := filepath.Join(sim.root, "app")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, repoDir, "init", "-b", "main")
+	_ = os.WriteFile(filepath.Join(repoDir, "tracked.txt"), []byte("v1\n"), 0o644)
+	runGit(t, repoDir, "add", "tracked.txt")
+	runGit(t, repoDir, "commit", "-m", "base")
+	_ = os.WriteFile(filepath.Join(repoDir, "tracked.txt"), []byte("v2\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(repoDir, "new.txt"), []byte("new\n"), 0o644)
+
+	var dockerScripts []string
+	mgr := rescue.New(rescue.Config{
+		StateDir: stateDir,
+		Runner: func(ctx context.Context, dir string, env []string, stdin []byte, name string, args ...string) (string, string, error) {
+			if name == "docker" {
+				for i := 0; i+1 < len(args); i++ {
+					if args[i] == "-c" {
+						dockerScripts = append(dockerScripts, args[i+1])
+					}
+				}
+			}
+			return sim.run(ctx, dir, env, stdin, name, args...)
+		},
+	})
+
+	meta, err := mgr.ArchiveSlot(ctx, &contracts.LeaseRecord{
+		SlotID:       "slot-safe-1",
+		ProjectKey:   "key12345",
+		ProjectLabel: "app",
+		MainRepoName: "app",
+		Repos:        []contracts.RepoStatus{{Name: "app", Path: "/workspaces/app", Mode: contracts.RepoModeRW, Branch: "main"}},
+	})
+	if err != nil {
+		t.Fatalf("ArchiveSlot failed: %v", err)
+	}
+	if len(dockerScripts) < 5 {
+		t.Fatalf("expected captureRepoFromSlot scripts, got %d", len(dockerScripts))
+	}
+	for _, sc := range dockerScripts {
+		if strings.Contains(sc, "git ") && !strings.Contains(sc, "safe.directory=*") {
+			t.Fatalf("captureRepoFromSlot git script missing safe.directory=*: %s", sc)
+		}
+	}
+
+	// Trigger rollback in RestoreArchive and verify rollback git commands pass safe.directory=*.
+	dockerScripts = nil
+	sim2 := newSlotSim(t)
+	repo2 := filepath.Join(sim2.root, "app")
+	_ = os.MkdirAll(repo2, 0o755)
+	runGit(t, repo2, "init", "-b", "main")
+	_ = os.WriteFile(filepath.Join(repo2, "tracked.txt"), []byte("v1\n"), 0o644)
+	runGit(t, repo2, "add", "tracked.txt")
+	runGit(t, repo2, "commit", "-m", "base")
+	_ = os.WriteFile(filepath.Join(stateDir, "rescue", meta.ArchiveID, "changes.patch"), []byte("corrupt\n"), 0o600)
+
+	mgr2 := rescue.New(rescue.Config{
+		StateDir: stateDir,
+		Runner: func(ctx context.Context, dir string, env []string, stdin []byte, name string, args ...string) (string, string, error) {
+			if name == "docker" {
+				for i := 0; i+1 < len(args); i++ {
+					if args[i] == "-c" {
+						dockerScripts = append(dockerScripts, args[i+1])
+					}
+				}
+			}
+			return sim2.run(ctx, dir, env, stdin, name, args...)
+		},
+	})
+	if _, err := mgr2.RestoreArchive(ctx, meta.ArchiveID, "slot-safe-2", ""); err == nil {
+		t.Fatal("expected RestoreArchive to fail on corrupt patch")
+	}
+	sawRollback := false
+	for _, sc := range dockerScripts {
+		if strings.Contains(sc, "reset --hard HEAD") {
+			sawRollback = true
+			for _, ln := range strings.Split(strings.TrimSpace(sc), "\n") {
+				if strings.Contains(ln, "git ") && !strings.Contains(ln, "-c 'safe.directory=*'") {
+					t.Fatalf("rollback git line missing -c 'safe.directory=*': %s", ln)
+				}
+			}
+		}
+	}
+	if !sawRollback {
+		t.Fatal("expected rollback script to run")
+	}
+
+	// Verify RunSlowClean host git remote get-url origin passes -c safe.directory=*.
+	bareDir := filepath.Join(t.TempDir(), "origin.git")
+	_ = os.MkdirAll(bareDir, 0o755)
+	runGit(t, bareDir, "init", "--bare", "-b", "main")
+	projRoot := filepath.Join(t.TempDir(), "app")
+	_ = os.MkdirAll(projRoot, 0o755)
+	runGit(t, projRoot, "init", "-b", "main")
+	_ = os.WriteFile(filepath.Join(projRoot, "a.txt"), []byte("ok\n"), 0o644)
+	runGit(t, projRoot, "add", "a.txt")
+	runGit(t, projRoot, "commit", "-m", "init")
+	runGit(t, projRoot, "remote", "add", "origin", bareDir)
+	runGit(t, projRoot, "push", "-u", "origin", "main")
+	headSHA := runGit(t, projRoot, "rev-parse", "HEAD")
+
+	_ = os.MkdirAll(filepath.Join(projRoot, ".devcontainer", "agent-devcontainer"), 0o755)
+	envPath := filepath.Join(projRoot, ".devcontainer", "agent-devcontainer", "agent.env")
+	_ = os.WriteFile(envPath, []byte("GIT_USER_NAME=Alice\nGIT_USER_EMAIL=alice@example.com\nFORGE_AUTH=ram\n"), 0o600)
+	_ = os.Chmod(envPath, 0o600)
+
+	stateDir2 := t.TempDir()
+	authMgr := auth.New(auth.Config{StateDir: stateDir2, RuntimeDir: t.TempDir()})
+	if err := authMgr.UnlockRAM(ctx, "proj2222", "ghp_tokSafeDir1234"); err != nil {
+		t.Fatal(err)
+	}
+	archID := "20261215T020000-slot2-2222"
+	archDir := filepath.Join(stateDir2, "rescue", archID)
+	_ = os.MkdirAll(archDir, 0o700)
+	metaJSON := `{"archive_id":"` + archID + `","slot_id":"slot2","project_key":"proj2222","project_label":"app","repo_root":` + `"` + filepath.ToSlash(projRoot) + `"` + `,"main_repo_name":"app","created_at":"` + time.Now().UTC().Format(time.RFC3339) + `","repos":[{"name":"app","path":"/workspaces/app","mode":"rw","branch":"main","head_sha":"` + headSHA + `","has_remote":true,"remote_url":""}]}`
+	_ = os.WriteFile(filepath.Join(archDir, "meta.json"), []byte(metaJSON), 0o600)
+
+	var gitCalls [][]string
+	mgr3 := rescue.New(rescue.Config{
+		StateDir: stateDir2,
+		Auth:     authMgr,
+		Runner: func(ctx context.Context, dir string, env []string, stdin []byte, name string, args ...string) (string, string, error) {
+			if name == "git" {
+				gitCalls = append(gitCalls, append([]string{name}, args...))
+			}
+			return sim.run(ctx, dir, env, stdin, name, args...)
+		},
+	})
+	cleaned, err := mgr3.RunSlowClean(ctx)
+	if err != nil || cleaned != 1 {
+		t.Fatalf("RunSlowClean got (%d, %v), want (1, nil)", cleaned, err)
+	}
+	sawRemoteGetURL := false
+	for i, call := range gitCalls {
+		joined := strings.Join(call, " ")
+		if !strings.Contains(joined, "-c safe.directory=*") {
+			t.Fatalf("host git call %d missing -c safe.directory=*: %v", i, call)
+		}
+		if strings.Contains(joined, "remote get-url origin") {
+			sawRemoteGetURL = true
+		}
+	}
+	if !sawRemoteGetURL {
+		t.Fatal("expected RunSlowClean to invoke git remote get-url origin")
+	}
+}

@@ -444,6 +444,49 @@ Promise.all([
 		t.Fatalf("slot_edit .env CAS failed: %s", txt)
 	}
 
+	// Verify slot_exec default cwd (/workspaces on inline slot), relative cwd, and traversal rejection
+	txt, isErr = rwMCP.callTool(t, 100, "slot_exec", map[string]any{
+		"slot_id": createdSlotID,
+		"command": []string{"pwd"},
+	})
+	if isErr {
+		t.Fatalf("slot_exec default cwd failed: %s", txt)
+	}
+	_ = json.Unmarshal([]byte(txt), &execRes)
+	if strings.TrimSpace(execRes.Stdout) != "/workspaces" {
+		t.Fatalf("expected inline slot_exec default cwd /workspaces, got %q", execRes.Stdout)
+	}
+
+	txt, isErr = rwMCP.callTool(t, 101, "slot_write", map[string]any{
+		"target":  createdSlotID,
+		"path":    "sub/hello.txt",
+		"content": "hi\n",
+	})
+	if isErr {
+		t.Fatalf("slot_write sub/hello.txt failed: %s", txt)
+	}
+	txt, isErr = rwMCP.callTool(t, 102, "slot_exec", map[string]any{
+		"slot_id": createdSlotID,
+		"cwd":     "sub",
+		"command": []string{"pwd"},
+	})
+	if isErr {
+		t.Fatalf("slot_exec relative cwd failed: %s", txt)
+	}
+	_ = json.Unmarshal([]byte(txt), &execRes)
+	if strings.TrimSpace(execRes.Stdout) != "/workspaces/sub" {
+		t.Fatalf("expected relative cwd 'sub' -> /workspaces/sub, got %q", execRes.Stdout)
+	}
+
+	txt, isErr = rwMCP.callTool(t, 103, "slot_exec", map[string]any{
+		"slot_id": createdSlotID,
+		"cwd":     "../etc",
+		"command": []string{"pwd"},
+	})
+	if !isErr || !strings.Contains(txt, string(contracts.ErrPathEscape)) {
+		t.Fatalf("expected ERR_PATH_ESCAPE for ../etc cwd, got isErr=%v txt=%s", isErr, txt)
+	}
+
 	// Block symlink escape via O_NOFOLLOW
 	_, isErr = rwMCP.callTool(t, 10, "slot_exec", map[string]any{
 		"slot_id":     createdSlotID,
@@ -480,5 +523,171 @@ Promise.all([
 	}
 	if _, errOut, err := runCmd(t, "docker", "volume", "inspect", cacheVol); err != nil {
 		t.Errorf("shared cache volume %s should be preserved after release: %v (%s)", cacheVol, err, errOut)
+	}
+}
+
+func TestDockerIntegration_MainMountMismatchAndSingleRepoExecCwd(t *testing.T) {
+	if out, errOut, err := runCmd(t, "docker", "info", "--format", "{{.ServerVersion}}"); err != nil {
+		t.Fatalf("Docker daemon unavailable: %v (%s / %s)", err, out, errOut)
+	}
+	if _, errOut, err := runCmd(t, "docker", "image", "inspect", "devcontainer-orchestrator:local"); err != nil {
+		t.Fatalf("devcontainer-orchestrator:local image missing: %v (%s)", err, errOut)
+	}
+	if _, errOut, err := runCmd(t, "docker", "image", "inspect", "node:24.11-alpine3.22"); err != nil {
+		t.Fatalf("node:24.11-alpine3.22 cached image missing: %v (%s)", err, errOut)
+	}
+
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano()%1000000)
+	baseDir, err := os.MkdirTemp("", "ado-it-mm-"+suffix+"-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	projectsRoot := filepath.Join(baseDir, "host-projects")
+	stateDir := filepath.Join(baseDir, "host-state")
+	repoDir := filepath.Join(projectsRoot, "pin-vault")
+	devcDir := filepath.Join(repoDir, ".devcontainer", "agent-devcontainer")
+	if err := os.MkdirAll(devcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(stateDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, gitArgs := range [][]string{
+		{"-C", repoDir, "init", "-b", "main"},
+		{"-C", repoDir, "config", "user.name", "Tester"},
+		{"-C", repoDir, "config", "user.email", "tester@example.com"},
+		{"-C", repoDir, "remote", "add", "origin", "https://github.com/hanzhad/pin-vault.git"},
+	} {
+		if _, errOut, err := runCmd(t, "git", gitArgs...); err != nil {
+			t.Fatalf("git %v: %v (%s)", gitArgs, err, errOut)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("# Pin Vault\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(devcDir, "devcontainer.json"), []byte(`{"name":"pin-vault","image":"devcontainer-orchestrator:local","remoteUser":"root"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	agentEnvPath := filepath.Join(devcDir, "agent.env")
+	if err := os.WriteFile(agentEnvPath, []byte("GIT_USER_NAME=Tester\nGIT_USER_EMAIL=tester@example.com\nFORGE_AUTH=token\nGH_TOKEN=tok_test\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod(agentEnvPath, 0o600)
+	_, _, _ = runCmd(t, "git", "-C", repoDir, "add", "README.md", ".devcontainer/agent-devcontainer/devcontainer.json")
+	_, _, _ = runCmd(t, "git", "-C", repoDir, "commit", "-m", "init")
+
+	engName := "ado-it-mm-engine-" + suffix
+	var createdSlotID string
+	t.Cleanup(func() {
+		if createdSlotID != "" {
+			if ids, _, err := runCmd(t, "docker", "ps", "-aq", "--filter", "label=agent-devcontainer.slot="+createdSlotID); err == nil {
+				for _, id := range strings.Fields(ids) {
+					_, _, _ = runCmd(t, "docker", "rm", "-f", id)
+				}
+			}
+			if nets, _, err := runCmd(t, "docker", "network", "ls", "-q", "--filter", "label=agent-devcontainer.slot="+createdSlotID); err == nil {
+				for _, nid := range strings.Fields(nets) {
+					_, _, _ = runCmd(t, "docker", "network", "rm", nid)
+				}
+			}
+			_, _, _ = runCmd(t, "docker", "volume", "rm", "-f", "ado-ws-"+createdSlotID)
+		}
+		_, _, _ = runCmd(t, "docker", "rm", "-f", engName)
+		_ = os.RemoveAll(baseDir)
+	})
+
+	// Intentionally mismatch host paths (projectsRoot/stateDir) vs container paths (/projects and /state).
+	if _, errOut, err := runCmd(t, "docker", "run", "-d",
+		"--name", engName,
+		"-v", "/var/run/docker.sock:/var/run/docker.sock",
+		"-v", projectsRoot+":/projects",
+		"-v", stateDir+":/state",
+		"-e", "PROJECTS_ROOT=/projects",
+		"-e", "STATE_DIR=/state",
+		"-e", "DEVCONTAINER_ORCHESTRATOR_IMAGE=devcontainer-orchestrator:local",
+		"-e", "DEVCONTAINER_ORCHESTRATOR_SOCKET=/run/devcontainer-orchestrator/orchestrator.sock",
+		"devcontainer-orchestrator:local", "daemon",
+	); err != nil {
+		t.Fatalf("start devcontainer-orchestrator container: %v (%s)", err, errOut)
+	}
+
+	ready := false
+	for i := 0; i < 40; i++ {
+		if _, _, err := runCmd(t, "docker", "exec", engName, "devcontainer-orchestrator", "status", "--json"); err == nil {
+			ready = true
+			break
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+	if !ready {
+		logs, _, _ := runCmd(t, "docker", "logs", engName)
+		t.Fatalf("daemon did not become ready; logs:\n%s", logs)
+	}
+
+	rwMCP := startDockerExecMCP(t, engName, "--rw")
+	_ = rwMCP.rpc(t, 1, "initialize", map[string]any{})
+
+	// 1. @main slot_read with owner/repo slug across mismatched host/container bind mount.
+	txt, isErr := rwMCP.callTool(t, 2, "slot_read", map[string]any{
+		"target":  "@main",
+		"project": "hanzhad/pin-vault",
+		"path":    "README.md",
+	})
+	if isErr {
+		t.Fatalf("@main slot_read with mismatched bind mount failed: %s", txt)
+	}
+	var mainRead contracts.SlotFSResponse
+	if err := json.Unmarshal([]byte(txt), &mainRead); err != nil || mainRead.Content != "# Pin Vault\n" {
+		t.Fatalf("unexpected @main slot_read response: %s (err=%v)", txt, err)
+	}
+
+	// 2. Acquire single-repo slot and verify default slot_exec cwd (/workspaces/pin-vault) and relative cwd.
+	txt, isErr = rwMCP.callTool(t, 3, "acquire", map[string]any{
+		"project": "hanzhad/pin-vault",
+		"holder":  "it-mm",
+	})
+	if isErr {
+		t.Fatalf("acquire single-repo slot failed: %s", txt)
+	}
+	var acq contracts.AcquireResponse
+	if err := json.Unmarshal([]byte(txt), &acq); err != nil {
+		t.Fatalf("decode acquire response: %v\n%s", err, txt)
+	}
+	createdSlotID = acq.SlotID
+
+	txt, isErr = rwMCP.callTool(t, 4, "slot_exec", map[string]any{
+		"slot_id": createdSlotID,
+		"command": []string{"pwd"},
+	})
+	if isErr {
+		t.Fatalf("single-repo slot_exec default cwd failed: %s", txt)
+	}
+	var execRes contracts.ExecResponse
+	_ = json.Unmarshal([]byte(txt), &execRes)
+	if strings.TrimSpace(execRes.Stdout) != "/workspaces/pin-vault" {
+		t.Fatalf("expected default cwd /workspaces/pin-vault, got %q", execRes.Stdout)
+	}
+
+	txt, isErr = rwMCP.callTool(t, 5, "slot_exec", map[string]any{
+		"slot_id": createdSlotID,
+		"cwd":     "pin-vault/.devcontainer",
+		"command": []string{"pwd"},
+	})
+	if isErr {
+		t.Fatalf("single-repo slot_exec relative cwd failed: %s", txt)
+	}
+	_ = json.Unmarshal([]byte(txt), &execRes)
+	if strings.TrimSpace(execRes.Stdout) != "/workspaces/pin-vault/.devcontainer" {
+		t.Fatalf("expected relative cwd -> /workspaces/pin-vault/.devcontainer, got %q", execRes.Stdout)
+	}
+
+	txt, isErr = rwMCP.callTool(t, 6, "release", map[string]any{
+		"slot_id": createdSlotID,
+		"holder":  "it-mm",
+		"discard": true,
+	})
+	if isErr {
+		t.Fatalf("release --discard failed: %s", txt)
 	}
 }

@@ -140,7 +140,7 @@ func (m *Manager) SetupSlotRepos(
 
 	hostEnv := []string{"GIT_TERMINAL_PROMPT=0"}
 
-	if _, stderr, err := m.gitExec(ctx, repoRoot, hostEnv, nil, "git", "-c", "core.hooksPath=/dev/null", "rev-parse", "--verify", "HEAD"); err != nil {
+	if _, stderr, err := m.gitExec(ctx, repoRoot, hostEnv, nil, "git", "-c", "safe.directory=*", "-c", "core.hooksPath=/dev/null", "rev-parse", "--verify", "HEAD"); err != nil {
 		return nil, contracts.WrapError(
 			contracts.ErrInvalidState,
 			fmt.Sprintf("host repository %s has no HEAD commit (%s)", repoRoot, strings.TrimSpace(stderr)),
@@ -148,19 +148,19 @@ func (m *Manager) SetupSlotRepos(
 		)
 	}
 
-	branchOut, _, _ := m.gitExec(ctx, repoRoot, hostEnv, nil, "git", "-c", "core.hooksPath=/dev/null", "symbolic-ref", "--short", "HEAD")
+	branchOut, _, _ := m.gitExec(ctx, repoRoot, hostEnv, nil, "git", "-c", "safe.directory=*", "-c", "core.hooksPath=/dev/null", "symbolic-ref", "--short", "HEAD")
 	mainBranch := strings.TrimSpace(branchOut)
 	if mainBranch == "" {
 		mainBranch = "main"
 	}
 
-	remoteOut, _, remoteErr := m.gitExec(ctx, repoRoot, hostEnv, nil, "git", "-c", "core.hooksPath=/dev/null", "remote", "get-url", "origin")
+	remoteOut, _, remoteErr := m.gitExec(ctx, repoRoot, hostEnv, nil, "git", "-c", "safe.directory=*", "-c", "core.hooksPath=/dev/null", "remote", "get-url", "origin")
 	originURL := ""
 	if remoteErr == nil {
 		originURL = stripURLCredentials(strings.TrimSpace(remoteOut))
 	}
 
-	bundleOut, stderr, err := m.gitExec(ctx, repoRoot, hostEnv, nil, "git", "-c", "core.hooksPath=/dev/null", "bundle", "create", "-", "--all")
+	bundleOut, stderr, err := m.gitExec(ctx, repoRoot, hostEnv, nil, "git", "-c", "safe.directory=*", "-c", "core.hooksPath=/dev/null", "bundle", "create", "-", "--all")
 	if err != nil {
 		return nil, contracts.WrapError(
 			contracts.ErrInternal,
@@ -242,7 +242,7 @@ func (m *Manager) InspectSlotRepos(ctx context.Context, slotID string, repos []c
 	for _, repo := range repos {
 		if token != "" && repo.HasRemote {
 			_, _, _ = m.execInSlot(ctx, slotID, ephemeralTokenEnv(token), nil,
-				fmt.Sprintf("git -C %s fetch origin --prune 2>/dev/null || true", shellQuote(repo.Path)))
+				fmt.Sprintf("git -c 'safe.directory=*' -C %s fetch origin --prune 2>/dev/null || true", shellQuote(repo.Path)))
 		}
 		st, err := m.inspectSingleRepo(ctx, slotID, repo)
 		if err != nil {

@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -326,5 +327,176 @@ func TestResolveIdentityOwnerRepoAndClientPaths(t *testing.T) {
 		if !contracts.IsCode(err, contracts.ErrPathEscape) {
 			t.Fatalf("expected ERR_PATH_ESCAPE for %q, got %v", bad, err)
 		}
+	}
+}
+
+
+func TestRunGitPassesSafeDirectory(t *testing.T) {
+	projectsRoot := t.TempDir()
+	stateDir := t.TempDir()
+	var recorded [][]string
+
+	mgr := NewManager(projectsRoot, stateDir)
+	mgr.gitExec = func(ctx context.Context, dir string, args ...string) error {
+		copyArgs := append([]string(nil), args...)
+		recorded = append(recorded, copyArgs)
+		return runGit(ctx, dir, args...)
+	}
+
+	ctx := context.Background()
+	created, err := mgr.Create(ctx, contracts.ProjectCreateRequest{Name: "safe-create"})
+	if err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+	if _, err := mgr.SetRemote(ctx, contracts.SetRemoteRequest{
+		Project:   created.RepoRoot,
+		RemoteURL: "https://github.com/example/safe-create.git",
+	}); err != nil {
+		t.Fatalf("SetRemote failed: %v", err)
+	}
+	if _, err := mgr.Sync(ctx, contracts.ProjectSyncRequest{
+		Name:  "safe-sync",
+		Files: map[string]string{"README.md": "hi\n"},
+	}); err != nil {
+		t.Fatalf("Sync failed: %v", err)
+	}
+
+	if len(recorded) == 0 {
+		t.Fatal("expected recorded git commands")
+	}
+	for i, args := range recorded {
+		if len(args) < 2 || args[0] != "-c" || args[1] != "safe.directory=*" {
+			t.Fatalf("git call %d missing leading -c safe.directory=*: %v", i, args)
+		}
+	}
+}
+
+func TestHostOwnershipHelpersAndPermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		if isRootProcess() {
+			t.Fatal("expected isRootProcess=false on windows")
+		}
+		if _, _, ok := ownerUIDGID(t.TempDir()); ok {
+			t.Fatal("expected ownerUIDGID ok=false on windows")
+		}
+		return
+	}
+
+	dir := t.TempDir()
+	uid, gid, ok := ownerUIDGID(dir)
+	if !ok {
+		t.Fatalf("expected ownerUIDGID to succeed on %s", runtime.GOOS)
+	}
+
+	agentDir := filepath.Join(dir, ".devcontainer", "agent-devcontainer")
+	if err := mkdirAllWithOwner(agentDir, 0o755, uid, gid, false); err != nil {
+		t.Fatalf("mkdirAllWithOwner failed: %v", err)
+	}
+	secretPath := filepath.Join(agentDir, "agent.env")
+	if err := os.WriteFile(secretPath, []byte("FORGE_AUTH=ram\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(secretPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	linkPath := filepath.Join(agentDir, "secret-link")
+	if err := os.Symlink(secretPath, linkPath); err != nil {
+		t.Fatal(err)
+	}
+
+	chownPathRecursive(dir, uid, gid)
+
+	info, err := os.Lstat(secretPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 permissions preserved, got %#o", info.Mode().Perm())
+	}
+	linkInfo, err := os.Lstat(linkPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if linkInfo.Mode()&os.ModeSymlink == 0 {
+		t.Fatal("expected symlink to remain a symlink")
+	}
+}
+
+func TestRootWritesMatchHostUIDGID(t *testing.T) {
+	if runtime.GOOS == "windows" || !isRootProcess() {
+		t.Skip("requires Unix euid=0 to test real Lchown ownership transfer")
+	}
+
+	const wantUID = 1000
+	const wantGID = 1000
+
+	projectsRoot := t.TempDir()
+	if err := os.Lchown(projectsRoot, wantUID, wantGID); err != nil {
+		t.Skipf("cannot lchown temp dir to %d:%d: %v", wantUID, wantGID, err)
+	}
+	stateDir := t.TempDir()
+	mgr := NewManager(projectsRoot, stateDir)
+	ctx := context.Background()
+
+	// 1. Create under 1000:1000 PROJECTS_ROOT.
+	created, err := mgr.Create(ctx, contracts.ProjectCreateRequest{Name: "host-owned"})
+	if err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+	// 2. SetRemote updates .git/config and keeps 1000:1000 ownership.
+	if _, err := mgr.SetRemote(ctx, contracts.SetRemoteRequest{
+		Project:   created.RepoRoot,
+		RemoteURL: "https://github.com/example/host-owned.git",
+	}); err != nil {
+		t.Fatalf("SetRemote failed: %v", err)
+	}
+	// 3. Sync writes files, .devcontainer, and .git with 1000:1000 ownership.
+	synced, err := mgr.Sync(ctx, contracts.ProjectSyncRequest{
+		Name:  "synced-host-owned",
+		Files: map[string]string{"src/app.go": "package main\n"},
+	})
+	if err != nil {
+		t.Fatalf("Sync failed: %v", err)
+	}
+	// 4. Init on pre-existing 1000:1000 repo with 0600 agent.env preserves 0600 and chowns templates.
+	existingRepo := filepath.Join(projectsRoot, "existing-host")
+	if err := os.MkdirAll(filepath.Join(existingRepo, ".devcontainer", "agent-devcontainer"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	secretPath := filepath.Join(existingRepo, ".devcontainer", "agent-devcontainer", "agent.env")
+	if err := os.WriteFile(secretPath, []byte("FORGE_AUTH=ram\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	chownPathRecursive(existingRepo, wantUID, wantGID)
+	initResp, err := mgr.Init(ctx, contracts.InitRequest{Project: existingRepo})
+	if err != nil {
+		t.Fatalf("Init failed: %v", err)
+	}
+
+	checkOwned := func(p string) {
+		t.Helper()
+		u, g, ok := ownerUIDGID(p)
+		if !ok || u != wantUID || g != wantGID {
+			t.Fatalf("path %s owned by %d:%d (ok=%v), want %d:%d", p, u, g, ok, wantUID, wantGID)
+		}
+	}
+
+	checkOwned(created.RepoRoot)
+	checkOwned(filepath.Join(created.RepoRoot, ".devcontainer"))
+	checkOwned(filepath.Join(created.RepoRoot, ".devcontainer", "agent-devcontainer", "devcontainer.json"))
+	checkOwned(filepath.Join(created.RepoRoot, ".git", "config"))
+	checkOwned(filepath.Join(created.RepoRoot, ".git", "HEAD"))
+	checkOwned(filepath.Join(synced.RepoRoot, "src"))
+	checkOwned(filepath.Join(synced.RepoRoot, "src", "app.go"))
+	checkOwned(filepath.Join(synced.RepoRoot, ".git", "HEAD"))
+	for _, f := range initResp.CreatedFiles {
+		checkOwned(f)
+	}
+	info, err := os.Lstat(secretPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("agent.env mode = %#o, want 0600", info.Mode().Perm())
 	}
 }

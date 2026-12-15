@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"errors"
 	"testing"
 
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/contracts"
@@ -541,5 +542,233 @@ func TestRunHelper_StdinStdout(t *testing.T) {
 	}
 	if out.Error != nil || out.Resp == nil || out.Resp.Content != "from helper\n" {
 		t.Fatalf("unexpected RunHelper output: %+v", out)
+	}
+}
+type stubProjectResolver struct {
+	id  *contracts.ProjectIdentity
+	err error
+}
+
+func (s *stubProjectResolver) ResolveIdentity(context.Context, string) (*contracts.ProjectIdentity, error) {
+	return s.id, s.err
+}
+func (s *stubProjectResolver) Init(context.Context, contracts.InitRequest) (*contracts.InitResponse, error) {
+	return nil, nil
+}
+func (s *stubProjectResolver) Create(context.Context, contracts.ProjectCreateRequest) (*contracts.ProjectCreateResponse, error) {
+	return nil, nil
+}
+func (s *stubProjectResolver) Sync(context.Context, contracts.ProjectSyncRequest) (*contracts.ProjectSyncResponse, error) {
+	return nil, nil
+}
+func (s *stubProjectResolver) SetRemote(context.Context, contracts.SetRemoteRequest) (*contracts.SetRemoteResponse, error) {
+	return nil, nil
+}
+
+type inspectAwareRunner struct {
+	inspectCalls int
+	inspectOut   string
+	inspectErr   error
+	runArgs      [][]string
+	lastInput    helperInput
+	workDir      string
+}
+
+func (r *inspectAwareRunner) Run(ctx context.Context, stdin []byte, name string, args ...string) (string, string, error) {
+	if len(args) > 0 && args[0] == "inspect" {
+		r.inspectCalls++
+		if r.inspectErr != nil {
+			return "", "inspect failed", r.inspectErr
+		}
+		return r.inspectOut, "", nil
+	}
+	r.runArgs = append(r.runArgs, append([]string(nil), args...))
+	var in helperInput
+	if err := json.Unmarshal(stdin, &in); err != nil {
+		return "", "", err
+	}
+	r.lastInput = in
+	resp, opErr := RunOpOnRoot(ctx, r.workDir, in.Req, in.Repos)
+	out := helperOutput{Resp: resp}
+	if opErr != nil {
+		if ee, ok := contracts.AsEngineError(opErr); ok {
+			out.Error = ee
+		} else {
+			out.Error = contracts.WrapError(contracts.ErrInternal, opErr.Error(), opErr)
+		}
+	}
+	raw, _ := json.Marshal(out)
+	return string(raw), "", nil
+}
+
+func hasMountAndRoot(args []string, wantMount, wantRoot string) bool {
+	var gotMount, gotRoot string
+	for i := 0; i < len(args)-1; i++ {
+		if args[i] == "-v" {
+			gotMount = args[i+1]
+		}
+		if args[i] == "--root" {
+			gotRoot = args[i+1]
+		}
+	}
+	return gotMount == wantMount && gotRoot == wantRoot
+}
+
+func TestManagerExecute_MainMountTranslationBindVolumeRetryAndOwnerRepo(t *testing.T) {
+	ctx := context.Background()
+	workDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(workDir, "README.md"), []byte("# Pin Vault\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Bind mount translation with longest prefix match + failed inspect retry without cache poisoning.
+	runner := &inspectAwareRunner{
+		workDir:    workDir,
+		inspectErr: errors.New("temporary docker inspect failure"),
+	}
+	mgr := New(Config{
+		EngineImage: "devcontainer-orchestrator:test",
+		DockerBin:   "docker",
+		Runner:      runner,
+		ProjectResolver: &stubProjectResolver{
+			id: &contracts.ProjectIdentity{
+				ProjectKey:    "abcd1234",
+				ProjectLabel:  "pin-vault",
+				CanonicalRoot: "/projects/pin-vault",
+			},
+		},
+	})
+
+	// First call: inspect fails -> falls back to id.CanonicalRoot, does NOT poison cache.
+	resp, err := mgr.Execute(ctx, contracts.SlotFSRequest{
+		Op:      contracts.FSOpRead,
+		Target:  "@main",
+		Project: "hanzhad/pin-vault",
+		Path:    "README.md",
+	})
+	if err != nil || resp.Content != "# Pin Vault\n" {
+		t.Fatalf("fallback @main read failed: resp=%+v err=%v", resp, err)
+	}
+	if !hasMountAndRoot(runner.runArgs[0], "/projects/pin-vault:/workspaces:ro", "/workspaces") {
+		t.Fatalf("expected fallback mount and root, got args: %v", runner.runArgs[0])
+	}
+	if runner.inspectCalls == 0 {
+		t.Fatal("expected docker inspect to be attempted on first @main read")
+	}
+
+	// Second call: inspect succeeds -> translates bind mount using longest Destination prefix and caches it.
+	runner.inspectErr = nil
+	runner.inspectOut = `[{"Type":"bind","Source":"/host/Other","Destination":"/"},{"Type":"bind","Source":"/host/Projects","Destination":"/projects"}]`
+	prevInspects := runner.inspectCalls
+	resp, err = mgr.Execute(ctx, contracts.SlotFSRequest{
+		Op:      contracts.FSOpRead,
+		Target:  "@main",
+		Project: "hanzhad/pin-vault",
+		Path:    "README.md",
+	})
+	if err != nil || resp.Content != "# Pin Vault\n" {
+		t.Fatalf("bind-translated @main read failed: resp=%+v err=%v", resp, err)
+	}
+	if runner.inspectCalls <= prevInspects {
+		t.Fatal("expected failed inspect NOT to be cached; second call should retry inspect")
+	}
+	if !hasMountAndRoot(runner.runArgs[1], "/host/Projects/pin-vault:/workspaces:ro", "/workspaces") {
+		t.Fatalf("expected bind-translated mount /host/Projects/pin-vault:/workspaces:ro, got args: %v", runner.runArgs[1])
+	}
+	if runner.lastInput.Root != "/workspaces" {
+		t.Fatalf("expected helperInput.Root=/workspaces, got %q", runner.lastInput.Root)
+	}
+
+	// Third call: cached mounts reused without extra docker inspect.
+	inspBeforeCached := runner.inspectCalls
+	_, err = mgr.Execute(ctx, contracts.SlotFSRequest{
+		Op:      contracts.FSOpRead,
+		Target:  "@main",
+		Project: "hanzhad/pin-vault",
+		Path:    "README.md",
+	})
+	if err != nil {
+		t.Fatalf("cached @main read failed: %v", err)
+	}
+	if runner.inspectCalls != inspBeforeCached {
+		t.Fatalf("expected cached mounts without additional inspect calls (%d -> %d)", inspBeforeCached, runner.inspectCalls)
+	}
+
+	// 2. Volume mount translation sets mountSrc=Name and helperRoot=/workspaces/<rel>.
+	volRunner := &inspectAwareRunner{
+		workDir:    workDir,
+		inspectOut: `[{"Type":"volume","Name":"ado-projects","Destination":"/projects"}]`,
+	}
+	volMgr := New(Config{
+		EngineImage: "devcontainer-orchestrator:test",
+		DockerBin:   "docker",
+		Runner:      volRunner,
+		ProjectResolver: &stubProjectResolver{
+			id: &contracts.ProjectIdentity{
+				ProjectKey:    "abcd1234",
+				ProjectLabel:  "pin-vault",
+				CanonicalRoot: "/projects/pin-vault",
+			},
+		},
+	})
+	_, err = volMgr.Execute(ctx, contracts.SlotFSRequest{
+		Op:      contracts.FSOpRead,
+		Target:  "@main",
+		Project: "hanzhad/pin-vault",
+		Path:    "README.md",
+	})
+	if err != nil {
+		t.Fatalf("volume @main read failed: %v", err)
+	}
+	if !hasMountAndRoot(volRunner.runArgs[0], "ado-projects:/workspaces:ro", "/workspaces/pin-vault") {
+		t.Fatalf("expected volume mount and /workspaces/pin-vault --root, got args: %v", volRunner.runArgs[0])
+	}
+	if volRunner.lastInput.Root != "/workspaces/pin-vault" {
+		t.Fatalf("expected helperInput.Root=/workspaces/pin-vault, got %q", volRunner.lastInput.Root)
+	}
+
+	// 3. Real project.Manager owner/repo slug resolution + bind mount translation.
+	projectsRoot := t.TempDir()
+	stateDir := t.TempDir()
+	repoDir := filepath.Join(projectsRoot, "pin-vault")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, repoDir, "init", "-b", "main")
+	runGit(t, repoDir, "remote", "add", "origin", "https://github.com/hanzhad/pin-vault.git")
+	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("# Slug Demo\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	canonRoot, err := filepath.EvalSymlinks(projectsRoot)
+	if err != nil {
+		canonRoot = projectsRoot
+	}
+	mountsPayload, _ := json.Marshal([]dockerMount{{
+		Type:        "bind",
+		Source:      "/host/Projects",
+		Destination: canonRoot,
+	}})
+	slugRunner := &inspectAwareRunner{
+		workDir:    repoDir,
+		inspectOut: string(mountsPayload),
+	}
+	slugMgr := New(Config{
+		EngineImage:     "devcontainer-orchestrator:test",
+		DockerBin:       "docker",
+		ProjectsRoot:    projectsRoot,
+		ProjectResolver: project.NewManager(projectsRoot, stateDir),
+		Runner:          slugRunner,
+	})
+	slugResp, err := slugMgr.Execute(ctx, contracts.SlotFSRequest{
+		Op:      contracts.FSOpRead,
+		Target:  "@main",
+		Project: "hanzhad/pin-vault",
+		Path:    "README.md",
+	})
+	if err != nil || slugResp.Content != "# Slug Demo\n" {
+		t.Fatalf("owner/repo @main read failed: resp=%+v err=%v", slugResp, err)
+	}
+	if !hasMountAndRoot(slugRunner.runArgs[0], "/host/Projects/pin-vault:/workspaces:ro", "/workspaces") {
+		t.Fatalf("expected /host/Projects/pin-vault:/workspaces:ro for owner/repo, got args: %v", slugRunner.runArgs[0])
 	}
 }

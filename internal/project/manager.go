@@ -47,6 +47,7 @@ var (
 type Manager struct {
 	projectsRoot string
 	stateDir     string
+	gitExec      func(ctx context.Context, dir string, args ...string) error
 }
 
 type labelClaim struct {
@@ -539,9 +540,10 @@ func (m *Manager) Init(ctx context.Context, req contracts.InitRequest) (*contrac
 		return nil, err
 	}
 
+	uid, gid, applyOwner := resolveTargetOwner(id.CanonicalRoot, "")
 	devDir := filepath.Join(id.CanonicalRoot, ".devcontainer")
 	agentDir := filepath.Join(devDir, "agent-devcontainer")
-	if err := os.MkdirAll(agentDir, 0o755); err != nil {
+	if err := mkdirAllWithOwner(agentDir, 0o755, uid, gid, applyOwner); err != nil {
 		return nil, contracts.WrapError(contracts.ErrInternal, "create .devcontainer/agent-devcontainer", err)
 	}
 
@@ -576,6 +578,9 @@ func (m *Manager) Init(ctx context.Context, req contracts.InitRequest) (*contrac
 		if err := os.WriteFile(target, []byte(f.content), 0o644); err != nil {
 			return nil, contracts.WrapError(contracts.ErrInternal, "write template "+f.name, err)
 		}
+		if applyOwner {
+			chownPath(target, uid, gid)
+		}
 		resp.CreatedFiles = append(resp.CreatedFiles, target)
 	}
 
@@ -595,11 +600,12 @@ func (m *Manager) Create(ctx context.Context, req contracts.ProjectCreateRequest
 	if entries, err := os.ReadDir(target); err == nil && len(entries) > 0 {
 		return nil, contracts.NewError(contracts.ErrInvalidArgument, fmt.Sprintf("project directory already exists and is not empty: %s", target))
 	}
-	if err := os.MkdirAll(target, 0o755); err != nil {
+	uid, gid, applyOwner := resolveTargetOwner(target, m.projectsRoot)
+	if err := mkdirAllWithOwner(target, 0o755, uid, gid, applyOwner); err != nil {
 		return nil, contracts.WrapError(contracts.ErrInternal, "create project directory", err)
 	}
 
-	if err := runGit(ctx, target, "init", "-b", "main"); err != nil {
+	if err := m.runGit(ctx, target, "init", "-b", "main"); err != nil {
 		return nil, contracts.WrapError(contracts.ErrInternal, "git init -b main", err)
 	}
 
@@ -608,15 +614,18 @@ func (m *Manager) Create(ctx context.Context, req contracts.ProjectCreateRequest
 		return nil, err
 	}
 
-	if err := runGit(ctx, target, "add", "-A"); err != nil {
+	if err := m.runGit(ctx, target, "add", "-A"); err != nil {
 		return nil, contracts.WrapError(contracts.ErrInternal, "git add -A", err)
 	}
-	if err := runGit(ctx, target,
+	if err := m.runGit(ctx, target,
 		"-c", "user.name="+tempCommitAuthorName,
 		"-c", "user.email="+tempCommitAuthorEmail,
 		"commit", "--allow-empty", "-m", "chore: initialize project devcontainer",
 	); err != nil {
 		return nil, contracts.WrapError(contracts.ErrInternal, "create initial commit", err)
+	}
+	if applyOwner {
+		chownPathRecursive(filepath.Join(target, ".git"), uid, gid)
 	}
 
 	return &contracts.ProjectCreateResponse{
@@ -641,7 +650,8 @@ func (m *Manager) Sync(ctx context.Context, req contracts.ProjectSyncRequest) (*
 	}
 
 	target := filepath.Join(m.projectsRoot, req.Name)
-	if err := os.MkdirAll(target, 0o755); err != nil {
+	uid, gid, applyOwner := resolveTargetOwner(target, m.projectsRoot)
+	if err := mkdirAllWithOwner(target, 0o755, uid, gid, applyOwner); err != nil {
 		return nil, contracts.WrapError(contracts.ErrInternal, "create sync target directory", err)
 	}
 
@@ -687,19 +697,24 @@ func (m *Manager) Sync(ctx context.Context, req contracts.ProjectSyncRequest) (*
 
 	for _, rel := range keys {
 		dst := filepath.Join(target, filepath.FromSlash(rel))
-		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		if err := mkdirAllWithOwner(filepath.Dir(dst), 0o755, uid, gid, applyOwner); err != nil {
 			return nil, contracts.WrapError(contracts.ErrInternal, "create directory for "+rel, err)
 		}
 		if err := os.WriteFile(dst, incoming[rel], 0o644); err != nil {
 			return nil, contracts.WrapError(contracts.ErrInternal, "write synced file "+rel, err)
 		}
+		if applyOwner {
+			chownPath(dst, uid, gid)
+		}
 		written = append(written, rel)
 	}
 
+	createdGit := false
 	if !fileExists(filepath.Join(target, ".git")) {
-		if err := runGit(ctx, target, "init", "-b", "main"); err != nil {
+		if err := m.runGit(ctx, target, "init", "-b", "main"); err != nil {
 			return nil, contracts.WrapError(contracts.ErrInternal, "git init -b main", err)
 		}
+		createdGit = true
 	}
 
 	initResp, err := m.Init(ctx, contracts.InitRequest{Project: target})
@@ -717,11 +732,11 @@ func (m *Manager) Sync(ctx context.Context, req contracts.ProjectSyncRequest) (*
 	}
 
 	madeInitialCommit := false
-	if err := runGit(ctx, target, "rev-parse", "--verify", "HEAD"); err != nil {
-		if err := runGit(ctx, target, "add", "-A"); err != nil {
+	if err := m.runGit(ctx, target, "rev-parse", "--verify", "HEAD"); err != nil {
+		if err := m.runGit(ctx, target, "add", "-A"); err != nil {
 			return nil, contracts.WrapError(contracts.ErrInternal, "git add -A", err)
 		}
-		if err := runGit(ctx, target,
+		if err := m.runGit(ctx, target,
 			"-c", "user.name="+tempCommitAuthorName,
 			"-c", "user.email="+tempCommitAuthorEmail,
 			"commit", "--allow-empty", "-m", "chore: import synced project skeleton",
@@ -729,6 +744,9 @@ func (m *Manager) Sync(ctx context.Context, req contracts.ProjectSyncRequest) (*
 			return nil, contracts.WrapError(contracts.ErrInternal, "create initial sync commit", err)
 		}
 		madeInitialCommit = true
+	}
+	if applyOwner && (createdGit || madeInitialCommit) {
+		chownPathRecursive(filepath.Join(target, ".git"), uid, gid)
 	}
 
 	sort.Strings(stripped)
@@ -757,14 +775,18 @@ func (m *Manager) SetRemote(ctx context.Context, req contracts.SetRemoteRequest)
 		return nil, contracts.NewError(contracts.ErrInvalidState, "project directory is not a git repository: "+id.CanonicalRoot)
 	}
 
-	if err := runGit(ctx, id.CanonicalRoot, "remote", "get-url", "origin"); err == nil {
-		if err := runGit(ctx, id.CanonicalRoot, "remote", "set-url", "origin", remoteURL); err != nil {
+	uid, gid, applyOwner := resolveTargetOwner(id.CanonicalRoot, "")
+	if err := m.runGit(ctx, id.CanonicalRoot, "remote", "get-url", "origin"); err == nil {
+		if err := m.runGit(ctx, id.CanonicalRoot, "remote", "set-url", "origin", remoteURL); err != nil {
 			return nil, contracts.WrapError(contracts.ErrInternal, "git remote set-url origin", err)
 		}
 	} else {
-		if err := runGit(ctx, id.CanonicalRoot, "remote", "add", "origin", remoteURL); err != nil {
+		if err := m.runGit(ctx, id.CanonicalRoot, "remote", "add", "origin", remoteURL); err != nil {
 			return nil, contracts.WrapError(contracts.ErrInternal, "git remote add origin", err)
 		}
+	}
+	if applyOwner {
+		chownPathRecursive(filepath.Join(id.CanonicalRoot, ".git"), uid, gid)
 	}
 
 	return &contracts.SetRemoteResponse{
@@ -918,6 +940,57 @@ func sanitizeLabel(name string) string {
 func fileExists(p string) bool {
 	_, err := os.Stat(p)
 	return err == nil
+}
+
+func resolveTargetOwner(primary, fallback string) (uid, gid int, apply bool) {
+	if !isRootProcess() {
+		return 0, 0, false
+	}
+	if u, g, ok := ownerUIDGID(primary); ok {
+		return u, g, u != 0 || g != 0
+	}
+	if fallback != "" {
+		if u, g, ok := ownerUIDGID(fallback); ok {
+			return u, g, u != 0 || g != 0
+		}
+	}
+	return 0, 0, false
+}
+
+func mkdirAllWithOwner(dir string, perm os.FileMode, uid, gid int, apply bool) error {
+	clean := filepath.Clean(dir)
+	var toCreate []string
+	if apply {
+		cur := clean
+		for {
+			if _, err := os.Lstat(cur); err == nil {
+				break
+			}
+			toCreate = append(toCreate, cur)
+			parent := filepath.Dir(cur)
+			if parent == cur {
+				break
+			}
+			cur = parent
+		}
+	}
+	if err := os.MkdirAll(clean, perm); err != nil {
+		return err
+	}
+	if apply {
+		for i := len(toCreate) - 1; i >= 0; i-- {
+			chownPath(toCreate[i], uid, gid)
+		}
+	}
+	return nil
+}
+
+func (m *Manager) runGit(ctx context.Context, dir string, args ...string) error {
+	fullArgs := append([]string{"-c", "safe.directory=*"}, args...)
+	if m != nil && m.gitExec != nil {
+		return m.gitExec(ctx, dir, fullArgs...)
+	}
+	return runGit(ctx, dir, fullArgs...)
 }
 
 func runGit(ctx context.Context, dir string, args ...string) error {
