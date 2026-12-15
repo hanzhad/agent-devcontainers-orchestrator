@@ -261,7 +261,7 @@ func setupTestProject(t *testing.T, projectsRoot, stateDir string) string {
 		t.Fatalf("project create: %v", err)
 	}
 	envPath := filepath.Join(created.RepoRoot, ".devcontainer", "agent-devcontainer", "agent.env")
-	if err := os.WriteFile(envPath, []byte("GIT_USER_NAME=Dev\nGIT_USER_EMAIL=dev@example.com\nFORGE_AUTH=token\nGH_TOKEN=ghp_SecretProjectTok123\n"), 0o600); err != nil {
+	if err := os.WriteFile(envPath, []byte("GIT_USER_NAME=Dev\nGIT_USER_EMAIL=dev@example.com\nFORGE_AUTH=token\nFORGE_SECRET_SOURCE=file\nGH_TOKEN=ghp_SecretProjectTok123\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	_ = os.Chmod(envPath, 0o600)

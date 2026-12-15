@@ -124,7 +124,7 @@ func TestSetupInspectAndResetWarmSlot(t *testing.T) {
 		t.Fatal(err)
 	}
 	envPath := filepath.Join(agentDir, "agent.env")
-	if err := os.WriteFile(envPath, []byte("GIT_USER_NAME=Agent One\nGIT_USER_EMAIL=agent1@example.com\nFORGE_AUTH=ram\n"), 0o600); err != nil {
+	if err := os.WriteFile(envPath, []byte("GIT_USER_NAME=Agent One\nGIT_USER_EMAIL=agent1@example.com\nFORGE_AUTH=token\nFORGE_SECRET_SOURCE=ram\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	_ = os.Chmod(envPath, 0o600)
@@ -407,7 +407,7 @@ func TestSetupSlotReposNonRootRemoteUserSigningKeyPath(t *testing.T) {
 	_ = os.MkdirAll(agentDir, 0o755)
 	_ = os.WriteFile(filepath.Join(agentDir, "devcontainer.json"), []byte(`{"image":"alpine","remoteUser":"devuser"}`), 0o644)
 	envPath := filepath.Join(agentDir, "agent.env")
-	_ = os.WriteFile(envPath, []byte("GIT_USER_NAME=Agent\nGIT_USER_EMAIL=agent@example.com\nFORGE_AUTH=ram\n"), 0o600)
+	_ = os.WriteFile(envPath, []byte("GIT_USER_NAME=Agent\nGIT_USER_EMAIL=agent@example.com\nFORGE_AUTH=token\nFORGE_SECRET_SOURCE=ram\n"), 0o600)
 	_ = os.Chmod(envPath, 0o600)
 
 	sim := newSlotSim(t)

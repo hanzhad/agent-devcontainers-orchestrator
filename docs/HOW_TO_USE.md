@@ -127,36 +127,48 @@ It sets `project_label` to `inline-<key>` and blocks local references (`build.*`
 **Warning:** The daemon runs in Linux and rejects auth or key files whose POSIX mode is not `0600`.
 Set POSIX mode `0600` (`chmod 0600`) on `agent.env`, `*.pem`, and `*.key` files on Linux, WSL2, and VPS hosts.
 
-Create `.devcontainer/agent-devcontainer/agent.env` with your Git identity and `FORGE_AUTH` mode:
+Create `.devcontainer/agent-devcontainer/agent.env` with your Git identity, forge auth mode, and secret source:
 
 ```env
 GIT_USER_NAME=Your Name
 GIT_USER_EMAIL=you@example.com
-FORGE_AUTH=ram
+FORGE_AUTH=token
+FORGE_SECRET_SOURCE=ram
+# FORGE_SECRET_KEY=shared-pat
 ```
 
-Choose one of three `FORGE_AUTH` modes:
+Configure forge authentication on two independent axes:
 
-1. **`FORGE_AUTH=ram` (recommended):**
-   - Register a `pin-vault` receiver for `<label>`:
-     - Local Docker: `pin-vault add <label> --receiver "docker exec -i devcontainer-orchestrator devcontainer-orchestrator auth-unlock --project <label>"`
-     - Windows WSL: `pin-vault add <label> --receiver "wsl.exe -e docker exec -i devcontainer-orchestrator devcontainer-orchestrator auth-unlock --project <label>"`
-     - Remote VPS: `pin-vault add <label> --receiver "ssh -T user@<vps-ip> docker exec -i devcontainer-orchestrator devcontainer-orchestrator auth-unlock --project <label>"`
-   - Run `pin-vault unlock` (or pipe a token to `devcontainer-orchestrator auth-unlock --project <key_or_label>`) after container or host restarts.
-   - The daemon stores the token only in RAM and `/run/devcontainer-orchestrator/ram-tokens/<project_key>` (`tmpfs`, mode `0600`).
-   - Zero tokens touch `PROJECTS_ROOT` or `STATE_DIR` disk.
-2. **`FORGE_AUTH=token`:**
-   - Add `GH_TOKEN=<token>` to `.devcontainer/agent-devcontainer/agent.env` (`chmod 0600`).
-3. **`FORGE_AUTH=app`:**
-   - Set `FORGE_APP_ID`, `FORGE_APP_INSTALLATION_ID`, optional `FORGE_APP_REPOS`, and `FORGE_APP_KEY_FILE` (`.pem` or `.key`, `chmod 0600`) in `agent.env`.
-   - Relative `FORGE_APP_KEY_FILE` paths resolve under `.devcontainer/agent-devcontainer/` first, then `<projectRoot>/`.
+1. **Auth mode (`FORGE_AUTH`, required):**
+   - `token`: uses a personal access token.
+   - `app`: signs a GitHub App JWT (`FORGE_APP_ID`, `FORGE_APP_INSTALLATION_ID`, optional `FORGE_APP_REPOS`) and mints short-lived installation tokens.
+2. **Secret source (`FORGE_SECRET_SOURCE`, optional, default `ram`):**
+   - `ram`: reads the PAT or GitHub App RSA private key PEM from daemon RAM (`/run/devcontainer-orchestrator/ram-tokens/<secret_key>`, `tmpfs`, mode `0600`).
+     Set optional `FORGE_SECRET_KEY=<name>` to share one named secret across projects; when omitted, `<secret_key>` defaults to `<project_key>`.
+     Zero secret files or `.pem` keys stay on disk.
+   - `file`: reads `GH_TOKEN` from `agent.env` (for `token`) or `FORGE_APP_KEY_FILE` (`.pem` or `.key`, mode `0600`, resolved under `.devcontainer/agent-devcontainer/` then `<projectRoot>/`, for `app`).
+
+#### Unlocking RAM Secrets (`FORGE_SECRET_SOURCE=ram` and `GIT_SIGNING_SOURCE=ram`)
+
+- Pipe secrets via stdin with `auth-unlock`:
+  - Named forge key: `devcontainer-orchestrator auth-unlock --key <name>`
+  - Project forge key (resolves `FORGE_SECRET_KEY` or `<project_key>`): `devcontainer-orchestrator auth-unlock --project <key_or_label>`
+  - Named signing key: `devcontainer-orchestrator auth-unlock --key <name> --kind signing`
+- Register a `pin-vault` receiver for a named key (`--key <name>`) or project (`--project <label>`):
+  - Local Docker: `pin-vault add <name> --receiver "docker exec -i devcontainer-orchestrator devcontainer-orchestrator auth-unlock --key <name>"`
+  - Windows WSL: `pin-vault add <name> --receiver "wsl.exe -e docker exec -i devcontainer-orchestrator devcontainer-orchestrator auth-unlock --key <name>"`
+  - Remote VPS: `pin-vault add <name> --receiver "ssh -T user@<vps-ip> docker exec -i devcontainer-orchestrator devcontainer-orchestrator auth-unlock --key <name>"`
+- Run `pin-vault unlock` after container or host restarts.
 
 ### Secret Isolation and Commit Signing
 
 - `slot_exec` strips `GH_TOKEN`, `GITHUB_TOKEN`, and `FORGE_APP_KEY_FILE` from slot processes.
 - The daemon injects tokens only into engine-mediated Git or forge operations and redacts secrets from logs and errors.
-- On first slot startup, the daemon generates an ed25519 keypair in `STATE_DIR/signing/<project_key>/container_signing` (`0600`) and `.pub` (`0644`).
-- It copies the key into `~/.ssh/container_signing` inside the slot and sets `gpg.format=ssh`, `commit.gpgsign=true`, and `user.signingkey`.
+- Configure per-project SSH commit signing in `agent.env` with `GIT_SIGNING_SOURCE=ram|file|auto` (when omitted, defaults to `ram` if `GIT_SIGNING_KEY` is set, `file` if `GIT_SIGNING_KEY_FILE` is set, otherwise `auto`):
+  - `ram`: reads an OpenSSH private key from `/run/devcontainer-orchestrator/ram-signing/<signing_key>` (`0600`). Unlock with `devcontainer-orchestrator auth-unlock --key <name> --kind signing`.
+  - `file`: reads `GIT_SIGNING_KEY_FILE` (regular file, POSIX `0600`, resolved under `.devcontainer/agent-devcontainer/` then `<projectRoot>/`).
+  - `auto`: generates and reuses an ed25519 keypair in `STATE_DIR/signing/<project_key>/container_signing` (`0600`) and `.pub` (`0644`).
+- On slot startup, the daemon streams `~/.ssh/container_signing`, derives `~/.ssh/container_signing.pub`, writes `~/.ssh/allowed_signers` (`<GIT_USER_EMAIL> <pubkey>`), and sets `gpg.format=ssh`, `commit.gpgsign=true`, `user.signingkey`, and `gpg.ssh.allowedSignersFile`.
 - Register the public key on GitHub as a Signing Key:
   ```bash
   gh ssh-key add <pub-key-file> --type signing

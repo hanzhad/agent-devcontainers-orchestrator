@@ -34,9 +34,10 @@ type LeaseStore interface {
 	CleanersStatus() contracts.CleanersTelemetryV1
 }
 
-// AuthReader reports whether a project's RAM credential is unlocked.
+// AuthReader inspects per-project auth/signing configuration and RAM unlock state.
 type AuthReader interface {
-	IsRAMUnlocked(projectKey string) bool
+	ResolveAuthConfig(ctx context.Context, projectRoot string, projectKey string) (*contracts.ProjectAuthConfig, error)
+	IsRAMUnlocked(kind contracts.SecretKind, key string) bool
 }
 
 // LogsReader fetches container logs for a slot container.
@@ -246,10 +247,32 @@ func (s *Service) PoolStatus(ctx context.Context, projectFilter string) (*contra
 			continue
 		}
 		if s.deps.Auth != nil {
-			p.RAMUnlocked = s.deps.Auth.IsRAMUnlocked(p.ProjectKey)
+			if p.RepoRoot != "" {
+				if cfg, err := s.deps.Auth.ResolveAuthConfig(ctx, p.RepoRoot, p.ProjectKey); err == nil && cfg != nil {
+					p.AuthMode = cfg.AuthMode
+					p.SecretSource = cfg.SecretSource
+					p.SecretKey = cfg.SecretKey
+					p.SigningSource = cfg.SigningSource
+					p.SigningKey = cfg.SigningKey
+				}
+			}
+			forgeKey := p.SecretKey
+			if forgeKey == "" {
+				forgeKey = p.ProjectKey
+			}
+			if p.SecretSource == "" || p.SecretSource == contracts.SecretSourceRAM {
+				p.RAMUnlocked = s.deps.Auth.IsRAMUnlocked(contracts.SecretKindForge, forgeKey)
+			}
+			signingKey := p.SigningKey
+			if signingKey == "" {
+				signingKey = p.ProjectKey
+			}
+			if p.SigningSource == contracts.SigningSourceRAM {
+				p.SigningUnlocked = s.deps.Auth.IsRAMUnlocked(contracts.SecretKindSigning, signingKey)
+			}
 		}
 		if p.AuthMode == "" && p.RepoRoot != "" {
-			p.AuthMode = readAuthModeFromAgentEnv(p.RepoRoot)
+			populateAuthTelemetryFromAgentEnv(&p)
 		}
 		projects = append(projects, p)
 	}
@@ -417,30 +440,75 @@ func (s *Service) loadRegisteredProjects() map[string]contracts.ProjectTelemetry
 	return out
 }
 
-func readAuthModeFromAgentEnv(repoRoot string) contracts.AuthMode {
-	p := filepath.Join(repoRoot, ".devcontainer", "agent-devcontainer", "agent.env")
-	f, err := os.Open(p)
+func populateAuthTelemetryFromAgentEnv(p *contracts.ProjectTelemetryV1) {
+	path := filepath.Join(p.RepoRoot, ".devcontainer", "agent-devcontainer", "agent.env")
+	f, err := os.Open(path)
 	if err != nil {
-		return ""
+		return
 	}
 	defer f.Close()
 
+	env := make(map[string]string)
 	scanner := bufio.NewScanner(f)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
+		if strings.HasPrefix(line, "export ") {
+			line = strings.TrimSpace(strings.TrimPrefix(line, "export "))
+		}
 		k, v, ok := strings.Cut(line, "=")
 		if !ok {
 			continue
 		}
-		if strings.TrimSpace(k) == "FORGE_AUTH" {
-			val := strings.Trim(strings.TrimSpace(v), `"'`)
-			return contracts.AuthMode(val)
+		env[strings.TrimSpace(k)] = strings.Trim(strings.TrimSpace(v), `"'`)
+	}
+
+	if v := strings.ToLower(strings.TrimSpace(env["FORGE_AUTH"])); v == string(contracts.AuthModeToken) || v == string(contracts.AuthModeApp) {
+		p.AuthMode = contracts.AuthMode(v)
+	}
+	if p.SecretSource == "" {
+		switch strings.ToLower(strings.TrimSpace(env["FORGE_SECRET_SOURCE"])) {
+		case string(contracts.SecretSourceFile):
+			p.SecretSource = contracts.SecretSourceFile
+		case "", string(contracts.SecretSourceRAM):
+			p.SecretSource = contracts.SecretSourceRAM
 		}
 	}
-	return ""
+	if p.SecretSource == contracts.SecretSourceRAM && p.SecretKey == "" {
+		if k := strings.TrimSpace(env["FORGE_SECRET_KEY"]); k != "" {
+			p.SecretKey = k
+		} else {
+			p.SecretKey = p.ProjectKey
+		}
+	}
+	if p.SigningSource == "" {
+		switch strings.ToLower(strings.TrimSpace(env["GIT_SIGNING_SOURCE"])) {
+		case string(contracts.SigningSourceRAM):
+			p.SigningSource = contracts.SigningSourceRAM
+		case string(contracts.SigningSourceFile):
+			p.SigningSource = contracts.SigningSourceFile
+		case string(contracts.SigningSourceAuto):
+			p.SigningSource = contracts.SigningSourceAuto
+		case "":
+			switch {
+			case strings.TrimSpace(env["GIT_SIGNING_KEY"]) != "":
+				p.SigningSource = contracts.SigningSourceRAM
+			case strings.TrimSpace(env["GIT_SIGNING_KEY_FILE"]) != "":
+				p.SigningSource = contracts.SigningSourceFile
+			default:
+				p.SigningSource = contracts.SigningSourceAuto
+			}
+		}
+	}
+	if p.SigningSource == contracts.SigningSourceRAM && p.SigningKey == "" {
+		if k := strings.TrimSpace(env["GIT_SIGNING_KEY"]); k != "" {
+			p.SigningKey = k
+		} else {
+			p.SigningKey = p.ProjectKey
+		}
+	}
 }
 
 func matchesProjectFilter(l contracts.LeaseRecord, filter string) bool {

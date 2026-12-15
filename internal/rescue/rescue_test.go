@@ -378,7 +378,7 @@ func TestRunSlowCleanSkipsLockedRAMWithoutFallbackOrDelete(t *testing.T) {
 	agentDir := filepath.Join(projRoot, ".devcontainer", "agent-devcontainer")
 	_ = os.MkdirAll(agentDir, 0o755)
 	envPath := filepath.Join(agentDir, "agent.env")
-	_ = os.WriteFile(envPath, []byte("GIT_USER_NAME=Alice\nGIT_USER_EMAIL=alice@example.com\nFORGE_AUTH=ram\n"), 0o600)
+	_ = os.WriteFile(envPath, []byte("GIT_USER_NAME=Alice\nGIT_USER_EMAIL=alice@example.com\nFORGE_AUTH=token\nFORGE_SECRET_SOURCE=ram\n"), 0o600)
 	_ = os.Chmod(envPath, 0o600)
 
 	authMgr := auth.New(auth.Config{StateDir: stateDir, RuntimeDir: t.TempDir()})
@@ -429,7 +429,7 @@ func TestRunSlowCleanSkipsLockedRAMWithoutFallbackOrDelete(t *testing.T) {
 	}
 
 	// 2. Unlock RAM -> SlowClean verifies delivery on host using project's own token and removes archive without calling docker or slot-scoped gitops.VerifyDelivered.
-	if err := authMgr.UnlockRAM(ctx, "proj1111", "ghp_ProjectOwnedRAMToken777"); err != nil {
+	if err := authMgr.UnlockRAM(ctx, contracts.SecretKindForge, "proj1111", "ghp_ProjectOwnedRAMToken777"); err != nil {
 		t.Fatalf("UnlockRAM failed: %v", err)
 	}
 	cleaned, err = mgr.RunSlowClean(ctx)
@@ -602,12 +602,12 @@ func TestRescuePassesSafeDirectory(t *testing.T) {
 
 	_ = os.MkdirAll(filepath.Join(projRoot, ".devcontainer", "agent-devcontainer"), 0o755)
 	envPath := filepath.Join(projRoot, ".devcontainer", "agent-devcontainer", "agent.env")
-	_ = os.WriteFile(envPath, []byte("GIT_USER_NAME=Alice\nGIT_USER_EMAIL=alice@example.com\nFORGE_AUTH=ram\n"), 0o600)
+	_ = os.WriteFile(envPath, []byte("GIT_USER_NAME=Alice\nGIT_USER_EMAIL=alice@example.com\nFORGE_AUTH=token\nFORGE_SECRET_SOURCE=ram\n"), 0o600)
 	_ = os.Chmod(envPath, 0o600)
 
 	stateDir2 := t.TempDir()
 	authMgr := auth.New(auth.Config{StateDir: stateDir2, RuntimeDir: t.TempDir()})
-	if err := authMgr.UnlockRAM(ctx, "proj2222", "ghp_tokSafeDir1234"); err != nil {
+	if err := authMgr.UnlockRAM(ctx, contracts.SecretKindForge, "proj2222", "ghp_tokSafeDir1234"); err != nil {
 		t.Fatal(err)
 	}
 	archID := "20261215T020000-slot2-2222"

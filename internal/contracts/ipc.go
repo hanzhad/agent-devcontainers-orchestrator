@@ -289,17 +289,21 @@ type SetRemoteResponse struct {
 	RemoteURL  string `json:"remote_url"`
 }
 
-// AuthUnlockRequest stores a project's RAM credential secret in the daemon.
+// AuthUnlockRequest stores a RAM credential secret (forge or signing) in the daemon.
 type AuthUnlockRequest struct {
-	Project string `json:"project"`
-	Token   string `json:"token"`
+	Key     string     `json:"key,omitempty"`
+	Project string     `json:"project,omitempty"`
+	Kind    SecretKind `json:"kind,omitempty"`
+	Token   string     `json:"token"`
 }
 
-// AuthUnlockResponse confirms RAM credential unlocking for a project.
+// AuthUnlockResponse confirms RAM credential unlocking for a key or project.
 type AuthUnlockResponse struct {
-	ProjectKey   string    `json:"project_key"`
-	ProjectLabel string    `json:"project_label"`
-	UnlockedAt   time.Time `json:"unlocked_at"`
+	Key          string     `json:"key"`
+	Kind         SecretKind `json:"kind"`
+	ProjectKey   string     `json:"project_key,omitempty"`
+	ProjectLabel string     `json:"project_label,omitempty"`
+	UnlockedAt   time.Time  `json:"unlocked_at"`
 }
 
 // RescueListRequest lists rescue archives, optionally filtered by project.

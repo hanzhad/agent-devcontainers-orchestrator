@@ -570,7 +570,7 @@ func TestDockerIntegration_MainMountMismatchAndSingleRepoExecCwd(t *testing.T) {
 		t.Fatal(err)
 	}
 	agentEnvPath := filepath.Join(devcDir, "agent.env")
-	if err := os.WriteFile(agentEnvPath, []byte("GIT_USER_NAME=Tester\nGIT_USER_EMAIL=tester@example.com\nFORGE_AUTH=token\nGH_TOKEN=tok_test\n"), 0o600); err != nil {
+	if err := os.WriteFile(agentEnvPath, []byte("GIT_USER_NAME=Tester\nGIT_USER_EMAIL=tester@example.com\nFORGE_AUTH=token\nFORGE_SECRET_SOURCE=file\nGH_TOKEN=tok_test\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	_ = os.Chmod(agentEnvPath, 0o600)

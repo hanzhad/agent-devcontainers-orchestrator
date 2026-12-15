@@ -144,21 +144,37 @@ func (fakeProj) SetRemote(context.Context, contracts.SetRemoteRequest) (*contrac
 }
 
 type fakeAuth struct {
+	unlockedKind  contracts.SecretKind
+	unlockedKey   string
 	unlockedToken string
 }
 
 func (f *fakeAuth) ValidateIdentity(context.Context, string) (string, string, contracts.AuthMode, error) {
-	return "Bot", "bot@example.com", contracts.AuthModeRAM, nil
+	return "Bot", "bot@example.com", contracts.AuthModeToken, nil
 }
-func (f *fakeAuth) UnlockRAM(_ context.Context, _ string, tok string) error {
+func (f *fakeAuth) ResolveAuthConfig(_ context.Context, _ string, projectKey string) (*contracts.ProjectAuthConfig, error) {
+	return &contracts.ProjectAuthConfig{
+		GitUserName:   "Bot",
+		GitUserEmail:  "bot@example.com",
+		AuthMode:      contracts.AuthModeToken,
+		SecretSource:  contracts.SecretSourceRAM,
+		SecretKey:     projectKey,
+		SigningSource: contracts.SigningSourceAuto,
+	}, nil
+}
+func (f *fakeAuth) UnlockRAM(_ context.Context, kind contracts.SecretKind, key string, tok string) error {
+	f.unlockedKind = kind
+	f.unlockedKey = key
 	f.unlockedToken = tok
 	return nil
 }
-func (f *fakeAuth) IsRAMUnlocked(string) bool { return f.unlockedToken != "" }
+func (f *fakeAuth) IsRAMUnlocked(kind contracts.SecretKind, key string) bool {
+	return f.unlockedToken != "" && f.unlockedKind == kind && (key == "" || f.unlockedKey == key)
+}
 func (f *fakeAuth) MintGitToken(context.Context, string, string) (string, error) {
 	return "tok", nil
 }
-func (f *fakeAuth) ProvisionSigningKey(context.Context, string, string, string) (string, error) {
+func (f *fakeAuth) ProvisionSigningKey(context.Context, string, string, string, string) (string, error) {
 	return "ssh-ed25519 AAAA", nil
 }
 func (f *fakeAuth) DoctorLive(context.Context, string, string) (*contracts.DoctorCheck, error) {
@@ -292,13 +308,22 @@ func TestUnixSocketIPC_PermissionsAndCLIRoundTrip(t *testing.T) {
 		t.Fatalf("unexpected fs request: %+v", fsMock.lastReq)
 	}
 
-	// auth-unlock reads token from stdin
+	// auth-unlock reads token from stdin for --project
 	out.Reset()
 	code, err = runCLIWithClient(ctx, []string{
 		"auth-unlock", "--socket", sockPath, "--project", "demo",
 	}, nil, strings.NewReader("ghp_secret123456\n"), &out, &errOut)
-	if err != nil || code != 0 || authMock.unlockedToken != "ghp_secret123456" {
-		t.Fatalf("auth-unlock failed: code=%d err=%v tok=%q", code, err, authMock.unlockedToken)
+	if err != nil || code != 0 || authMock.unlockedToken != "ghp_secret123456" || authMock.unlockedKind != contracts.SecretKindForge || authMock.unlockedKey != "12345678" {
+		t.Fatalf("auth-unlock --project failed: code=%d err=%v kind=%q key=%q tok=%q", code, err, authMock.unlockedKind, authMock.unlockedKey, authMock.unlockedToken)
+	}
+
+	// auth-unlock reads signing secret from stdin for --key --kind signing
+	out.Reset()
+	code, err = runCLIWithClient(ctx, []string{
+		"auth-unlock", "--socket", sockPath, "--key", "shared-sign", "--kind", "signing",
+	}, nil, strings.NewReader("SIGNING_KEY_MATERIAL\n"), &out, &errOut)
+	if err != nil || code != 0 || authMock.unlockedToken != "SIGNING_KEY_MATERIAL" || authMock.unlockedKind != contracts.SecretKindSigning || authMock.unlockedKey != "shared-sign" {
+		t.Fatalf("auth-unlock --key --kind signing failed: code=%d err=%v kind=%q key=%q tok=%q", code, err, authMock.unlockedKind, authMock.unlockedKey, authMock.unlockedToken)
 	}
 
 	// operator pause & quota set

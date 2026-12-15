@@ -64,17 +64,22 @@ Create `+"`.devcontainer/agent-devcontainer/agent.env`"+` with mode `+"`0600`"+`
 `+"```env"+`
 GIT_USER_NAME=Your Name
 GIT_USER_EMAIL=you@example.com
-FORGE_AUTH=ram
+FORGE_AUTH=token
+FORGE_SECRET_SOURCE=ram
+# FORGE_SECRET_KEY=shared-pat
 `+"```"+`
 
 Supported `+"`FORGE_AUTH`"+` modes:
-- `+"`ram`"+`: unlocks token in daemon RAM via `+"`pin-vault`"+` (recommended).
-- `+"`token`"+`: reads `+"`GH_TOKEN`"+` from `+"`agent.env`"+` (`+"`chmod 0600`"+`).
-- `+"`app`"+`: reads `+"`FORGE_APP_ID`"+`, `+"`FORGE_APP_INSTALLATION_ID`"+`, `+"`FORGE_APP_REPOS`"+`, and `+"`FORGE_APP_KEY_FILE`"+` (`+"`*.pem`"+` / `+"`*.key`"+` with `+"`chmod 0600`"+`).
+- `+"`token`"+`: uses a personal access token.
+- `+"`app`"+`: mints short-lived installation tokens from a GitHub App RSA private key (`+"`FORGE_APP_ID`"+`, `+"`FORGE_APP_INSTALLATION_ID`"+`, optional `+"`FORGE_APP_REPOS`"+`).
 
-### `+"`pin-vault`"+` Receiver Setup (`+"`FORGE_AUTH=ram`"+`)
+Supported `+"`FORGE_SECRET_SOURCE`"+` values (default `+"`ram`"+`):
+- `+"`ram`"+`: reads the token or GitHub App PEM from daemon RAM (`+"`FORGE_SECRET_KEY`"+` defaults to `+"`%s`"+`). Zero secret files stay on disk.
+- `+"`file`"+`: reads `+"`GH_TOKEN`"+` from `+"`agent.env`"+` (for `+"`token`"+`) or `+"`FORGE_APP_KEY_FILE`"+` (`+"`*.pem`"+` / `+"`*.key`"+`, mode `+"`0600`"+`, for `+"`app`"+`).
 
-Configure a receiver for this project (`+"`%s`"+` or `+"`%s`"+`):
+### `+"`pin-vault`"+` Receiver Setup (`+"`FORGE_SECRET_SOURCE=ram`"+`)
+
+Configure a receiver for this project (`+"`%s`"+` or `+"`%s`"+`) or a named key (`+"`--key <name>`"+`):
 
 - Local Docker:
   `+"`pin-vault add %s --receiver \"docker exec -i devcontainer-orchestrator devcontainer-orchestrator auth-unlock --project %s\"`"+`
@@ -83,12 +88,17 @@ Configure a receiver for this project (`+"`%s`"+` or `+"`%s`"+`):
 - Remote VPS:
   `+"`pin-vault add %s --receiver \"ssh -T user@<vps-ip> docker exec -i devcontainer-orchestrator devcontainer-orchestrator auth-unlock --project %s\"`"+`
 
-Unlock after host reboot by running `+"`pin-vault unlock`"+`.
+Unlock after host reboot with `+"`pin-vault unlock`"+`.
 
 ## 3. Verified Commit Signing
 
-On the first slot startup, the engine provisions an ed25519 SSH signing key at `+"`~/.ssh/container_signing`"+` and sets `+"`gpg.format=ssh`"+` and `+"`commit.gpgsign=true`"+`.
-Register the printed public key on your Git forge as a **Signing Key**:
+Configure SSH commit signing in `+"`agent.env`"+` with `+"`GIT_SIGNING_SOURCE`"+` (`+"`ram`"+`, `+"`file`"+`, or `+"`auto`"+`):
+- `+"`ram`"+`: reads an OpenSSH private key from daemon RAM (`+"`GIT_SIGNING_KEY`"+` defaults to `+"`%s`"+`). Unlock with `+"`devcontainer-orchestrator auth-unlock --key <name> --kind signing`"+`.
+- `+"`file`"+`: reads `+"`GIT_SIGNING_KEY_FILE`"+` (mode `+"`0600`"+`).
+- `+"`auto`"+` (default when neither `+"`GIT_SIGNING_KEY`"+` nor `+"`GIT_SIGNING_KEY_FILE`"+` is set): generates and reuses an ed25519 key per project.
+
+On slot startup, the engine provisions `+"`~/.ssh/container_signing`"+`, `+"`~/.ssh/allowed_signers`"+`, `+"`gpg.format=ssh`"+`, `+"`commit.gpgsign=true`"+`, and `+"`gpg.ssh.allowedSignersFile`"+`.
+Register the public key on your Git forge as a **Signing Key**:
 
 `+"`gh ssh-key add <pub-key-file> --type signing`"+`
 
@@ -106,7 +116,7 @@ Add cross-project cache volumes in `+"`devcontainer.json`"+` using standard `+"`
 
 Remove the `+"`*`"+` line from `+"`.devcontainer/agent-devcontainer/.gitignore`"+` to track `+"`devcontainer.json`"+`, `+"`README.md`"+`, and `+"`AGENTS.md`"+` in Git.
 The patterns `+"`*.env`"+`, `+"`*.pem`"+`, and `+"`*.key`"+` remain ignored permanently.
-`, projectLabel, projectKey, projectLabel, projectLabel, projectKey, projectLabel, projectLabel, projectLabel, projectKey, projectLabel, projectLabel)
+`, projectLabel, projectKey, projectLabel, projectKey, projectLabel, projectKey, projectLabel, projectLabel, projectLabel, projectKey, projectLabel, projectLabel, projectKey)
 }
 
 func agentsTemplate(projectKey, projectLabel string) string {

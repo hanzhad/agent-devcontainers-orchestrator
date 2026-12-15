@@ -69,14 +69,49 @@ const (
 	RepoModeRO RepoMode = "ro"
 )
 
-// AuthMode identifies how a project supplies forge credentials.
+// AuthMode identifies how a project authenticates to its Git forge.
 type AuthMode string
 
 const (
-	AuthModeRAM   AuthMode = "ram"
 	AuthModeToken AuthMode = "token"
 	AuthModeApp   AuthMode = "app"
 )
+
+// SecretSource identifies where a project's forge secret is stored.
+type SecretSource string
+
+const (
+	SecretSourceRAM  SecretSource = "ram"
+	SecretSourceFile SecretSource = "file"
+)
+
+// SigningSource identifies where a project's SSH commit signing key is sourced from.
+type SigningSource string
+
+const (
+	SigningSourceRAM  SigningSource = "ram"
+	SigningSourceFile SigningSource = "file"
+	SigningSourceAuto SigningSource = "auto"
+)
+
+// SecretKind identifies the category of a RAM-stored secret.
+type SecretKind string
+
+const (
+	SecretKindForge   SecretKind = "forge"
+	SecretKindSigning SecretKind = "signing"
+)
+
+// ProjectAuthConfig describes resolved per-project Git identity, forge auth, and commit signing settings.
+type ProjectAuthConfig struct {
+	GitUserName   string        `json:"git_user_name"`
+	GitUserEmail  string        `json:"git_user_email"`
+	AuthMode      AuthMode      `json:"auth_mode"`
+	SecretSource  SecretSource  `json:"secret_source"`
+	SecretKey     string        `json:"secret_key,omitempty"`
+	SigningSource SigningSource `json:"signing_source"`
+	SigningKey    string        `json:"signing_key,omitempty"`
+}
 
 // ProjectIdentity uniquely identifies a repository root and its collision-free sticky label.
 type ProjectIdentity struct {

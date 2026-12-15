@@ -422,22 +422,59 @@ func dispatchIPC(ctx context.Context, daemonCtx context.Context, h *DaemonHandle
 		if err := unmarshal(&in); err != nil {
 			return nil, err
 		}
-		if strings.TrimSpace(in.Project) == "" {
-			return nil, contracts.NewError(contracts.ErrInvalidArgument, "project is required for auth-unlock")
+		kind := contracts.SecretKind(strings.ToLower(strings.TrimSpace(string(in.Kind))))
+		if kind == "" {
+			kind = contracts.SecretKindForge
+		}
+		if kind != contracts.SecretKindForge && kind != contracts.SecretKindSigning {
+			return nil, contracts.NewError(contracts.ErrInvalidArgument, fmt.Sprintf("invalid kind %q (must be forge or signing)", in.Kind))
+		}
+		key := strings.TrimSpace(in.Key)
+		projectRef := strings.TrimSpace(in.Project)
+		if key == "" && projectRef == "" {
+			return nil, contracts.NewError(contracts.ErrInvalidArgument, "key or project is required for auth-unlock")
+		}
+		if key != "" && projectRef != "" {
+			return nil, contracts.NewError(contracts.ErrInvalidArgument, "specify either key or project for auth-unlock, not both")
 		}
 		if strings.TrimSpace(in.Token) == "" {
-			return nil, contracts.NewError(contracts.ErrInvalidArgument, "token on stdin cannot be empty")
+			return nil, contracts.NewError(contracts.ErrInvalidArgument, "secret on stdin cannot be empty")
 		}
-		id, err := resolveProjectIdentity(ctx, h.Project, in.Project)
-		if err != nil {
-			return nil, err
+
+		var projectKey, projectLabel string
+		resolvedKey := key
+		if projectRef != "" {
+			id, err := resolveProjectIdentity(ctx, h.Project, projectRef)
+			if err != nil {
+				return nil, err
+			}
+			projectKey = id.ProjectKey
+			projectLabel = id.ProjectLabel
+			resolvedKey = id.ProjectKey
+			if h.Auth != nil && id.CanonicalRoot != "" {
+				cfg, cfgErr := h.Auth.ResolveAuthConfig(ctx, id.CanonicalRoot, id.ProjectKey)
+				if cfgErr != nil {
+					if !contracts.IsCode(cfgErr, contracts.ErrIdentityMissing) {
+						return nil, cfgErr
+					}
+				} else if cfg != nil {
+					if kind == contracts.SecretKindSigning && cfg.SigningKey != "" {
+						resolvedKey = cfg.SigningKey
+					} else if kind == contracts.SecretKindForge && cfg.SecretKey != "" {
+						resolvedKey = cfg.SecretKey
+					}
+				}
+			}
 		}
-		if err := h.Auth.UnlockRAM(ctx, id.ProjectKey, in.Token); err != nil {
+
+		if err := h.Auth.UnlockRAM(ctx, kind, resolvedKey, in.Token); err != nil {
 			return nil, err
 		}
 		return &contracts.AuthUnlockResponse{
-			ProjectKey:   id.ProjectKey,
-			ProjectLabel: id.ProjectLabel,
+			Key:          resolvedKey,
+			Kind:         kind,
+			ProjectKey:   projectKey,
+			ProjectLabel: projectLabel,
 			UnlockedAt:   time.Now().UTC(),
 		}, nil
 
@@ -564,11 +601,31 @@ func runDoctorChecks(ctx context.Context, h *DaemonHandlers, req contracts.Docto
 		add("project_identity", "ok", fmt.Sprintf("%s (%s)", id.ProjectLabel, id.ProjectKey), "")
 
 		if h.Auth != nil {
-			name, email, mode, aErr := h.Auth.ValidateIdentity(ctx, id.CanonicalRoot)
+			cfg, aErr := h.Auth.ResolveAuthConfig(ctx, id.CanonicalRoot, id.ProjectKey)
 			if aErr != nil {
-				add("auth_identity", "fail", aErr.Error(), "Ensure .devcontainer/agent-devcontainer/agent.env has mode 0600 and sets GIT_USER_NAME, GIT_USER_EMAIL, and FORGE_AUTH.")
-			} else {
-				add("auth_identity", "ok", fmt.Sprintf("identity %s <%s>, FORGE_AUTH=%s", name, email, mode), "")
+				hint := "Ensure .devcontainer/agent-devcontainer/agent.env has mode 0600 and sets GIT_USER_NAME, GIT_USER_EMAIL, and FORGE_AUTH."
+				if ee, ok := contracts.AsEngineError(aErr); ok && ee.Hint != "" {
+					hint = ee.Hint
+				}
+				add("auth_identity", "fail", aErr.Error(), hint)
+			} else if cfg != nil {
+				ramUnlocked := cfg.SecretSource == contracts.SecretSourceRAM && h.Auth.IsRAMUnlocked(contracts.SecretKindForge, cfg.SecretKey)
+				signingUnlocked := cfg.SigningSource == contracts.SigningSourceRAM && h.Auth.IsRAMUnlocked(contracts.SecretKindSigning, cfg.SigningKey)
+				add(
+					"auth_identity",
+					"ok",
+					fmt.Sprintf(
+						"identity %s <%s>, auth_mode=%s, secret_source=%s, secret_key=%s, ram_unlocked=%v, signing_source=%s, signing_key=%s, signing_unlocked=%v",
+						cfg.GitUserName, cfg.GitUserEmail, cfg.AuthMode, cfg.SecretSource, cfg.SecretKey, ramUnlocked, cfg.SigningSource, cfg.SigningKey, signingUnlocked,
+					),
+					"",
+				)
+				if cfg.SecretSource == contracts.SecretSourceRAM && !ramUnlocked {
+					add("auth_ram", "warn", fmt.Sprintf("RAM forge secret %q is locked", cfg.SecretKey), "Run `devcontainer-orchestrator auth-unlock --key "+cfg.SecretKey+"`.")
+				}
+				if cfg.SigningSource == contracts.SigningSourceRAM && !signingUnlocked {
+					add("signing_ram", "warn", fmt.Sprintf("RAM signing key %q is locked", cfg.SigningKey), "Run `devcontainer-orchestrator auth-unlock --key "+cfg.SigningKey+" --kind signing`.")
+				}
 			}
 		}
 

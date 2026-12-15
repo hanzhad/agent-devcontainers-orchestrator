@@ -629,7 +629,7 @@ func (m *Manager) Acquire(ctx context.Context, req contracts.AcquireRequest) (*c
 	}
 
 	if !isInline && m.deps.Auth != nil && ctrID != "" {
-		if _, err := m.deps.Auth.ProvisionSigningKey(ctx, projectKey, ctrID, remoteUser); err != nil {
+		if _, err := m.deps.Auth.ProvisionSigningKey(ctx, repoRoot, projectKey, ctrID, remoteUser); err != nil {
 			return abortCreating(err)
 		}
 	}
@@ -1661,11 +1661,28 @@ func (m *Manager) ListProjects(ctx context.Context) ([]contracts.ProjectTelemetr
 	for _, pt := range byProj {
 		if m.deps.Auth != nil {
 			if pt.RepoRoot != "" {
-				if _, _, mode, err := m.deps.Auth.ValidateIdentity(ctx, pt.RepoRoot); err == nil {
-					pt.AuthMode = mode
+				if cfg, err := m.deps.Auth.ResolveAuthConfig(ctx, pt.RepoRoot, pt.ProjectKey); err == nil && cfg != nil {
+					pt.AuthMode = cfg.AuthMode
+					pt.SecretSource = cfg.SecretSource
+					pt.SecretKey = cfg.SecretKey
+					pt.SigningSource = cfg.SigningSource
+					pt.SigningKey = cfg.SigningKey
 				}
 			}
-			pt.RAMUnlocked = m.deps.Auth.IsRAMUnlocked(pt.ProjectKey)
+			forgeKey := pt.SecretKey
+			if forgeKey == "" {
+				forgeKey = pt.ProjectKey
+			}
+			if pt.SecretSource == "" || pt.SecretSource == contracts.SecretSourceRAM {
+				pt.RAMUnlocked = m.deps.Auth.IsRAMUnlocked(contracts.SecretKindForge, forgeKey)
+			}
+			signingKey := pt.SigningKey
+			if signingKey == "" {
+				signingKey = pt.ProjectKey
+			}
+			if pt.SigningSource == contracts.SigningSourceRAM {
+				pt.SigningUnlocked = m.deps.Auth.IsRAMUnlocked(contracts.SecretKindSigning, signingKey)
+			}
 		}
 		out = append(out, *pt)
 	}
@@ -2221,7 +2238,7 @@ func (m *Manager) recreateSlotDevcontainer(ctx context.Context, snap *contracts.
 		return "", err
 	}
 	if !snap.InlineConfig && m.deps.Auth != nil && newCID != "" && snap.ProjectKey != "" {
-		_, _ = m.deps.Auth.ProvisionSigningKey(ctx, snap.ProjectKey, newCID, remoteUser)
+		_, _ = m.deps.Auth.ProvisionSigningKey(ctx, snap.RepoRoot, snap.ProjectKey, newCID, remoteUser)
 	}
 	return newCID, nil
 }

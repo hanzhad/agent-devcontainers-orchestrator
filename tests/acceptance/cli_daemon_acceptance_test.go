@@ -638,7 +638,7 @@ func TestCLI_PoolCPULimitStartupTelemetryAndAcquireEnforcement(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(agentDir, "devcontainer.json"), []byte(`{"image":"node:24.11-alpine3.22","hostRequirements":{"cpus":6}}`), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(agentDir, "agent.env"), []byte("GIT_USER_NAME=Tester\nGIT_USER_EMAIL=tester@example.com\nFORGE_AUTH=ram\n"), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(agentDir, "agent.env"), []byte("GIT_USER_NAME=Tester\nGIT_USER_EMAIL=tester@example.com\nFORGE_AUTH=token\nFORGE_SECRET_SOURCE=ram\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 
@@ -667,4 +667,123 @@ func TestCLI_PoolCPULimitStartupTelemetryAndAcquireEnforcement(t *testing.T) {
 			t.Fatalf("release failed: %s", relErr)
 		}
 	})
+}
+
+func TestTwoAxisAuthUnlockStatusAndDoctor(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("acceptance test requires Unix domain sockets and POSIX shims")
+	}
+
+	root := repoRootDir(t)
+	orchestratorBin, _ := buildBinaries(t, root)
+	base := t.TempDir()
+	projectsRoot := filepath.Join(base, "projects")
+	stateDir := filepath.Join(base, "state")
+	volsDir := filepath.Join(base, "vols")
+	sockPath := filepath.Join(base, "run", "orchestrator.sock")
+	for _, d := range []string{projectsRoot, stateDir, volsDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	shimDir := setupShims(t, orchestratorBin, volsDir)
+	startDaemonProcess(t, orchestratorBin, projectsRoot, stateDir, sockPath, []string{
+		"PATH=" + shimDir + ":" + os.Getenv("PATH"),
+		"DOCKER_BIN=" + filepath.Join(shimDir, "docker"),
+	})
+
+	// Create a project via CLI so it is registered in STATE_DIR/labels.
+	out, stderr, code := runCLI(t, orchestratorBin, "", "project", "create", "twoaxis", "--socket", sockPath, "--json")
+	if code != 0 {
+		t.Fatalf("project create failed (code=%d): %s", code, stderr)
+	}
+	var created contracts.ProjectCreateResponse
+	if err := json.Unmarshal([]byte(out), &created); err != nil {
+		t.Fatalf("decode project create: %v (%s)", err, out)
+	}
+
+	envPath := filepath.Join(created.RepoRoot, ".devcontainer", "agent-devcontainer", "agent.env")
+
+	// 1. Legacy FORGE_AUTH=ram fails doctor with actionable hint.
+	if err := os.WriteFile(envPath, []byte("GIT_USER_NAME=Dev\nGIT_USER_EMAIL=dev@example.com\nFORGE_AUTH=ram\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod(envPath, 0o600)
+	docOut, _, _ := runCLI(t, orchestratorBin, "", "doctor", "--socket", sockPath, "--project", created.ProjectLabel, "--json")
+	if !strings.Contains(docOut, "Use FORGE_AUTH=token with FORGE_SECRET_SOURCE=ram (default)") {
+		t.Fatalf("expected legacy FORGE_AUTH=ram hint in doctor output, got: %s", docOut)
+	}
+
+	// 2. Named RAM forge key + named RAM signing key.
+	agentEnv := "GIT_USER_NAME=Dev\nGIT_USER_EMAIL=dev@example.com\nFORGE_AUTH=token\nFORGE_SECRET_SOURCE=ram\nFORGE_SECRET_KEY=shared-pat\nGIT_SIGNING_SOURCE=ram\nGIT_SIGNING_KEY=shared-sign\n"
+	if err := os.WriteFile(envPath, []byte(agentEnv), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod(envPath, 0o600)
+
+	// Status before unlock reports locked RAM forge and signing keys.
+	statusOut, stderr, code := runCLI(t, orchestratorBin, "", "status", "--socket", sockPath, "--project", created.ProjectLabel, "--json")
+	if code != 0 {
+		t.Fatalf("status failed (code=%d): %s", code, stderr)
+	}
+	var status contracts.PoolStatusV1
+	if err := json.Unmarshal([]byte(statusOut), &status); err != nil {
+		t.Fatalf("decode status: %v", err)
+	}
+	if len(status.Projects) != 1 {
+		t.Fatalf("expected 1 project, got %+v", status.Projects)
+	}
+	p := status.Projects[0]
+	if p.AuthMode != contracts.AuthModeToken || p.SecretSource != contracts.SecretSourceRAM || p.SecretKey != "shared-pat" || p.RAMUnlocked ||
+		p.SigningSource != contracts.SigningSourceRAM || p.SigningKey != "shared-sign" || p.SigningUnlocked {
+		t.Fatalf("unexpected locked project telemetry: %+v", p)
+	}
+
+	// Unlock forge secret via --project (must resolve FORGE_SECRET_KEY=shared-pat).
+	unlockOut, stderr, code := runCLI(t, orchestratorBin, "ghp_SharedPatToken12345\n", "auth-unlock", "--socket", sockPath, "--project", created.ProjectLabel, "--json")
+	if code != 0 {
+		t.Fatalf("auth-unlock --project failed (code=%d): %s", code, stderr)
+	}
+	var unlockResp contracts.AuthUnlockResponse
+	if err := json.Unmarshal([]byte(unlockOut), &unlockResp); err != nil {
+		t.Fatalf("decode auth-unlock response: %v", err)
+	}
+	if unlockResp.Key != "shared-pat" || unlockResp.Kind != contracts.SecretKindForge {
+		t.Fatalf("expected resolved key shared-pat / forge, got %+v", unlockResp)
+	}
+
+	// Unlock signing secret via --key --kind signing.
+	signUnlockOut, stderr, code := runCLI(t, orchestratorBin, "-----BEGIN OPENSSH PRIVATE KEY-----\ndummy\n-----END OPENSSH PRIVATE KEY-----\n", "auth-unlock", "--socket", sockPath, "--key", "shared-sign", "--kind", "signing", "--json")
+	if code != 0 {
+		t.Fatalf("auth-unlock --key --kind signing failed (code=%d): %s", code, stderr)
+	}
+	var signResp contracts.AuthUnlockResponse
+	if err := json.Unmarshal([]byte(signUnlockOut), &signResp); err != nil {
+		t.Fatalf("decode signing auth-unlock response: %v", err)
+	}
+	if signResp.Key != "shared-sign" || signResp.Kind != contracts.SecretKindSigning {
+		t.Fatalf("expected shared-sign / signing, got %+v", signResp)
+	}
+
+	// Status after unlock reports both unlocked.
+	statusOut, stderr, code = runCLI(t, orchestratorBin, "", "status", "--socket", sockPath, "--project", created.ProjectLabel, "--json")
+	if code != 0 {
+		t.Fatalf("status after unlock failed (code=%d): %s", code, stderr)
+	}
+	if err := json.Unmarshal([]byte(statusOut), &status); err != nil {
+		t.Fatalf("decode status after unlock: %v", err)
+	}
+	p = status.Projects[0]
+	if !p.RAMUnlocked || !p.SigningUnlocked {
+		t.Fatalf("expected ram_unlocked=true and signing_unlocked=true, got %+v", p)
+	}
+
+	// Doctor reports all 2-axis fields cleanly.
+	docOut, _, _ = runCLI(t, orchestratorBin, "", "doctor", "--socket", sockPath, "--project", created.ProjectLabel, "--json")
+	for _, want := range []string{"secret_source=ram", "secret_key=shared-pat", "ram_unlocked=true", "signing_source=ram", "signing_key=shared-sign", "signing_unlocked=true"} {
+		if !strings.Contains(docOut, want) {
+			t.Fatalf("expected %q in doctor output, got: %s", want, docOut)
+		}
+	}
 }

@@ -61,13 +61,14 @@ type DevcontainerRunner interface {
 	Down(ctx context.Context, slotID string, configPath string, removeVolumes bool) error
 }
 
-// AuthProvider manages project Git identity, RAM/token/app forge credentials, and SSH commit signing.
+// AuthProvider manages project Git identity, 2-axis forge credentials, and SSH commit signing.
 type AuthProvider interface {
 	ValidateIdentity(ctx context.Context, projectRoot string) (name string, email string, mode AuthMode, err error)
-	UnlockRAM(ctx context.Context, projectKey string, token string) error
-	IsRAMUnlocked(projectKey string) bool
+	ResolveAuthConfig(ctx context.Context, projectRoot string, projectKey string) (*ProjectAuthConfig, error)
+	UnlockRAM(ctx context.Context, kind SecretKind, key string, secret string) error
+	IsRAMUnlocked(kind SecretKind, key string) bool
 	MintGitToken(ctx context.Context, projectRoot string, projectKey string) (token string, err error)
-	ProvisionSigningKey(ctx context.Context, projectKey string, containerID string, remoteUser string) (pubKey string, err error)
+	ProvisionSigningKey(ctx context.Context, projectRoot string, projectKey string, containerID string, remoteUser string) (pubKey string, err error)
 	DoctorLive(ctx context.Context, projectRoot string, projectKey string) (*DoctorCheck, error)
 }
 

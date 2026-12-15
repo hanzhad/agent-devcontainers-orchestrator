@@ -59,8 +59,9 @@ type Manager struct {
 	dockerExec    CommandRunner
 	githubAPIBase string
 
-	mu        sync.RWMutex
-	ramTokens map[string]string
+	mu             sync.RWMutex
+	ramTokens      map[string]string
+	ramSigningKeys map[string]string
 
 	signingMu sync.Mutex
 }
@@ -87,12 +88,13 @@ func New(cfg Config) *Manager {
 	}
 
 	return &Manager{
-		stateDir:      cfg.StateDir,
-		runtimeDir:    runtimeDir,
-		httpClient:    client,
-		dockerExec:    runner,
-		githubAPIBase: apiBase,
-		ramTokens:     make(map[string]string),
+		stateDir:       cfg.StateDir,
+		runtimeDir:     runtimeDir,
+		httpClient:     client,
+		dockerExec:     runner,
+		githubAPIBase:  apiBase,
+		ramTokens:      make(map[string]string),
+		ramSigningKeys: make(map[string]string),
 	}
 }
 
@@ -113,18 +115,53 @@ func AgentEnvPath(projectRoot string) string {
 	return filepath.Join(projectRoot, ".devcontainer", "agent-devcontainer", "agent.env")
 }
 
-// ValidateIdentity reads agent.env, enforces mode 0600, verifies GIT_USER_NAME and GIT_USER_EMAIL,
-// and parses FORGE_AUTH=ram|token|app.
-func (m *Manager) ValidateIdentity(_ context.Context, projectRoot string) (string, string, contracts.AuthMode, error) {
+func isValidSecretKey(key string) bool {
+	return key != "" && key != "." && key != ".." && validKeySegmentRe.MatchString(key)
+}
+
+func normalizeSecretKind(kind contracts.SecretKind) (contracts.SecretKind, error) {
+	k := strings.ToLower(strings.TrimSpace(string(kind)))
+	if k == "" || k == string(contracts.SecretKindForge) {
+		return contracts.SecretKindForge, nil
+	}
+	if k == string(contracts.SecretKindSigning) {
+		return contracts.SecretKindSigning, nil
+	}
+	return "", contracts.NewError(contracts.ErrInvalidArgument, fmt.Sprintf("invalid secret kind %q (must be forge or signing)", kind))
+}
+
+func ramSubdirForKind(kind contracts.SecretKind) string {
+	if kind == contracts.SecretKindSigning {
+		return "ram-signing"
+	}
+	return "ram-tokens"
+}
+
+func ensureTrailingNewline(data []byte) []byte {
+	if len(data) == 0 || data[len(data)-1] == '\n' {
+		return data
+	}
+	out := make([]byte, len(data)+1)
+	copy(out, data)
+	out[len(data)] = '\n'
+	return out
+}
+
+// ResolveAuthConfig reads agent.env, enforces mode 0600, validates GIT_USER_NAME, GIT_USER_EMAIL,
+// 2-axis forge auth (FORGE_AUTH, FORGE_SECRET_SOURCE, FORGE_SECRET_KEY), and SSH commit signing settings.
+func (m *Manager) ResolveAuthConfig(_ context.Context, projectRoot string, projectKey string) (*contracts.ProjectAuthConfig, error) {
 	envMap, envPath, err := readValidatedAgentEnv(projectRoot)
 	if err != nil {
-		return "", "", "", err
+		return nil, err
 	}
+	return parseAuthConfig(envMap, envPath, projectKey)
+}
 
+func parseAuthConfig(envMap map[string]string, envPath string, projectKey string) (*contracts.ProjectAuthConfig, error) {
 	name := strings.TrimSpace(envMap["GIT_USER_NAME"])
 	email := strings.TrimSpace(envMap["GIT_USER_EMAIL"])
 	if name == "" || email == "" {
-		return "", "", "", contracts.NewError(
+		return nil, contracts.NewError(
 			contracts.ErrIdentityMissing,
 			"GIT_USER_NAME and GIT_USER_EMAIL must both be non-empty in agent.env",
 		).WithLocation(envPath, 0, "GIT_USER_NAME/GIT_USER_EMAIL").
@@ -134,120 +171,246 @@ func (m *Manager) ValidateIdentity(_ context.Context, projectRoot string) (strin
 	rawMode := strings.ToLower(strings.TrimSpace(envMap["FORGE_AUTH"]))
 	var mode contracts.AuthMode
 	switch rawMode {
-	case string(contracts.AuthModeRAM):
-		mode = contracts.AuthModeRAM
+	case "ram":
+		return nil, contracts.NewError(
+			contracts.ErrAuthFailed,
+			`legacy FORGE_AUTH=ram is no longer supported`,
+		).WithLocation(envPath, 0, "FORGE_AUTH").
+			WithHint("Use FORGE_AUTH=token with FORGE_SECRET_SOURCE=ram (default).")
 	case string(contracts.AuthModeToken):
 		mode = contracts.AuthModeToken
 	case string(contracts.AuthModeApp):
 		mode = contracts.AuthModeApp
 	default:
-		return "", "", "", contracts.NewError(
+		return nil, contracts.NewError(
 			contracts.ErrAuthFailed,
 			fmt.Sprintf("invalid or missing FORGE_AUTH=%q in agent.env", rawMode),
 		).WithLocation(envPath, 0, "FORGE_AUTH").
-			WithHint("Set FORGE_AUTH to ram, token, or app in agent.env.")
+			WithHint("Set FORGE_AUTH to token or app in agent.env.")
 	}
 
-	return name, email, mode, nil
+	rawSecretSource := strings.ToLower(strings.TrimSpace(envMap["FORGE_SECRET_SOURCE"]))
+	var secretSource contracts.SecretSource
+	switch rawSecretSource {
+	case "", string(contracts.SecretSourceRAM):
+		secretSource = contracts.SecretSourceRAM
+	case string(contracts.SecretSourceFile):
+		secretSource = contracts.SecretSourceFile
+	default:
+		return nil, contracts.NewError(
+			contracts.ErrAuthFailed,
+			fmt.Sprintf("invalid FORGE_SECRET_SOURCE=%q in agent.env", rawSecretSource),
+		).WithLocation(envPath, 0, "FORGE_SECRET_SOURCE").
+			WithHint("Set FORGE_SECRET_SOURCE to ram or file in agent.env.")
+	}
+
+	rawSecretKey := strings.TrimSpace(envMap["FORGE_SECRET_KEY"])
+	if rawSecretKey != "" && !isValidSecretKey(rawSecretKey) {
+		return nil, contracts.NewError(
+			contracts.ErrAuthFailed,
+			fmt.Sprintf("invalid FORGE_SECRET_KEY=%q in agent.env", rawSecretKey),
+		).WithLocation(envPath, 0, "FORGE_SECRET_KEY").
+			WithHint("FORGE_SECRET_KEY must match ^[a-zA-Z0-9._-]+$ without path traversal.")
+	}
+
+	resolvedSecretKey := ""
+	if secretSource == contracts.SecretSourceRAM {
+		if rawSecretKey != "" {
+			resolvedSecretKey = rawSecretKey
+		} else if trimmedPK := strings.TrimSpace(projectKey); trimmedPK != "" {
+			resolvedSecretKey = trimmedPK
+		}
+	}
+
+	rawSigningKey := strings.TrimSpace(envMap["GIT_SIGNING_KEY"])
+	if rawSigningKey != "" && !isValidSecretKey(rawSigningKey) {
+		return nil, contracts.NewError(
+			contracts.ErrAuthFailed,
+			fmt.Sprintf("invalid GIT_SIGNING_KEY=%q in agent.env", rawSigningKey),
+		).WithLocation(envPath, 0, "GIT_SIGNING_KEY").
+			WithHint("GIT_SIGNING_KEY must match ^[a-zA-Z0-9._-]+$ without path traversal.")
+	}
+	rawSigningKeyFile := strings.TrimSpace(envMap["GIT_SIGNING_KEY_FILE"])
+	rawSigningSource := strings.ToLower(strings.TrimSpace(envMap["GIT_SIGNING_SOURCE"]))
+	var signingSource contracts.SigningSource
+	switch rawSigningSource {
+	case "":
+		switch {
+		case rawSigningKey != "":
+			signingSource = contracts.SigningSourceRAM
+		case rawSigningKeyFile != "":
+			signingSource = contracts.SigningSourceFile
+		default:
+			signingSource = contracts.SigningSourceAuto
+		}
+	case string(contracts.SigningSourceRAM):
+		signingSource = contracts.SigningSourceRAM
+	case string(contracts.SigningSourceFile):
+		signingSource = contracts.SigningSourceFile
+	case string(contracts.SigningSourceAuto):
+		signingSource = contracts.SigningSourceAuto
+	default:
+		return nil, contracts.NewError(
+			contracts.ErrAuthFailed,
+			fmt.Sprintf("invalid GIT_SIGNING_SOURCE=%q in agent.env", rawSigningSource),
+		).WithLocation(envPath, 0, "GIT_SIGNING_SOURCE").
+			WithHint("Set GIT_SIGNING_SOURCE to ram, file, or auto in agent.env.")
+	}
+
+	resolvedSigningKey := ""
+	if signingSource == contracts.SigningSourceRAM {
+		if rawSigningKey != "" {
+			resolvedSigningKey = rawSigningKey
+		} else if trimmedPK := strings.TrimSpace(projectKey); trimmedPK != "" {
+			resolvedSigningKey = trimmedPK
+		}
+	}
+
+	return &contracts.ProjectAuthConfig{
+		GitUserName:   name,
+		GitUserEmail:  email,
+		AuthMode:      mode,
+		SecretSource:  secretSource,
+		SecretKey:     resolvedSecretKey,
+		SigningSource: signingSource,
+		SigningKey:    resolvedSigningKey,
+	}, nil
 }
 
-// UnlockRAM stores a project's RAM pin-vault token in memory and optional tmpfs (0600).
-func (m *Manager) UnlockRAM(_ context.Context, projectKey string, token string) error {
-	key := strings.TrimSpace(projectKey)
-	if key == "" || !validKeySegmentRe.MatchString(key) {
-		return contracts.NewError(contracts.ErrInvalidArgument, "invalid project_key for RAM unlock")
+// ValidateIdentity reads agent.env, enforces mode 0600, verifies GIT_USER_NAME and GIT_USER_EMAIL,
+// and validates FORGE_AUTH=token|app and optional secret/signing settings.
+func (m *Manager) ValidateIdentity(ctx context.Context, projectRoot string) (string, string, contracts.AuthMode, error) {
+	cfg, err := m.ResolveAuthConfig(ctx, projectRoot, "")
+	if err != nil {
+		return "", "", "", err
 	}
-	trimmedToken := strings.TrimSpace(token)
-	if trimmedToken == "" {
-		return contracts.NewError(contracts.ErrInvalidArgument, "RAM unlock token must be non-empty")
+	return cfg.GitUserName, cfg.GitUserEmail, cfg.AuthMode, nil
+}
+
+// UnlockRAM stores a RAM secret (forge token/PEM or SSH signing key) in memory and optional tmpfs (0600).
+func (m *Manager) UnlockRAM(_ context.Context, kind contracts.SecretKind, secretKey string, secret string) error {
+	normKind, err := normalizeSecretKind(kind)
+	if err != nil {
+		return err
+	}
+	key := strings.TrimSpace(secretKey)
+	if !isValidSecretKey(key) {
+		return contracts.NewError(contracts.ErrInvalidArgument, fmt.Sprintf("invalid secret key %q for RAM unlock", secretKey)).
+			WithHint("Key must match ^[a-zA-Z0-9._-]+$ without path traversal.")
+	}
+	trimmedSecret := strings.TrimSpace(secret)
+	if trimmedSecret == "" {
+		return contracts.NewError(contracts.ErrInvalidArgument, "RAM unlock secret must be non-empty")
 	}
 
 	m.mu.Lock()
-	m.ramTokens[key] = trimmedToken
+	if normKind == contracts.SecretKindSigning {
+		m.ramSigningKeys[key] = trimmedSecret
+	} else {
+		m.ramTokens[key] = trimmedSecret
+	}
 	m.mu.Unlock()
 
 	if m.runtimeDir != "" {
-		tokenDir := filepath.Join(m.runtimeDir, "ram-tokens")
-		if err := os.MkdirAll(tokenDir, 0o700); err == nil {
-			tokenFile := filepath.Join(tokenDir, key)
-			_ = writeSecretFileAtomic(tokenFile, []byte(trimmedToken), 0o600)
+		secretDir := filepath.Join(m.runtimeDir, ramSubdirForKind(normKind))
+		if err := os.MkdirAll(secretDir, 0o700); err == nil {
+			secretFile := filepath.Join(secretDir, key)
+			_ = writeSecretFileAtomic(secretFile, []byte(trimmedSecret), 0o600)
 		}
 	}
 	return nil
 }
 
-// IsRAMUnlocked reports whether a project has a RAM pin-vault token available.
-func (m *Manager) IsRAMUnlocked(projectKey string) bool {
-	key := strings.TrimSpace(projectKey)
-	if key == "" || !validKeySegmentRe.MatchString(key) {
-		return false
+func (m *Manager) loadRAMSecret(kind contracts.SecretKind, secretKey string) (string, bool) {
+	normKind, err := normalizeSecretKind(kind)
+	if err != nil {
+		return "", false
+	}
+	key := strings.TrimSpace(secretKey)
+	if !isValidSecretKey(key) {
+		return "", false
 	}
 
 	m.mu.RLock()
-	tok := m.ramTokens[key]
+	var val string
+	if normKind == contracts.SecretKindSigning {
+		val = m.ramSigningKeys[key]
+	} else {
+		val = m.ramTokens[key]
+	}
 	m.mu.RUnlock()
-	if tok != "" {
-		return true
+	if val != "" {
+		return val, true
 	}
 
 	if m.runtimeDir != "" {
-		tokenFile := filepath.Join(m.runtimeDir, "ram-tokens", key)
-		if info, err := os.Stat(tokenFile); err == nil && info.Mode().IsRegular() {
+		secretFile := filepath.Join(m.runtimeDir, ramSubdirForKind(normKind), key)
+		if info, err := os.Stat(secretFile); err == nil && info.Mode().IsRegular() {
 			if runtime.GOOS == "windows" || info.Mode().Perm() == 0o600 {
-				if raw, err := os.ReadFile(tokenFile); err == nil {
+				if raw, err := os.ReadFile(secretFile); err == nil {
 					if trimmed := strings.TrimSpace(string(raw)); trimmed != "" {
 						m.mu.Lock()
-						m.ramTokens[key] = trimmed
+						if normKind == contracts.SecretKindSigning {
+							m.ramSigningKeys[key] = trimmed
+						} else {
+							m.ramTokens[key] = trimmed
+						}
 						m.mu.Unlock()
-						return true
+						return trimmed, true
 					}
 				}
 			}
 		}
 	}
-	return false
+	return "", false
+}
+
+// IsRAMUnlocked reports whether a named RAM secret (forge or signing) is available.
+func (m *Manager) IsRAMUnlocked(kind contracts.SecretKind, secretKey string) bool {
+	_, ok := m.loadRAMSecret(kind, secretKey)
+	return ok
 }
 
 // MintGitToken returns a short-lived or project-scoped Git/Forge token strictly for engine operations.
 func (m *Manager) MintGitToken(ctx context.Context, projectRoot string, projectKey string) (string, error) {
-	_, _, mode, err := m.ValidateIdentity(ctx, projectRoot)
-	if err != nil {
-		return "", err
-	}
 	envMap, envPath, err := readValidatedAgentEnv(projectRoot)
 	if err != nil {
 		return "", err
 	}
+	cfg, err := parseAuthConfig(envMap, envPath, projectKey)
+	if err != nil {
+		return "", err
+	}
 
-	switch mode {
-	case contracts.AuthModeRAM:
-		if !m.IsRAMUnlocked(projectKey) {
-			return "", contracts.NewError(
-				contracts.ErrAuthLocked,
-				fmt.Sprintf("RAM credential for project %q is locked", projectKey),
-			).WithHint("Run `pin-vault unlock` or `devcontainer-orchestrator auth-unlock --project " + projectKey + "`.")
-		}
-		m.mu.RLock()
-		tok := m.ramTokens[strings.TrimSpace(projectKey)]
-		m.mu.RUnlock()
-		if tok == "" {
-			return "", contracts.NewError(contracts.ErrAuthLocked, "RAM credential is locked")
-		}
-		return tok, nil
-
+	switch cfg.AuthMode {
 	case contracts.AuthModeToken:
+		if cfg.SecretSource == contracts.SecretSourceRAM {
+			secretKey := cfg.SecretKey
+			if !isValidSecretKey(secretKey) {
+				return "", contracts.NewError(contracts.ErrInvalidArgument, "missing secret key for RAM forge token")
+			}
+			tok, ok := m.loadRAMSecret(contracts.SecretKindForge, secretKey)
+			if !ok {
+				return "", contracts.NewError(
+					contracts.ErrAuthLocked,
+					fmt.Sprintf("RAM forge secret %q is locked", secretKey),
+				).WithHint("Run `devcontainer-orchestrator auth-unlock --key " + secretKey + "` (or `pin-vault unlock`).")
+			}
+			return tok, nil
+		}
+
 		tok := strings.TrimSpace(envMap["GH_TOKEN"])
 		if tok == "" {
 			return "", contracts.NewError(
 				contracts.ErrAuthFailed,
 				"GH_TOKEN is missing or empty in agent.env",
 			).WithLocation(envPath, 0, "GH_TOKEN").
-				WithHint("Set GH_TOKEN in agent.env or switch to FORGE_AUTH=ram.")
+				WithHint("Set GH_TOKEN in agent.env or switch to FORGE_SECRET_SOURCE=ram.")
 		}
 		return tok, nil
 
 	case contracts.AuthModeApp:
-		jwtToken, instID, repos, err := buildAppJWTFromEnv(projectRoot, envMap, envPath)
+		jwtToken, instID, repos, err := m.buildAppJWT(projectRoot, envMap, envPath, cfg)
 		if err != nil {
 			return "", err
 		}
@@ -258,61 +421,154 @@ func (m *Manager) MintGitToken(ctx context.Context, projectRoot string, projectK
 		return tok, nil
 
 	default:
-		return "", contracts.NewError(contracts.ErrAuthFailed, fmt.Sprintf("unsupported auth mode %q", mode))
+		return "", contracts.NewError(contracts.ErrAuthFailed, fmt.Sprintf("unsupported auth mode %q", cfg.AuthMode))
 	}
 }
 
-// ProvisionSigningKey generates or loads an ed25519 SSH signing key in STATE_DIR/signing/<project_key>/
-// and streams it via docker exec -i into /home/<remoteUser>/.ssh/container_signing without mounting STATE_DIR.
-func (m *Manager) ProvisionSigningKey(ctx context.Context, projectKey string, containerID string, remoteUser string) (string, error) {
-	key := strings.TrimSpace(projectKey)
-	if key == "" || !validKeySegmentRe.MatchString(key) {
-		return "", contracts.NewError(contracts.ErrInvalidArgument, "invalid project_key for signing key")
-	}
-	if strings.TrimSpace(m.stateDir) == "" {
-		return "", contracts.NewError(contracts.ErrInvalidArgument, "StateDir is required to store signing keys")
-	}
+// ProvisionSigningKey resolves the project's SSH commit signing key (ram, file, or auto),
+// derives its public key, streams private/public keys and allowed_signers into the container via
+// docker exec -i, and configures gpg.ssh.allowedSignersFile.
+func (m *Manager) ProvisionSigningKey(ctx context.Context, projectRoot string, projectKey string, containerID string, remoteUser string) (string, error) {
+	signingSource := contracts.SigningSourceAuto
+	signingKey := strings.TrimSpace(projectKey)
+	signingKeyFile := ""
+	userEmail := ""
+	envPath := ""
 
-	m.signingMu.Lock()
-	defer m.signingMu.Unlock()
-
-	signingDir := filepath.Join(m.stateDir, "signing", key)
-	if err := os.MkdirAll(signingDir, 0o700); err != nil {
-		return "", contracts.WrapError(contracts.ErrInternal, "create signing directory", err)
+	if strings.TrimSpace(projectRoot) != "" {
+		envMap, p, err := readValidatedAgentEnv(projectRoot)
+		if err != nil {
+			return "", err
+		}
+		envPath = p
+		cfg, err := parseAuthConfig(envMap, envPath, projectKey)
+		if err != nil {
+			return "", err
+		}
+		signingSource = cfg.SigningSource
+		signingKey = cfg.SigningKey
+		signingKeyFile = strings.TrimSpace(envMap["GIT_SIGNING_KEY_FILE"])
+		userEmail = cfg.GitUserEmail
 	}
-	privPath := filepath.Join(signingDir, "container_signing")
-	pubPath := privPath + ".pub"
 
 	var privBytes []byte
 	var pubStr string
 
-	privInfo, privErr := os.Stat(privPath)
-	pubRaw, pubErr := os.ReadFile(pubPath)
-	if privErr == nil && pubErr == nil && len(bytes.TrimSpace(pubRaw)) > 0 {
-		if runtime.GOOS != "windows" && privInfo.Mode().Perm() != 0o600 {
+	switch signingSource {
+	case contracts.SigningSourceRAM:
+		if !isValidSecretKey(signingKey) {
+			return "", contracts.NewError(contracts.ErrInvalidArgument, "invalid signing key name for RAM signing")
+		}
+		raw, ok := m.loadRAMSecret(contracts.SecretKindSigning, signingKey)
+		if !ok {
+			return "", contracts.NewError(
+				contracts.ErrAuthLocked,
+				fmt.Sprintf("RAM signing key %q is locked", signingKey),
+			).WithHint("Run `devcontainer-orchestrator auth-unlock --key " + signingKey + " --kind signing` (or `pin-vault unlock`).")
+		}
+		privBytes = ensureTrailingNewline([]byte(raw))
+		var err error
+		pubStr, err = deriveSSHPublicKey(privBytes)
+		if err != nil {
+			return "", contracts.WrapError(contracts.ErrAuthFailed, "derive public key from RAM signing key", err)
+		}
+
+	case contracts.SigningSourceFile:
+		if signingKeyFile == "" {
 			return "", contracts.NewError(
 				contracts.ErrAuthFailed,
-				fmt.Sprintf("signing private key %s has unsafe mode %#o (must be 0600)", privPath, privInfo.Mode().Perm()),
-			).WithLocation(privPath, 0, "permissions").WithHint("Run `chmod 0600 " + privPath + "`.")
+				"GIT_SIGNING_KEY_FILE is required for GIT_SIGNING_SOURCE=file",
+			).WithLocation(envPath, 0, "GIT_SIGNING_KEY_FILE").
+				WithHint("Set GIT_SIGNING_KEY_FILE in agent.env (chmod 0600).")
 		}
-		var err error
-		privBytes, err = os.ReadFile(privPath)
+		resolvedKey := resolveProjectSecretPath(projectRoot, signingKeyFile)
+		info, err := os.Stat(resolvedKey)
 		if err != nil {
-			return "", contracts.WrapError(contracts.ErrInternal, "read signing private key", err)
+			return "", contracts.WrapError(contracts.ErrAuthFailed, "stat GIT_SIGNING_KEY_FILE", err).
+				WithLocation(resolvedKey, 0, "GIT_SIGNING_KEY_FILE")
 		}
-		pubStr = string(pubRaw)
-	} else {
-		var err error
-		privBytes, pubStr, err = generateEd25519Keypair("agent-devcontainer-" + key)
+		if !info.Mode().IsRegular() {
+			return "", contracts.NewError(contracts.ErrAuthFailed, "GIT_SIGNING_KEY_FILE must be a regular file").
+				WithLocation(resolvedKey, 0, "GIT_SIGNING_KEY_FILE")
+		}
+		if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+			return "", contracts.NewError(
+				contracts.ErrAuthFailed,
+				fmt.Sprintf("GIT_SIGNING_KEY_FILE %s has mode %#o; mode 0600 is required", resolvedKey, info.Mode().Perm()),
+			).WithLocation(resolvedKey, 0, "permissions").
+				WithHint("Run `chmod 0600 " + resolvedKey + "`.")
+		}
+		raw, err := os.ReadFile(resolvedKey)
 		if err != nil {
-			return "", contracts.WrapError(contracts.ErrInternal, "generate ed25519 signing key", err)
+			return "", contracts.WrapError(contracts.ErrAuthFailed, "read GIT_SIGNING_KEY_FILE", err).
+				WithLocation(resolvedKey, 0, "GIT_SIGNING_KEY_FILE")
 		}
-		if err := writeSecretFileAtomic(privPath, privBytes, 0o600); err != nil {
-			return "", contracts.WrapError(contracts.ErrInternal, "persist signing private key", err)
+		if len(bytes.TrimSpace(raw)) == 0 {
+			return "", contracts.NewError(contracts.ErrAuthFailed, "GIT_SIGNING_KEY_FILE is empty").
+				WithLocation(resolvedKey, 0, "GIT_SIGNING_KEY_FILE")
 		}
-		if err := writeSecretFileAtomic(pubPath, []byte(pubStr), 0o644); err != nil {
-			return "", contracts.WrapError(contracts.ErrInternal, "persist signing public key", err)
+		privBytes = ensureTrailingNewline(raw)
+		pubStr, err = deriveSSHPublicKey(privBytes)
+		if err != nil {
+			return "", contracts.WrapError(contracts.ErrAuthFailed, "derive public key from GIT_SIGNING_KEY_FILE", err).
+				WithLocation(resolvedKey, 0, "GIT_SIGNING_KEY_FILE")
 		}
+
+	case contracts.SigningSourceAuto:
+		key := strings.TrimSpace(projectKey)
+		if !isValidSecretKey(key) {
+			return "", contracts.NewError(contracts.ErrInvalidArgument, "invalid project_key for signing key")
+		}
+		if strings.TrimSpace(m.stateDir) == "" {
+			return "", contracts.NewError(contracts.ErrInvalidArgument, "StateDir is required to store signing keys")
+		}
+
+		m.signingMu.Lock()
+		signingDir := filepath.Join(m.stateDir, "signing", key)
+		if err := os.MkdirAll(signingDir, 0o700); err != nil {
+			m.signingMu.Unlock()
+			return "", contracts.WrapError(contracts.ErrInternal, "create signing directory", err)
+		}
+		privPath := filepath.Join(signingDir, "container_signing")
+		pubPath := privPath + ".pub"
+
+		privInfo, privErr := os.Stat(privPath)
+		pubRaw, pubErr := os.ReadFile(pubPath)
+		if privErr == nil && pubErr == nil && len(bytes.TrimSpace(pubRaw)) > 0 {
+			if runtime.GOOS != "windows" && privInfo.Mode().Perm() != 0o600 {
+				m.signingMu.Unlock()
+				return "", contracts.NewError(
+					contracts.ErrAuthFailed,
+					fmt.Sprintf("signing private key %s has unsafe mode %#o (must be 0600)", privPath, privInfo.Mode().Perm()),
+				).WithLocation(privPath, 0, "permissions").WithHint("Run `chmod 0600 " + privPath + "`.")
+			}
+			var err error
+			privBytes, err = os.ReadFile(privPath)
+			if err != nil {
+				m.signingMu.Unlock()
+				return "", contracts.WrapError(contracts.ErrInternal, "read signing private key", err)
+			}
+			pubStr = string(pubRaw)
+		} else {
+			var err error
+			privBytes, pubStr, err = generateEd25519Keypair("agent-devcontainer-" + key)
+			if err != nil {
+				m.signingMu.Unlock()
+				return "", contracts.WrapError(contracts.ErrInternal, "generate ed25519 signing key", err)
+			}
+			if err := writeSecretFileAtomic(privPath, privBytes, 0o600); err != nil {
+				m.signingMu.Unlock()
+				return "", contracts.WrapError(contracts.ErrInternal, "persist signing private key", err)
+			}
+			if err := writeSecretFileAtomic(pubPath, []byte(pubStr), 0o644); err != nil {
+				m.signingMu.Unlock()
+				return "", contracts.WrapError(contracts.ErrInternal, "persist signing public key", err)
+			}
+		}
+		m.signingMu.Unlock()
+
+	default:
+		return "", contracts.NewError(contracts.ErrAuthFailed, fmt.Sprintf("unsupported signing source %q", signingSource))
 	}
 
 	if strings.TrimSpace(containerID) != "" {
@@ -347,10 +603,27 @@ func (m *Manager) ProvisionSigningKey(ctx context.Context, projectKey string, co
 		}
 
 		pubCmd := fmt.Sprintf("cat > %s/container_signing.pub && chmod 644 %s/container_signing.pub%s", sshDir, sshDir, chownSuffix)
-		if _, stderr, err := m.dockerExec(ctx, []byte(pubStr), "docker", "exec", "-i", containerID, "sh", "-c", pubCmd); err != nil {
+		if _, stderr, err := m.dockerExec(ctx, ensureTrailingNewline([]byte(strings.TrimSpace(pubStr))), "docker", "exec", "-i", containerID, "sh", "-c", pubCmd); err != nil {
 			return "", contracts.WrapError(
 				contracts.ErrInternal,
 				fmt.Sprintf("stream signing public key into container (%s)", strings.TrimSpace(stderr)),
+				err,
+			)
+		}
+
+		allowedPrincipal := strings.TrimSpace(userEmail)
+		if allowedPrincipal == "" {
+			allowedPrincipal = "*"
+		}
+		allowedSignersLine := fmt.Sprintf("%s %s\n", allowedPrincipal, strings.TrimSpace(pubStr))
+		allowedCmd := fmt.Sprintf(
+			"cat > %s/allowed_signers && chmod 644 %s/allowed_signers%s && { ! command -v git >/dev/null 2>&1 || git config --system gpg.ssh.allowedSignersFile %s/allowed_signers || git config --global gpg.ssh.allowedSignersFile %s/allowed_signers; }",
+			sshDir, sshDir, chownSuffix, sshDir, sshDir,
+		)
+		if _, stderr, err := m.dockerExec(ctx, []byte(allowedSignersLine), "docker", "exec", "-i", containerID, "sh", "-c", allowedCmd); err != nil {
+			return "", contracts.WrapError(
+				contracts.ErrInternal,
+				fmt.Sprintf("configure allowed_signers in container (%s)", strings.TrimSpace(stderr)),
 				err,
 			)
 		}
@@ -362,24 +635,32 @@ func (m *Manager) ProvisionSigningKey(ctx context.Context, projectKey string, co
 // DoctorLive validates the project's live GitHub credential against /user or /app
 // and redacts all token material from error messages.
 func (m *Manager) DoctorLive(ctx context.Context, projectRoot string, projectKey string) (*contracts.DoctorCheck, error) {
-	_, _, mode, err := m.ValidateIdentity(ctx, projectRoot)
+	cfg, err := m.ResolveAuthConfig(ctx, projectRoot, projectKey)
 	if err != nil {
+		hint := "Fix .devcontainer/agent-devcontainer/agent.env identity and permissions (0600)."
+		if ee, ok := contracts.AsEngineError(err); ok && ee.Hint != "" {
+			hint = ee.Hint
+		}
 		return &contracts.DoctorCheck{
 			Name:    "auth_live",
 			Status:  "fail",
 			Message: RedactSecrets(err.Error()),
-			Hint:    "Fix .devcontainer/agent-devcontainer/agent.env identity and permissions (0600).",
+			Hint:    hint,
 		}, err
 	}
 
 	tok, err := m.MintGitToken(ctx, projectRoot, projectKey)
 	if err != nil {
+		hint := "Ensure credentials are unlocked or configured correctly."
+		if ee, ok := contracts.AsEngineError(err); ok && ee.Hint != "" {
+			hint = ee.Hint
+		}
 		return &contracts.DoctorCheck{
 			Name:    "auth_live",
 			Status:  "fail",
 			Message: RedactSecrets(err.Error()),
-			Hint:    "Ensure credentials are unlocked or configured correctly.",
-		}, contracts.WrapError(extractCode(err, contracts.ErrAuthFailed), RedactSecrets(err.Error()), nil)
+			Hint:    hint,
+		}, contracts.WrapError(extractCode(err, contracts.ErrAuthFailed), RedactSecrets(err.Error()), nil).WithHint(hint)
 	}
 
 	var checkURL string
@@ -387,7 +668,7 @@ func (m *Manager) DoctorLive(ctx context.Context, projectRoot string, projectKey
 	var secretsToRedact []string
 	secretsToRedact = append(secretsToRedact, tok)
 
-	if mode == contracts.AuthModeApp {
+	if cfg.AuthMode == contracts.AuthModeApp {
 		envMap, envPath, envErr := readValidatedAgentEnv(projectRoot)
 		if envErr != nil {
 			return &contracts.DoctorCheck{
@@ -396,7 +677,7 @@ func (m *Manager) DoctorLive(ctx context.Context, projectRoot string, projectKey
 				Message: RedactSecrets(envErr.Error()),
 			}, envErr
 		}
-		jwtToken, _, _, jwtErr := buildAppJWTFromEnv(projectRoot, envMap, envPath)
+		jwtToken, _, _, jwtErr := m.buildAppJWT(projectRoot, envMap, envPath, cfg)
 		if jwtErr != nil {
 			return &contracts.DoctorCheck{
 				Name:    "auth_live",
@@ -450,7 +731,7 @@ func (m *Manager) DoctorLive(ctx context.Context, projectRoot string, projectKey
 	return &contracts.DoctorCheck{
 		Name:    "auth_live",
 		Status:  "pass",
-		Message: fmt.Sprintf("GitHub %s credential check succeeded (%s)", mode, checkURL),
+		Message: fmt.Sprintf("GitHub %s (%s) credential check succeeded (%s)", cfg.AuthMode, cfg.SecretSource, checkURL),
 	}, nil
 }
 
@@ -525,10 +806,9 @@ func parseDotEnv(raw []byte) map[string]string {
 	return out
 }
 
-func buildAppJWTFromEnv(projectRoot string, envMap map[string]string, envPath string) (jwtToken string, installationID string, repos []string, err error) {
+func (m *Manager) buildAppJWT(projectRoot string, envMap map[string]string, envPath string, cfg *contracts.ProjectAuthConfig) (jwtToken string, installationID string, repos []string, err error) {
 	appID := strings.TrimSpace(envMap["FORGE_APP_ID"])
 	installationID = strings.TrimSpace(envMap["FORGE_APP_INSTALLATION_ID"])
-	keyFile := strings.TrimSpace(envMap["FORGE_APP_KEY_FILE"])
 	rawRepos := strings.TrimSpace(envMap["FORGE_APP_REPOS"])
 
 	if appID == "" {
@@ -537,41 +817,68 @@ func buildAppJWTFromEnv(projectRoot string, envMap map[string]string, envPath st
 	if installationID == "" {
 		return "", "", nil, contracts.NewError(contracts.ErrAuthFailed, "FORGE_APP_INSTALLATION_ID is required for FORGE_AUTH=app").WithLocation(envPath, 0, "FORGE_APP_INSTALLATION_ID")
 	}
-	if keyFile == "" {
-		return "", "", nil, contracts.NewError(contracts.ErrAuthFailed, "FORGE_APP_KEY_FILE is required for FORGE_AUTH=app").WithLocation(envPath, 0, "FORGE_APP_KEY_FILE")
+
+	var pemRaw []byte
+	keyLocation := envPath
+	keyField := "FORGE_SECRET_KEY"
+
+	if cfg.SecretSource == contracts.SecretSourceRAM {
+		secretKey := cfg.SecretKey
+		if !isValidSecretKey(secretKey) {
+			return "", "", nil, contracts.NewError(contracts.ErrInvalidArgument, "missing secret key for RAM GitHub App private key")
+		}
+		raw, ok := m.loadRAMSecret(contracts.SecretKindForge, secretKey)
+		if !ok {
+			return "", "", nil, contracts.NewError(
+				contracts.ErrAuthLocked,
+				fmt.Sprintf("RAM GitHub App key %q is locked", secretKey),
+			).WithHint("Run `devcontainer-orchestrator auth-unlock --key " + secretKey + "` (or `pin-vault unlock`).")
+		}
+		pemRaw = []byte(raw)
+	} else {
+		keyFile := strings.TrimSpace(envMap["FORGE_APP_KEY_FILE"])
+		keyField = "FORGE_APP_KEY_FILE"
+		if keyFile == "" {
+			return "", "", nil, contracts.NewError(contracts.ErrAuthFailed, "FORGE_APP_KEY_FILE is required for FORGE_AUTH=app with FORGE_SECRET_SOURCE=file").
+				WithLocation(envPath, 0, "FORGE_APP_KEY_FILE").
+				WithHint("Set FORGE_APP_KEY_FILE in agent.env (chmod 0600) or switch to FORGE_SECRET_SOURCE=ram.")
+		}
+
+		resolvedKey := resolveProjectSecretPath(projectRoot, keyFile)
+		keyLocation = resolvedKey
+		lowerExt := strings.ToLower(filepath.Ext(resolvedKey))
+		if lowerExt != ".pem" && lowerExt != ".key" {
+			return "", "", nil, contracts.NewError(
+				contracts.ErrAuthFailed,
+				fmt.Sprintf("FORGE_APP_KEY_FILE %q must have .pem or .key extension", keyFile),
+			).WithLocation(resolvedKey, 0, "FORGE_APP_KEY_FILE")
+		}
+
+		info, statErr := os.Stat(resolvedKey)
+		if statErr != nil {
+			return "", "", nil, contracts.WrapError(contracts.ErrAuthFailed, "stat FORGE_APP_KEY_FILE", statErr).WithLocation(resolvedKey, 0, "FORGE_APP_KEY_FILE")
+		}
+		if !info.Mode().IsRegular() {
+			return "", "", nil, contracts.NewError(contracts.ErrAuthFailed, "FORGE_APP_KEY_FILE must be a regular file").WithLocation(resolvedKey, 0, "FORGE_APP_KEY_FILE")
+		}
+		if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+			return "", "", nil, contracts.NewError(
+				contracts.ErrAuthFailed,
+				fmt.Sprintf("FORGE_APP_KEY_FILE %s has mode %#o; mode 0600 is required", resolvedKey, info.Mode().Perm()),
+			).WithLocation(resolvedKey, 0, "permissions").
+				WithHint("Run `chmod 0600 " + resolvedKey + "`.")
+		}
+
+		var readErr error
+		pemRaw, readErr = os.ReadFile(resolvedKey)
+		if readErr != nil {
+			return "", "", nil, contracts.WrapError(contracts.ErrAuthFailed, "read FORGE_APP_KEY_FILE", readErr).WithLocation(resolvedKey, 0, "FORGE_APP_KEY_FILE")
+		}
 	}
 
-	resolvedKey := resolveAppKeyPath(projectRoot, keyFile)
-	lowerExt := strings.ToLower(filepath.Ext(resolvedKey))
-	if lowerExt != ".pem" && lowerExt != ".key" {
-		return "", "", nil, contracts.NewError(
-			contracts.ErrAuthFailed,
-			fmt.Sprintf("FORGE_APP_KEY_FILE %q must have .pem or .key extension", keyFile),
-		).WithLocation(resolvedKey, 0, "FORGE_APP_KEY_FILE")
-	}
-
-	info, err := os.Stat(resolvedKey)
-	if err != nil {
-		return "", "", nil, contracts.WrapError(contracts.ErrAuthFailed, "stat FORGE_APP_KEY_FILE", err).WithLocation(resolvedKey, 0, "FORGE_APP_KEY_FILE")
-	}
-	if !info.Mode().IsRegular() {
-		return "", "", nil, contracts.NewError(contracts.ErrAuthFailed, "FORGE_APP_KEY_FILE must be a regular file").WithLocation(resolvedKey, 0, "FORGE_APP_KEY_FILE")
-	}
-	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
-		return "", "", nil, contracts.NewError(
-			contracts.ErrAuthFailed,
-			fmt.Sprintf("FORGE_APP_KEY_FILE %s has mode %#o; mode 0600 is required", resolvedKey, info.Mode().Perm()),
-		).WithLocation(resolvedKey, 0, "permissions").
-			WithHint("Run `chmod 0600 " + resolvedKey + "`.")
-	}
-
-	pemRaw, err := os.ReadFile(resolvedKey)
-	if err != nil {
-		return "", "", nil, contracts.WrapError(contracts.ErrAuthFailed, "read FORGE_APP_KEY_FILE", err).WithLocation(resolvedKey, 0, "FORGE_APP_KEY_FILE")
-	}
 	rsaKey, err := parseRSAPrivateKey(pemRaw)
 	if err != nil {
-		return "", "", nil, contracts.WrapError(contracts.ErrAuthFailed, "parse GitHub App RSA private key", err).WithLocation(resolvedKey, 0, "FORGE_APP_KEY_FILE")
+		return "", "", nil, contracts.WrapError(contracts.ErrAuthFailed, "parse GitHub App RSA private key", err).WithLocation(keyLocation, 0, keyField)
 	}
 
 	jwtToken, err = signRS256JWT(appID, rsaKey, time.Now().UTC())
@@ -595,7 +902,7 @@ func buildAppJWTFromEnv(projectRoot string, envMap map[string]string, envPath st
 	return jwtToken, installationID, repos, nil
 }
 
-func resolveAppKeyPath(projectRoot, keyFile string) string {
+func resolveProjectSecretPath(projectRoot, keyFile string) string {
 	if filepath.IsAbs(keyFile) {
 		return keyFile
 	}

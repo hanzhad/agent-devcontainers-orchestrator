@@ -97,27 +97,49 @@ func runCLIWithClient(ctx context.Context, args []string, client contracts.Engin
 func cliAuthUnlock(ctx context.Context, args []string, getClient func(string) contracts.EngineClient, stdin io.Reader, stdout io.Writer) (int, error) {
 	fsFlags := newFlagSet("auth-unlock")
 	socket := fsFlags.String("socket", defaultSocket(), "daemon socket path")
+	key := fsFlags.String("key", "", "named RAM secret key")
 	project := fsFlags.String("project", "", "project key, label, or path")
+	kindFlag := fsFlags.String("kind", string(contracts.SecretKindForge), "secret kind (forge or signing)")
 	jsonOut := fsFlags.Bool("json", false, "output JSON")
-	if helped, err := parseFlexibleFlags(fsFlags, args, map[string]bool{"socket": true, "project": true}, stdout, "Usage: devcontainer-orchestrator auth-unlock --project <key|label|path> [flags]"); err != nil {
+	if helped, err := parseFlexibleFlags(
+		fsFlags,
+		args,
+		map[string]bool{"socket": true, "key": true, "project": true, "kind": true},
+		stdout,
+		"Usage: devcontainer-orchestrator auth-unlock (--key <name> | --project <key|label|path>) [--kind forge|signing] [flags]",
+	); err != nil {
 		return 1, err
 	} else if helped {
 		return 0, nil
 	}
-	if strings.TrimSpace(*project) == "" {
-		return 1, contracts.NewError(contracts.ErrInvalidArgument, "--project is required")
+	trimmedKey := strings.TrimSpace(*key)
+	trimmedProject := strings.TrimSpace(*project)
+	if trimmedKey == "" && trimmedProject == "" {
+		return 1, contracts.NewError(contracts.ErrInvalidArgument, "--key or --project is required")
+	}
+	if trimmedKey != "" && trimmedProject != "" {
+		return 1, contracts.NewError(contracts.ErrInvalidArgument, "specify either --key or --project, not both")
+	}
+	kind := contracts.SecretKind(strings.ToLower(strings.TrimSpace(*kindFlag)))
+	if kind == "" {
+		kind = contracts.SecretKindForge
+	}
+	if kind != contracts.SecretKindForge && kind != contracts.SecretKindSigning {
+		return 1, contracts.NewError(contracts.ErrInvalidArgument, fmt.Sprintf("invalid --kind %q (must be forge or signing)", *kindFlag))
 	}
 	raw, err := io.ReadAll(stdin)
 	if err != nil {
-		return 1, contracts.WrapError(contracts.ErrInvalidArgument, "read token from stdin", err)
+		return 1, contracts.WrapError(contracts.ErrInvalidArgument, "read secret from stdin", err)
 	}
 	token := strings.TrimRight(string(raw), "\r\n")
 	if strings.TrimSpace(token) == "" {
-		return 1, contracts.NewError(contracts.ErrInvalidArgument, "token on stdin cannot be empty")
+		return 1, contracts.NewError(contracts.ErrInvalidArgument, "secret on stdin cannot be empty")
 	}
 	var resp contracts.AuthUnlockResponse
 	if err := getClient(*socket).Call(ctx, contracts.MethodAuthUnlock, contracts.AuthUnlockRequest{
-		Project: *project,
+		Key:     trimmedKey,
+		Project: trimmedProject,
+		Kind:    kind,
 		Token:   token,
 	}, &resp); err != nil {
 		return 1, err
@@ -125,7 +147,11 @@ func cliAuthUnlock(ctx context.Context, args []string, getClient func(string) co
 	if *jsonOut {
 		return 0, writeJSON(stdout, resp)
 	}
-	_, _ = fmt.Fprintf(stdout, "Unlocked RAM credentials for %s (%s)\n", resp.ProjectLabel, resp.ProjectKey)
+	if resp.ProjectLabel != "" {
+		_, _ = fmt.Fprintf(stdout, "Unlocked RAM %s secret %s for %s (%s)\n", resp.Kind, resp.Key, resp.ProjectLabel, resp.ProjectKey)
+	} else {
+		_, _ = fmt.Fprintf(stdout, "Unlocked RAM %s secret %s\n", resp.Kind, resp.Key)
+	}
 	return 0, nil
 }
 

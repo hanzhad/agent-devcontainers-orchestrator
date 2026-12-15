@@ -22,7 +22,7 @@ Stock `@devcontainers/cli` starts one container per local folder and trusts the 
 - **Shared package caches:** Mounts named `type=volume` caches across projects and prunes stale files asynchronously via helper-container LRU.
 - **Zero-trust network sandbox:** Locks every slot into an `internal: true` network behind an SSRF-safe allowlist gateway and `127.0.0.1` ephemeral port proxy.
 - **Pre-CLI security validator:** Blocks host bind mounts, `initializeCommand`, `privileged: true`, host namespaces, and plaintext secrets before `@devcontainers/cli` runs.
-- **Scoped Git auth and signing:** Isolates `pin-vault` RAM tokens, `agent.env`, or GitHub App keys from `slot_exec` and provisions per-project SSH signing keys.
+- **Scoped Git auth and signing:** Isolates RAM or file-backed forge credentials (`FORGE_AUTH=token|app`, `FORGE_SECRET_SOURCE=ram|file`) from `slot_exec` and provisions per-project SSH signing keys (`GIT_SIGNING_SOURCE=ram|file|auto`) with `allowed_signers`.
 - **Built-in `stdio` MCP server:** Exposes self-documenting `--ro` and `--rw` tools (`agent-mcp`) over `docker exec -i` or `ssh -T` with zero open TCP ports, keeping `lease_token` inside `stdio` session memory rather than LLM schemas.
 - **Portable project references:** Accepts `owner/repo` identifiers, client host paths, sticky labels, 8-hex project keys, or `PROJECTS_ROOT` paths across CLI and `agent-mcp`.
 - **Neutral `v1` Operator JSON API:** Exposes `devcontainer-orchestrator operator` commands (`status`, `fs`, `acquire`, `resume`, `park`, `release`, `exec`, `pool`, `logs`, `pause`, `quota`, `cache`, `rescue`) for external workspace adapters and dashboards.

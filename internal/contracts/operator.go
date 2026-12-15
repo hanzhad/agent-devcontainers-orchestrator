@@ -76,13 +76,18 @@ type SlotTelemetryV1 struct {
 
 // ProjectTelemetryV1 summarizes a registered project known to the orchestrator.
 type ProjectTelemetryV1 struct {
-	ProjectKey   string   `json:"project_key"`
-	ProjectLabel string   `json:"project_label"`
-	RepoRoot     string   `json:"repo_root"`
-	AuthMode     AuthMode `json:"auth_mode,omitempty"`
-	RAMUnlocked  bool     `json:"ram_unlocked"`
-	ActiveSlots  int      `json:"active_slots"`
-	ParkedSlots  int      `json:"parked_slots"`
+	ProjectKey      string        `json:"project_key"`
+	ProjectLabel    string        `json:"project_label"`
+	RepoRoot        string        `json:"repo_root"`
+	AuthMode        AuthMode      `json:"auth_mode,omitempty"`
+	SecretSource    SecretSource  `json:"secret_source,omitempty"`
+	SecretKey       string        `json:"secret_key,omitempty"`
+	RAMUnlocked     bool          `json:"ram_unlocked"`
+	SigningSource   SigningSource `json:"signing_source,omitempty"`
+	SigningKey      string        `json:"signing_key,omitempty"`
+	SigningUnlocked bool          `json:"signing_unlocked"`
+	ActiveSlots     int           `json:"active_slots"`
+	ParkedSlots     int           `json:"parked_slots"`
 }
 
 // LogsResponseV1 returns container log output for a slot.

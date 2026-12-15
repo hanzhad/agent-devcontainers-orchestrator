@@ -612,16 +612,22 @@ func (m *Manager) RunSlowClean(ctx context.Context) (int, error) {
 			continue
 		}
 
-		// Check project auth mode strictly; never fall back to any global credential.
+		// Check project auth config strictly; never fall back to any global credential.
 		if meta.RepoRoot != "" {
-			_, _, mode, idErr := m.auth.ValidateIdentity(ctx, meta.RepoRoot)
+			cfg, idErr := m.auth.ResolveAuthConfig(ctx, meta.RepoRoot, meta.ProjectKey)
 			if idErr != nil {
 				continue
 			}
-			if mode == contracts.AuthModeRAM && !m.auth.IsRAMUnlocked(meta.ProjectKey) {
-				continue
+			if cfg.SecretSource == contracts.SecretSourceRAM {
+				secretKey := cfg.SecretKey
+				if secretKey == "" {
+					secretKey = meta.ProjectKey
+				}
+				if !m.auth.IsRAMUnlocked(contracts.SecretKindForge, secretKey) {
+					continue
+				}
 			}
-		} else if !m.auth.IsRAMUnlocked(meta.ProjectKey) {
+		} else if !m.auth.IsRAMUnlocked(contracts.SecretKindForge, meta.ProjectKey) {
 			continue
 		}
 

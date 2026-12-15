@@ -152,12 +152,11 @@ Both CLI commands and `agent-mcp` resolve `--project` / `project` inputs against
 
 ### 8.2 Credentials and Token Scoping
 
-- `.devcontainer/agent-devcontainer/agent.env` (required mode `0600`) defines `GIT_USER_NAME`, `GIT_USER_EMAIL`, and `FORGE_AUTH=ram|token|app`. Missing Git identity blocks container start and commits.
-- **`ram`:** `pin-vault unlock` pipes tokens to `devcontainer-orchestrator auth-unlock --project <key_or_label>` via `docker exec -i`, `wsl.exe -e docker exec -i`, or `ssh -T ... docker exec -i`; secrets remain in daemon RAM / tmpfs (`0600`).
-- **`token`:** Reads `GH_TOKEN` from `agent.env` (`0600`).
-- **`app`:** Reads `FORGE_APP_ID`, `FORGE_APP_INSTALLATION_ID`, `FORGE_APP_REPOS`, and `FORGE_APP_KEY_FILE` (`*.pem`/`*.key` mode `0600`) to mint short-lived installation tokens.
+- `.devcontainer/agent-devcontainer/agent.env` (required mode `0600`) defines `GIT_USER_NAME`, `GIT_USER_EMAIL`, `FORGE_AUTH=token|app`, optional `FORGE_SECRET_SOURCE=ram|file` (default `ram`), optional `FORGE_SECRET_KEY=<name>`, and optional `GIT_SIGNING_SOURCE=ram|file|auto` (`GIT_SIGNING_KEY` / `GIT_SIGNING_KEY_FILE`). Missing Git identity blocks container start and commits.
+- **`FORGE_SECRET_SOURCE=ram` (default):** `devcontainer-orchestrator auth-unlock (--key <name> | --project <id>) [--kind forge|signing]` reads secrets from stdin and stores them only in daemon RAM and `tmpfs` (`/run/devcontainer-orchestrator/ram-tokens/<secret_key>` or `ram-signing/<signing_key>`, mode `0600`). Both PATs (`FORGE_AUTH=token`) and GitHub App RSA PEMs (`FORGE_AUTH=app`) work with zero secret files on disk.
+- **`FORGE_SECRET_SOURCE=file`:** Reads `GH_TOKEN` from `agent.env` (`0600`) for `FORGE_AUTH=token`, or `FORGE_APP_KEY_FILE` (`*.pem`/`*.key`, mode `0600`) for `FORGE_AUTH=app`.
 - Forge tokens are injected strictly into explicit engine-mediated Git/forge operations for a single command and redacted from all logs. Tokens never enter untrusted `slot_exec` environments.
-- One ed25519 SSH signing key per project in `STATE_DIR/signing/<key>/container_signing` (`0600`) is streamed via `docker exec -i` into `/home/<remoteUser>/.ssh/container_signing` (`0600`) with `gpg.format=ssh` and `commit.gpgsign=true`.
+- Per-project SSH commit signing (`ram`, `file`, or `auto` in `STATE_DIR/signing/<key>/container_signing`) derives the public key, streams `container_signing` (`0600`), `container_signing.pub` (`0644`), and `allowed_signers` (`<GIT_USER_EMAIL> <pubkey>`) via `docker exec -i`, and sets `gpg.format=ssh`, `commit.gpgsign=true`, and `gpg.ssh.allowedSignersFile`.
 
 ---
 

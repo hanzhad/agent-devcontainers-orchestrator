@@ -109,11 +109,30 @@ func (m *mockCache) Telemetry(context.Context) (contracts.CacheTelemetryV1, erro
 }
 
 type mockAuth struct {
-	unlocked map[string]bool
+	unlocked        map[string]bool
+	signingUnlocked map[string]bool
+	cfg             *contracts.ProjectAuthConfig
 }
 
-func (m mockAuth) IsRAMUnlocked(projectKey string) bool {
-	return m.unlocked[projectKey]
+func (m mockAuth) ResolveAuthConfig(_ context.Context, _ string, projectKey string) (*contracts.ProjectAuthConfig, error) {
+	if m.cfg != nil {
+		return m.cfg, nil
+	}
+	return &contracts.ProjectAuthConfig{
+		GitUserName:   "Demo",
+		GitUserEmail:  "demo@example.com",
+		AuthMode:      contracts.AuthModeToken,
+		SecretSource:  contracts.SecretSourceRAM,
+		SecretKey:     projectKey,
+		SigningSource: contracts.SigningSourceAuto,
+	}, nil
+}
+
+func (m mockAuth) IsRAMUnlocked(kind contracts.SecretKind, key string) bool {
+	if kind == contracts.SecretKindSigning {
+		return m.signingUnlocked[key]
+	}
+	return m.unlocked[key]
 }
 
 type mockLogs struct{}
@@ -150,7 +169,7 @@ func TestOperatorService_PoolStatusAndControls(t *testing.T) {
 	if err := os.MkdirAll(agentDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(agentDir, "agent.env"), []byte("FORGE_AUTH=ram\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(agentDir, "agent.env"), []byte("GIT_USER_NAME=Demo\nGIT_USER_EMAIL=demo@example.com\nFORGE_AUTH=token\nFORGE_SECRET_SOURCE=ram\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -231,7 +250,7 @@ func TestOperatorService_PoolStatusAndControls(t *testing.T) {
 	if s0.LeaseAgeSec != 120 || s0.Branch != "feat/x" || s0.RAMCurrentBytes != 512<<20 || s0.ForwardPorts["3000"] != "127.0.0.1:42103" {
 		t.Fatalf("unexpected slot telemetry: %+v", s0)
 	}
-	if len(status.Projects) != 1 || !status.Projects[0].RAMUnlocked || status.Projects[0].AuthMode != contracts.AuthModeRAM || status.Projects[0].ActiveSlots != 1 {
+	if len(status.Projects) != 1 || !status.Projects[0].RAMUnlocked || status.Projects[0].AuthMode != contracts.AuthModeToken || status.Projects[0].SecretSource != contracts.SecretSourceRAM || status.Projects[0].SecretKey != "abcd1234" || status.Projects[0].SigningSource != contracts.SigningSourceAuto || status.Projects[0].ActiveSlots != 1 {
 		t.Fatalf("unexpected project telemetry: %+v", status.Projects)
 	}
 

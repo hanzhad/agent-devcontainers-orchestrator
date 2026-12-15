@@ -393,7 +393,7 @@ func TestHostOwnershipHelpersAndPermissions(t *testing.T) {
 		t.Fatalf("mkdirAllWithOwner failed: %v", err)
 	}
 	secretPath := filepath.Join(agentDir, "agent.env")
-	if err := os.WriteFile(secretPath, []byte("FORGE_AUTH=ram\n"), 0o600); err != nil {
+	if err := os.WriteFile(secretPath, []byte("FORGE_AUTH=token\nFORGE_SECRET_SOURCE=ram\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Chmod(secretPath, 0o600); err != nil {
@@ -464,7 +464,7 @@ func TestRootWritesMatchHostUIDGID(t *testing.T) {
 		t.Fatal(err)
 	}
 	secretPath := filepath.Join(existingRepo, ".devcontainer", "agent-devcontainer", "agent.env")
-	if err := os.WriteFile(secretPath, []byte("FORGE_AUTH=ram\n"), 0o600); err != nil {
+	if err := os.WriteFile(secretPath, []byte("FORGE_AUTH=token\nFORGE_SECRET_SOURCE=ram\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	chownPathRecursive(existingRepo, wantUID, wantGID)

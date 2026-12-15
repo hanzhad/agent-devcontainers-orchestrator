@@ -148,7 +148,7 @@ Daemon & Helpers:
   cache-prune-helper   Run isolated helper-container LRU cache pruner
 
 CLI Commands (via Unix socket IPC):
-  auth-unlock          Read RAM vault secret from stdin for a project
+  auth-unlock          Read RAM forge or signing secret from stdin for a key or project
   doctor               Verify engine and project configuration health
   init                 Generate .devcontainer/agent-devcontainer/ templates
   project create|sync  Create or import a project repository in PROJECTS_ROOT
