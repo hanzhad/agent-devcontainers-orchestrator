@@ -116,7 +116,7 @@ func (l *Loader) GenerateSlotConfig(_ context.Context, discovered *contracts.Dis
 		if opts.WorkspaceVolume != "" {
 			outConfig["workspaceMount"] = fmt.Sprintf("source=%s,target=/workspaces,type=volume", opts.WorkspaceVolume)
 		}
-		injectProxyEnvInJSON(outConfig, proxyURL)
+		injectProxyEnvInJSON(outConfig, proxyURL, opts.GatewayHost)
 		injectRunArgsInJSON(outConfig, opts)
 	}
 
@@ -209,9 +209,13 @@ func buildEngineOverrideCompose(serviceNames map[string]struct{}, primaryService
 			labels["org.opencontainers.image.revision"] = opts.Revision
 		}
 
+		noProxy := "localhost,127.0.0.1,::1"
+		if opts.GatewayHost != "" {
+			noProxy += "," + opts.GatewayHost
+		}
 		env := map[string]any{
-			"NO_PROXY": "localhost,127.0.0.1,::1",
-			"no_proxy": "localhost,127.0.0.1,::1",
+			"NO_PROXY": noProxy,
+			"no_proxy": noProxy,
 		}
 		if proxyURL != "" {
 			env["HTTP_PROXY"] = proxyURL
@@ -312,14 +316,18 @@ func sanitizeDockerVolumePart(raw string) string {
 	return strings.Trim(b.String(), "._-")
 }
 
-func injectProxyEnvInJSON(outConfig map[string]any, proxyURL string) {
+func injectProxyEnvInJSON(outConfig map[string]any, proxyURL, gatewayHost string) {
+	noProxy := "localhost,127.0.0.1,::1"
+	if gatewayHost != "" {
+		noProxy += "," + gatewayHost
+	}
 	for _, envKey := range []string{"containerEnv", "remoteEnv"} {
 		m, _ := outConfig[envKey].(map[string]any)
 		if m == nil {
 			m = map[string]any{}
 		}
-		m["NO_PROXY"] = "localhost,127.0.0.1,::1"
-		m["no_proxy"] = "localhost,127.0.0.1,::1"
+		m["NO_PROXY"] = noProxy
+		m["no_proxy"] = noProxy
 		if proxyURL != "" {
 			m["HTTP_PROXY"] = proxyURL
 			m["HTTPS_PROXY"] = proxyURL

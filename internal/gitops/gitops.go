@@ -169,10 +169,13 @@ func (m *Manager) SetupSlotRepos(
 		)
 	}
 
-	remoteUser := resolveProjectRemoteUser(ctx, repoRoot)
+	remoteUser := strings.TrimSpace(contracts.RemoteUserFromContext(ctx))
+	if remoteUser == "" || !validRemoteUserRe.MatchString(remoteUser) {
+		remoteUser = resolveProjectRemoteUser(ctx, repoRoot)
+	}
 	mainSlotPath := "/workspaces/" + mainName
-	setupMainScript := buildMainCloneScript(mainSlotPath, mainName, mainBranch, originURL, userName, userEmail, remoteUser)
-	if _, stderr, err := m.execInSlot(ctx, slotID, nil, []byte(bundleOut), setupMainScript); err != nil {
+	setupMainScript := buildMainCloneScript(slotID, mainSlotPath, mainName, mainBranch, originURL, userName, userEmail, remoteUser)
+	if _, stderr, err := m.execInSlot(ctx, slotID, ephemeralTokenEnv(token), []byte(bundleOut), setupMainScript); err != nil {
 		return nil, contracts.WrapError(
 			contracts.ErrInternal,
 			fmt.Sprintf("clone main repo into slot (%s)", redactToken(strings.TrimSpace(stderr), token)),
@@ -208,7 +211,7 @@ func (m *Manager) SetupSlotRepos(
 		}
 
 		subEnv := ephemeralTokenEnv(token)
-		subScript := buildSubRepoCloneScript(repoPath, repoName, cloneURL, mode, userName, userEmail, remoteUser)
+		subScript := buildSubRepoCloneScript(slotID, repoPath, repoName, cloneURL, mode, userName, userEmail, remoteUser)
 		if _, stderr, err := m.execInSlot(ctx, slotID, subEnv, nil, subScript); err != nil {
 			return nil, contracts.WrapError(
 				contracts.ErrInternal,
@@ -238,11 +241,13 @@ func (m *Manager) InspectSlotRepos(ctx context.Context, slotID string, repos []c
 	if strings.TrimSpace(slotID) == "" {
 		return nil, contracts.NewError(contracts.ErrInvalidArgument, "slotID is required")
 	}
+	remoteUser := sanitizedRemoteUser(contracts.RemoteUserFromContext(ctx))
 	out := make([]contracts.RepoStatus, 0, len(repos))
 	for _, repo := range repos {
 		if token != "" && repo.HasRemote {
-			_, _, _ = m.execInSlot(ctx, slotID, ephemeralTokenEnv(token), nil,
-				fmt.Sprintf("git -c 'safe.directory=*' -C %s fetch origin --prune 2>/dev/null || true", shellQuote(repo.Path)))
+			fetchScript := fmt.Sprintf("git -c 'safe.directory=*' -C %s fetch origin --prune 2>/dev/null || true", shellQuote(repo.Path))
+			fetchScript += "\n" + preserveGitDirOwnershipSnippet(repo.Path, remoteUser)
+			_, _, _ = m.execInSlot(ctx, slotID, ephemeralTokenEnv(token), nil, fetchScript)
 		}
 		st, err := m.inspectSingleRepo(ctx, slotID, repo)
 		if err != nil {
@@ -258,6 +263,7 @@ func (m *Manager) ResetWarmSlot(ctx context.Context, slotID string, repos []cont
 	if strings.TrimSpace(slotID) == "" {
 		return contracts.NewError(contracts.ErrInvalidArgument, "slotID is required")
 	}
+	remoteUser := sanitizedRemoteUser(contracts.RemoteUserFromContext(ctx))
 	for _, repo := range repos {
 		if repo.Mode == contracts.RepoModeRO {
 			continue
@@ -281,6 +287,9 @@ else
   fi
   git -c safe.directory=* -C "$p" reset --hard HEAD >/dev/null
 fi`, shellQuote(repo.Path))
+		if ownSnippet := preserveRepoOwnershipSnippet(repo.Path, remoteUser); ownSnippet != "" {
+			script += "\n" + ownSnippet
+		}
 
 		if _, stderr, err := m.execInSlot(ctx, slotID, []string{"GIT_TERMINAL_PROMPT=0"}, nil, script); err != nil {
 			return contracts.WrapError(
@@ -371,8 +380,10 @@ echo "${count}|${branches}"`, shellQuote(st.Path))
 
 func (m *Manager) checkRemoteDelivery(ctx context.Context, slotID string, st contracts.RepoStatus, token string) (bool, error) {
 	env := ephemeralTokenEnv(token)
+	remoteUser := sanitizedRemoteUser(contracts.RemoteUserFromContext(ctx))
 	script := fmt.Sprintf(`p=%s
 git -c safe.directory=* -C "$p" fetch origin --prune >/dev/null 2>&1 || true
+%s
 def=$(git -c safe.directory=* -C "$p" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's|^origin/||')
 if [ -z "$def" ]; then
   if git -c safe.directory=* -C "$p" show-ref --verify --quiet refs/remotes/origin/main; then
@@ -409,7 +420,7 @@ if [ -n "$def" ] && git -c safe.directory=* -C "$p" show-ref --verify --quiet "r
   fi
 fi
 
-echo "UNDELIVERED"`, shellQuote(st.Path))
+echo "UNDELIVERED"`, shellQuote(st.Path), preserveGitDirOwnershipSnippet(st.Path, remoteUser))
 
 	stdout, stderr, err := m.execInSlot(ctx, slotID, env, nil, script)
 	if err != nil {
@@ -487,7 +498,7 @@ func (m *Manager) inspectSingleRepo(ctx context.Context, slotID string, repo con
 	script := fmt.Sprintf(`p=%s
 branch=$(git -c safe.directory=* -C "$p" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "")
 head=$(git -c safe.directory=* -C "$p" rev-parse HEAD 2>/dev/null || echo "")
-remote=$(git -c safe.directory=* -C "$p" remote get-url origin 2>/dev/null || echo "")
+remote=$(git -c safe.directory=* -C "$p" config --get remote.origin.url 2>/dev/null || git -c safe.directory=* -C "$p" remote get-url origin 2>/dev/null || echo "")
 stash_cnt=$(git -c safe.directory=* -C "$p" stash list 2>/dev/null | wc -l | tr -d ' ')
 ab="0 0"
 if [ -n "$remote" ]; then
@@ -669,7 +680,7 @@ func resolveProjectRemoteUser(ctx context.Context, repoRoot string) string {
 	return ""
 }
 
-func buildMainCloneScript(slotPath, repoName, branch, originURL, userName, userEmail, remoteUser string) string {
+func buildMainCloneScript(slotID, slotPath, repoName, branch, originURL, userName, userEmail, remoteUser string) string {
 	var b strings.Builder
 	b.WriteString("set -e\n")
 	b.WriteString("cd /\n")
@@ -681,6 +692,24 @@ func buildMainCloneScript(slotPath, repoName, branch, originURL, userName, userE
 	b.WriteString(fmt.Sprintf("git -C %s checkout %s >/dev/null 2>&1 || true\n", shellQuote(slotPath), shellQuote(branch)))
 	if originURL != "" {
 		b.WriteString(fmt.Sprintf("git -C %s remote set-url origin %s\n", shellQuote(slotPath), shellQuote(originURL)))
+		// Best-effort freshness sync from origin without modifying the host checkout.
+		b.WriteString(fmt.Sprintf(
+			"if git -c safe.directory=* -C %s fetch origin --prune >/dev/null 2>&1; then\n"+
+				"  if git -c safe.directory=* -C %s show-ref --verify --quiet %s; then\n"+
+				"    if git -c safe.directory=* -C %s merge-base --is-ancestor HEAD %s 2>/dev/null; then\n"+
+				"      git -c safe.directory=* -C %s merge --ff-only %s >/dev/null 2>&1 || true\n"+
+				"    fi\n"+
+				"  fi\n"+
+				"fi\n",
+			shellQuote(slotPath),
+			shellQuote(slotPath),
+			shellQuote("refs/remotes/origin/"+branch),
+			shellQuote(slotPath),
+			shellQuote("origin/"+branch),
+			shellQuote(slotPath),
+			shellQuote("origin/"+branch),
+		))
+		writeGitHubGatewayConfig(&b, slotID, slotPath, originURL)
 	} else {
 		b.WriteString(fmt.Sprintf("git -C %s remote remove origin 2>/dev/null || true\n", shellQuote(slotPath)))
 	}
@@ -689,22 +718,82 @@ func buildMainCloneScript(slotPath, repoName, branch, originURL, userName, userE
 	return b.String()
 }
 
-func buildSubRepoCloneScript(slotPath, repoName, cloneURL string, mode contracts.RepoMode, userName, userEmail, remoteUser string) string {
+func buildSubRepoCloneScript(slotID, slotPath, repoName, cloneURL string, mode contracts.RepoMode, userName, userEmail, remoteUser string) string {
 	var b strings.Builder
 	b.WriteString("set -e\n")
 	b.WriteString("cd /\n")
 	b.WriteString("mkdir -p /workspaces /workspaces/.ado-repos\n")
 	b.WriteString(fmt.Sprintf("rm -rf %s\n", shellQuote(slotPath)))
 	b.WriteString(fmt.Sprintf("git clone %s %s >/dev/null\n", shellQuote(cloneURL), shellQuote(slotPath)))
+	writeGitHubGatewayConfig(&b, slotID, slotPath, cloneURL)
 	if mode == contracts.RepoModeRO {
 		b.WriteString(fmt.Sprintf("git -C %s config remote.origin.pushurl no_push\n", shellQuote(slotPath)))
 		b.WriteString(fmt.Sprintf("find %s -maxdepth 1 -mindepth 1 -not -name .git -exec chmod -R a-w {} +\n", shellQuote(slotPath)))
+		writeSlotOwnership(&b, slotPath, remoteUser)
 		b.WriteString(fmt.Sprintf("printf 'ro\\n' > /workspaces/.ado-repos/%s\n", shellQuote(repoName)))
 	} else {
 		writeGitIdentityAndSigning(&b, slotPath, userName, userEmail, remoteUser)
 		b.WriteString(fmt.Sprintf("printf 'rw\\n' > /workspaces/.ado-repos/%s\n", shellQuote(repoName)))
 	}
 	return b.String()
+}
+
+func writeGitHubGatewayConfig(b *strings.Builder, slotID, slotPath, remoteURL string) {
+	if strings.TrimSpace(slotID) == "" || !isGitHubHTTPSURL(remoteURL) {
+		return
+	}
+	gwBase := "http://gateway-" + strings.TrimSpace(slotID) + ":3129"
+	b.WriteString(fmt.Sprintf("git -C %s config %s %s\n",
+		shellQuote(slotPath),
+		shellQuote("url."+gwBase+"/github/.insteadOf"),
+		shellQuote("https://github.com/"),
+	))
+	b.WriteString(fmt.Sprintf("git -C %s config %s ''\n",
+		shellQuote(slotPath),
+		shellQuote("http."+gwBase+".proxy"),
+	))
+}
+
+func writeSlotOwnership(b *strings.Builder, slotPath, remoteUser string) {
+	if remoteUser != "" && remoteUser != "root" {
+		b.WriteString(fmt.Sprintf(`if [ "$(id -u)" = "0" ]; then chown -R %s %s 2>/dev/null || true; fi`+"\n", shellQuote(remoteUser), shellQuote(slotPath)))
+	}
+}
+
+func sanitizedRemoteUser(raw string) string {
+	u := strings.TrimSpace(raw)
+	if u != "" && validRemoteUserRe.MatchString(u) {
+		return u
+	}
+	return ""
+}
+
+func preserveGitDirOwnershipSnippet(repoPath, remoteUser string) string {
+	gitDir := repoPath + "/.git"
+	if remoteUser != "" && remoteUser != "root" {
+		return fmt.Sprintf(`if [ "$(id -u)" = "0" ]; then chown -R %s %s 2>/dev/null || true; fi`, shellQuote(remoteUser), shellQuote(gitDir))
+	}
+	return fmt.Sprintf(`if [ "$(id -u)" = "0" ]; then owner=$(stat -c '%%u:%%g' %s 2>/dev/null || true); if [ -n "$owner" ] && [ "$owner" != "0:0" ]; then chown -R "$owner" %s 2>/dev/null || true; fi; fi`, shellQuote(repoPath), shellQuote(gitDir))
+}
+
+func preserveRepoOwnershipSnippet(repoPath, remoteUser string) string {
+	if remoteUser != "" && remoteUser != "root" {
+		return fmt.Sprintf(`if [ "$(id -u)" = "0" ]; then chown -R %s %s 2>/dev/null || true; fi`, shellQuote(remoteUser), shellQuote(repoPath))
+	}
+	return fmt.Sprintf(`if [ "$(id -u)" = "0" ]; then owner=$(stat -c '%%u:%%g' %s 2>/dev/null || true); if [ -n "$owner" ] && [ "$owner" != "0:0" ]; then chown -R "$owner" %s 2>/dev/null || true; fi; fi`, shellQuote(repoPath), shellQuote(repoPath))
+}
+
+func isGitHubHTTPSURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(u.Scheme, "https") && strings.EqualFold(u.Hostname(), "github.com")
+}
+
+// ParseGitHubOwnerRepo extracts (owner, repo) from a GitHub HTTPS or SSH remote URL.
+func ParseGitHubOwnerRepo(remoteURL string) (owner, repo string, ok bool) {
+	return parseGitHubOwnerRepo(remoteURL)
 }
 
 func writeGitIdentityAndSigning(b *strings.Builder, slotPath, userName, userEmail, remoteUser string) {

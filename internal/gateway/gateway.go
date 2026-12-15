@@ -43,12 +43,13 @@ func (execRunner) Run(ctx context.Context, name string, args ...string) (string,
 
 // Config configures the per-slot egress and port-forwarding gateway Manager.
 type Config struct {
-	EngineImage string
-	DockerBin   string
-	ExternalNet string
-	StateDir    string
-	InstanceID  string
-	Runner      CommandRunner
+	EngineImage      string
+	DockerBin        string
+	ExternalNet      string
+	StateDir         string
+	InstanceID       string
+	Runner           CommandRunner
+	GitTokenProvider GitTokenProvider
 }
 
 type dockerMount struct {
@@ -68,6 +69,12 @@ type Manager struct {
 	mountsMu     sync.Mutex
 	cachedMounts []dockerMount
 	mountsLoaded bool
+
+	tokenProviderMu sync.RWMutex
+	tokenProvider   GitTokenProvider
+
+	brokersMu sync.Mutex
+	brokers   map[string]*tokenBroker
 }
 
 var _ contracts.GatewayManager = (*Manager)(nil)
@@ -88,9 +95,99 @@ func New(cfg Config) *Manager {
 	}
 	instID := contracts.ResolveInstanceID(cfg.InstanceID, cfg.StateDir)
 	return &Manager{
-		cfg:        cfg,
-		instanceID: instID,
+		cfg:           cfg,
+		instanceID:    instID,
+		tokenProvider: cfg.GitTokenProvider,
+		brokers:       make(map[string]*tokenBroker),
 	}
+}
+
+// SetGitTokenProvider configures the callback used by per-slot Unix socket token brokers.
+func (m *Manager) SetGitTokenProvider(fn GitTokenProvider) {
+	m.tokenProviderMu.Lock()
+	m.tokenProvider = fn
+	m.tokenProviderMu.Unlock()
+}
+
+func (m *Manager) mintSlotGitToken(ctx context.Context, slotID string) (string, error) {
+	m.tokenProviderMu.RLock()
+	fn := m.tokenProvider
+	m.tokenProviderMu.RUnlock()
+	if fn == nil {
+		return "", contracts.NewError(contracts.ErrAuthFailed, "git token provider is not configured")
+	}
+	return fn(ctx, slotID)
+}
+
+// EnsureTokenBroker starts the per-slot Unix domain socket token broker if not already running.
+func (m *Manager) EnsureTokenBroker(slotID string) (string, error) {
+	if strings.TrimSpace(slotID) == "" {
+		return "", contracts.NewError(contracts.ErrInvalidArgument, "slotID is required")
+	}
+	if m.cfg.StateDir == "" {
+		return "", nil
+	}
+	sockPath := filepath.Join(m.cfg.StateDir, "gateway", slotID, "auth", tokenSocketFileName)
+
+	m.brokersMu.Lock()
+	if existing, ok := m.brokers[slotID]; ok && existing != nil {
+		if _, err := os.Stat(existing.sockPath); err == nil {
+			m.brokersMu.Unlock()
+			return existing.sockPath, nil
+		}
+		existing.Close()
+		delete(m.brokers, slotID)
+	}
+	m.brokersMu.Unlock()
+
+	broker, err := startTokenBroker(sockPath, slotID, m.mintSlotGitToken)
+	if err != nil {
+		return "", err
+	}
+
+	m.brokersMu.Lock()
+	if prev, ok := m.brokers[slotID]; ok && prev != nil {
+		prev.Close()
+	}
+	m.brokers[slotID] = broker
+	m.brokersMu.Unlock()
+	return sockPath, nil
+}
+
+// StopTokenBroker closes and removes the per-slot Unix domain socket token broker.
+func (m *Manager) StopTokenBroker(slotID string) {
+	if strings.TrimSpace(slotID) == "" {
+		return
+	}
+	m.brokersMu.Lock()
+	broker := m.brokers[slotID]
+	delete(m.brokers, slotID)
+	m.brokersMu.Unlock()
+	if broker != nil {
+		broker.Close()
+	} else if m.cfg.StateDir != "" {
+		_ = os.Remove(filepath.Join(m.cfg.StateDir, "gateway", slotID, "auth", tokenSocketFileName))
+	}
+}
+
+// UpdateGitRepos atomically writes the slot's GitHub reverse-proxy policy file and signals SIGHUP if running.
+func (m *Manager) UpdateGitRepos(ctx context.Context, slotID string, repos []GitRepoRule) error {
+	if strings.TrimSpace(slotID) == "" {
+		return contracts.NewError(contracts.ErrInvalidArgument, "slotID is required")
+	}
+	if m.cfg.StateDir != "" {
+		gwDir := filepath.Join(m.cfg.StateDir, "gateway", slotID)
+		if err := os.MkdirAll(gwDir, 0o755); err != nil {
+			return contracts.WrapError(contracts.ErrInternal, "create gateway state dir", err)
+		}
+		policyPath := filepath.Join(gwDir, gitPolicyFileName)
+		if err := writeGitPolicyFile(policyPath, repos); err != nil {
+			return contracts.WrapError(contracts.ErrInternal, "write gateway git policy file", err)
+		}
+	}
+	gwName := ContainerName(slotID)
+	_, _, _ = m.cfg.Runner.Run(ctx, m.cfg.DockerBin, "kill", "-s", "HUP", gwName)
+	return nil
 }
 
 // SetInstanceID overrides the instance ID label when not explicitly configured.
@@ -149,11 +246,15 @@ func (m *Manager) StartGateway(ctx context.Context, slotID string, allowedDomain
 	}
 
 	rollbackNet := func() {
+		m.StopTokenBroker(slotID)
 		_, _, _ = m.cfg.Runner.Run(context.Background(), m.cfg.DockerBin, "network", "rm", netName)
 	}
 
 	var gwDir string
+	var authDir string
 	var allowlistPath string
+	var gitPolicyPath string
+	var tokenSockPath string
 	if m.cfg.StateDir != "" {
 		gwDir = filepath.Join(m.cfg.StateDir, "gateway", slotID)
 		if err := os.MkdirAll(gwDir, 0o755); err != nil {
@@ -164,6 +265,20 @@ func (m *Manager) StartGateway(ctx context.Context, slotID string, allowedDomain
 		if err := writeAllowlistFile(allowlistPath, allowedDomains); err != nil {
 			rollbackNet()
 			return "", "", nil, contracts.WrapError(contracts.ErrInternal, "write gateway allowlist file", err)
+		}
+		gitPolicyPath = filepath.Join(gwDir, gitPolicyFileName)
+		if _, err := os.Stat(gitPolicyPath); os.IsNotExist(err) {
+			if err := writeGitPolicyFile(gitPolicyPath, nil); err != nil {
+				rollbackNet()
+				return "", "", nil, contracts.WrapError(contracts.ErrInternal, "write gateway git policy file", err)
+			}
+		}
+		authDir = filepath.Join(gwDir, "auth")
+		var bErr error
+		tokenSockPath, bErr = m.EnsureTokenBroker(slotID)
+		if bErr != nil {
+			rollbackNet()
+			return "", "", nil, bErr
 		}
 	}
 
@@ -189,10 +304,17 @@ func (m *Manager) StartGateway(ctx context.Context, slotID string, allowedDomain
 	}
 
 	containerAllowlistPath := "/run/gateway/allowed_hosts.json"
+	containerGitPolicyPath := "/run/gateway/" + gitPolicyFileName
+	containerTokenSockPath := "/run/gateway-auth/" + tokenSocketFileName
 	if gwDir != "" {
-		mountSrc, resolvedAllowlist := m.resolveGatewayMount(ctx, gwDir)
-		containerAllowlistPath = resolvedAllowlist
+		mountSrc, containerDir := m.resolveGatewayMountDir(ctx, gwDir, "/run/gateway")
+		containerAllowlistPath = path.Join(containerDir, "allowed_hosts.json")
+		containerGitPolicyPath = path.Join(containerDir, gitPolicyFileName)
 		args = append(args, "-v", fmt.Sprintf("%s:/run/gateway:ro", mountSrc))
+
+		authMountSrc, containerAuthDir := m.resolveGatewayMountDir(ctx, authDir, "/run/gateway-auth")
+		containerTokenSockPath = path.Join(containerAuthDir, tokenSocketFileName)
+		args = append(args, "-v", fmt.Sprintf("%s:/run/gateway-auth:rw", authMountSrc))
 	}
 
 	args = append(args, m.cfg.EngineImage,
@@ -207,6 +329,13 @@ func (m *Manager) StartGateway(ctx context.Context, slotID string, allowedDomain
 		for _, d := range normalizeDomains(allowedDomains) {
 			args = append(args, "--allow-host", d)
 		}
+	}
+	if gitPolicyPath != "" && tokenSockPath != "" {
+		args = append(args,
+			"--git-listen", defaultGitListenAddr,
+			"--git-policy-file", containerGitPolicyPath,
+			"--git-token-socket", containerTokenSockPath,
+		)
 	}
 	for _, fp := range forwardPorts {
 		if fp.Port > 0 && fp.Port <= 65535 {
@@ -274,6 +403,7 @@ func (m *Manager) PauseGateway(ctx context.Context, slotID string) error {
 	if strings.TrimSpace(slotID) == "" {
 		return contracts.NewError(contracts.ErrInvalidArgument, "slotID is required")
 	}
+	m.StopTokenBroker(slotID)
 	gwName := ContainerName(slotID)
 	if _, stderr, err := m.cfg.Runner.Run(ctx, m.cfg.DockerBin, "stop", gwName); err != nil {
 		if !isDockerNotFound(stderr) {
@@ -297,6 +427,15 @@ func (m *Manager) ResumeGateway(ctx context.Context, slotID string, allowedDomai
 		allowlistPath := filepath.Join(gwDir, "allowed_hosts.json")
 		if err := writeAllowlistFile(allowlistPath, allowedDomains); err != nil {
 			return "", "", nil, false, contracts.WrapError(contracts.ErrInternal, "write gateway allowlist file", err)
+		}
+		gitPolicyPath := filepath.Join(gwDir, gitPolicyFileName)
+		if _, err := os.Stat(gitPolicyPath); os.IsNotExist(err) {
+			if err := writeGitPolicyFile(gitPolicyPath, nil); err != nil {
+				return "", "", nil, false, contracts.WrapError(contracts.ErrInternal, "write gateway git policy file", err)
+			}
+		}
+		if _, err := m.EnsureTokenBroker(slotID); err != nil {
+			return "", "", nil, false, err
 		}
 	}
 
@@ -327,11 +466,12 @@ func (m *Manager) ResumeGateway(ctx context.Context, slotID string, allowedDomai
 	return cid, newNet, mappings, true, nil
 }
 
-// StopGateway removes the slot's gateway container, internal network, and state directory.
+// StopGateway removes the slot's gateway container, internal network, token broker, and state directory.
 func (m *Manager) StopGateway(ctx context.Context, slotID string) error {
 	if strings.TrimSpace(slotID) == "" {
 		return contracts.NewError(contracts.ErrInvalidArgument, "slotID is required")
 	}
+	m.StopTokenBroker(slotID)
 	gwName := ContainerName(slotID)
 	netName := NetworkName(slotID)
 
@@ -515,12 +655,17 @@ var (
 	cgroupContainerIDRe    = regexp.MustCompile(`(?:docker[-/]|containers/|cri-containerd[-/])([0-9a-f]{12,64})(?:\.scope|/|$)`)
 )
 
-func (m *Manager) resolveGatewayMount(ctx context.Context, gwDir string) (mountSrc string, containerAllowlistPath string) {
+func (m *Manager) resolveGatewayMountDir(ctx context.Context, hostDir, containerMountPoint string) (mountSrc string, containerDir string) {
 	mounts := m.selfMounts(ctx)
 	if len(mounts) == 0 {
-		return gwDir, "/run/gateway/allowed_hosts.json"
+		return hostDir, containerMountPoint
 	}
-	return translateGatewayMount(gwDir, mounts)
+	return translateGatewayMountDir(hostDir, containerMountPoint, mounts)
+}
+
+func translateGatewayMount(gwDir string, mounts []dockerMount) (mountSrc string, containerAllowlistPath string) {
+	src, dir := translateGatewayMountDir(gwDir, "/run/gateway", mounts)
+	return src, path.Join(dir, "allowed_hosts.json")
 }
 
 func (m *Manager) selfMounts(ctx context.Context) []dockerMount {
@@ -594,7 +739,7 @@ func selfContainerCandidates() []string {
 	return out
 }
 
-func translateGatewayMount(gwDir string, mounts []dockerMount) (mountSrc string, containerAllowlistPath string) {
+func translateGatewayMountDir(gwDir, containerMountPoint string, mounts []dockerMount) (mountSrc string, containerDir string) {
 	normDir := path.Clean(strings.ReplaceAll(strings.TrimSpace(gwDir), "\\", "/"))
 	bestLen := -1
 	var bestMount dockerMount
@@ -635,26 +780,26 @@ func translateGatewayMount(gwDir string, mounts []dockerMount) (mountSrc string,
 	}
 
 	if bestLen < 0 {
-		return gwDir, "/run/gateway/allowed_hosts.json"
+		return gwDir, containerMountPoint
 	}
 
 	switch bestMount.Type {
 	case "bind":
 		src := strings.TrimSpace(bestMount.Source)
 		if bestRel == "." || bestRel == "" {
-			return src, "/run/gateway/allowed_hosts.json"
+			return src, containerMountPoint
 		}
 		if strings.HasPrefix(src, "/") {
-			return path.Join(src, bestRel), "/run/gateway/allowed_hosts.json"
+			return path.Join(src, bestRel), containerMountPoint
 		}
-		return filepath.Join(src, filepath.FromSlash(bestRel)), "/run/gateway/allowed_hosts.json"
+		return filepath.Join(src, filepath.FromSlash(bestRel)), containerMountPoint
 	case "volume":
 		name := strings.TrimSpace(bestMount.Name)
 		if bestRel == "." || bestRel == "" {
-			return name, "/run/gateway/allowed_hosts.json"
+			return name, containerMountPoint
 		}
-		return name, path.Join("/run/gateway", bestRel, "allowed_hosts.json")
+		return name, path.Join(containerMountPoint, bestRel)
 	default:
-		return gwDir, "/run/gateway/allowed_hosts.json"
+		return gwDir, containerMountPoint
 	}
 }

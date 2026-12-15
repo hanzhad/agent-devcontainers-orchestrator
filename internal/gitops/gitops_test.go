@@ -549,3 +549,116 @@ func TestGitOpsPassesSafeDirectory(t *testing.T) {
 		t.Fatal("expected InspectSlotRepos to run fetch origin --prune with safe.directory=*")
 	}
 }
+
+func TestSetupSlotReposFreshnessSyncAndDivergedAndOffline(t *testing.T) {
+	ctx := context.Background()
+	bareDir, hostRepo := setupBareAndClone(t)
+	hostInitialSHA := runHostGit(t, hostRepo, "rev-parse", "HEAD")
+
+	// Advance origin/main via a separate clone so hostRepo is strictly behind origin/main.
+	other := filepath.Join(t.TempDir(), "other")
+	runHostGit(t, filepath.Dir(other), "clone", bareDir, other)
+	if err := os.WriteFile(filepath.Join(other, "upstream.txt"), []byte("newer\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runHostGit(t, other, "add", "upstream.txt")
+	runHostGit(t, other, "commit", "-m", "upstream advance")
+	runHostGit(t, other, "push", "origin", "main")
+	originNewSHA := runHostGit(t, other, "rev-parse", "HEAD")
+
+	sim := newSlotSim(t)
+	mgr := gitops.New(gitops.Config{DockerExec: sim.dockerExec})
+
+	repos, err := mgr.SetupSlotRepos(ctx, "slot-fresh", hostRepo, nil, "ghp_syncToken1234")
+	if err != nil {
+		t.Fatalf("SetupSlotRepos failed: %v", err)
+	}
+	slotMain := filepath.Join(sim.root, "my-app")
+	slotSHA := runHostGit(t, slotMain, "rev-parse", "HEAD")
+	if slotSHA != originNewSHA {
+		t.Fatalf("expected slot HEAD fast-forwarded to origin/main %s, got %s", originNewSHA, slotSHA)
+	}
+	if repos[0].HeadSHA != originNewSHA {
+		t.Fatalf("expected RepoStatus.HeadSHA %s, got %s", originNewSHA, repos[0].HeadSHA)
+	}
+	// Host checkout must remain untouched!
+	if gotHost := runHostGit(t, hostRepo, "rev-parse", "HEAD"); gotHost != hostInitialSHA {
+		t.Fatalf("host checkout must not be modified: got %s want %s", gotHost, hostInitialSHA)
+	}
+
+	// Diverged host checkout (local commit ahead of origin/main): must not fail and must preserve local commit.
+	if err := os.WriteFile(filepath.Join(hostRepo, "local.txt"), []byte("diverged\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runHostGit(t, hostRepo, "add", "local.txt")
+	runHostGit(t, hostRepo, "commit", "-m", "local diverged commit")
+	divergedSHA := runHostGit(t, hostRepo, "rev-parse", "HEAD")
+
+	simDiv := newSlotSim(t)
+	mgrDiv := gitops.New(gitops.Config{DockerExec: simDiv.dockerExec})
+	divRepos, err := mgrDiv.SetupSlotRepos(ctx, "slot-div", hostRepo, nil, "")
+	if err != nil {
+		t.Fatalf("SetupSlotRepos on diverged repo failed: %v", err)
+	}
+	if divRepos[0].HeadSHA != divergedSHA {
+		t.Fatalf("expected diverged slot HEAD %s preserved, got %s", divergedSHA, divRepos[0].HeadSHA)
+	}
+
+	// Offline/unreachable origin: must succeed gracefully with bundled commit and configure GitHub gateway proxy.
+	offlineHost := filepath.Join(t.TempDir(), "offline-app")
+	if err := os.MkdirAll(offlineHost, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runHostGit(t, offlineHost, "init", "-b", "main")
+	_ = os.WriteFile(filepath.Join(offlineHost, "a.txt"), []byte("v1\n"), 0o644)
+	runHostGit(t, offlineHost, "add", "a.txt")
+	runHostGit(t, offlineHost, "commit", "-m", "init")
+	runHostGit(t, offlineHost, "remote", "add", "origin", "https://github.com/acme/offline-app.git")
+	offlineSHA := runHostGit(t, offlineHost, "rev-parse", "HEAD")
+
+	simOff := newSlotSim(t)
+	mgrOff := gitops.New(gitops.Config{DockerExec: simOff.dockerExec})
+	offRepos, err := mgrOff.SetupSlotRepos(contracts.WithRemoteUser(ctx, "devuser"), "slot-gh1", offlineHost, nil, "")
+	if err != nil {
+		t.Fatalf("SetupSlotRepos offline GitHub repo failed: %v", err)
+	}
+	if offRepos[0].HeadSHA != offlineSHA {
+		t.Fatalf("expected offline slot HEAD %s, got %s", offlineSHA, offRepos[0].HeadSHA)
+	}
+	slotOff := filepath.Join(simOff.root, "offline-app")
+	if offRepos[0].RemoteURL != "https://github.com/acme/offline-app.git" {
+		t.Fatalf("RepoStatus.RemoteURL = %q, want canonical https://github.com/acme/offline-app.git", offRepos[0].RemoteURL)
+	}
+	if got := runHostGit(t, slotOff, "config", "--get", "remote.origin.url"); got != "https://github.com/acme/offline-app.git" {
+		t.Fatalf("config remote.origin.url = %q, want canonical https://github.com/acme/offline-app.git", got)
+	}
+	if got := runHostGit(t, slotOff, "remote", "get-url", "origin"); got != "http://gateway-slot-gh1:3129/github/acme/offline-app.git" {
+		t.Fatalf("rewritten remote get-url origin = %q, want http://gateway-slot-gh1:3129/github/acme/offline-app.git", got)
+	}
+	if got := runHostGit(t, slotOff, "config", "url.http://gateway-slot-gh1:3129/github/.insteadOf"); got != "https://github.com/" {
+		t.Fatalf("insteadOf = %q, want https://github.com/", got)
+	}
+	if got := runHostGit(t, slotOff, "config", "http.http://gateway-slot-gh1:3129.proxy"); got != "" {
+		t.Fatalf("gateway proxy override = %q, want empty", got)
+	}
+	if got := runHostGit(t, slotOff, "config", "user.signingkey"); got != "/home/devuser/.ssh/container_signing" {
+		t.Fatalf("user.signingkey = %q, want /home/devuser/.ssh/container_signing", got)
+	}
+
+	// Verify InspectSlotRepos preserves .git ownership for context remoteUser.
+	simOff.seenArgs = nil
+	if _, err := mgrOff.InspectSlotRepos(contracts.WithRemoteUser(ctx, "devuser"), "slot-gh1", offRepos, "ghp_tok123456"); err != nil {
+		t.Fatalf("InspectSlotRepos failed: %v", err)
+	}
+	sawChown := false
+	for _, argv := range simOff.seenArgs {
+		for i := 0; i+1 < len(argv); i++ {
+			if argv[i] == "-c" && strings.Contains(argv[i+1], "fetch origin --prune") && strings.Contains(argv[i+1], "chown -R 'devuser' '/workspaces/offline-app/.git'") {
+				sawChown = true
+			}
+		}
+	}
+	if !sawChown {
+		t.Fatal("expected InspectSlotRepos fetch script to re-chown .git to remoteUser")
+	}
+}

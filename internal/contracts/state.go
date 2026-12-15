@@ -168,6 +168,7 @@ type LeaseRecord struct {
 	NetworkName        string            `json:"network_name"`
 	GatewayContainerID string            `json:"gateway_container_id,omitempty"`
 	PrimaryContainerID string            `json:"primary_container_id,omitempty"`
+	RemoteUser         string            `json:"remote_user,omitempty"`
 	CgroupPath         string            `json:"cgroup_path,omitempty"`
 	RAMPeakBytes       int64             `json:"ram_peak_bytes"`
 	RAMLimitBytes      int64             `json:"ram_limit_bytes"`

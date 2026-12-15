@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -21,6 +22,8 @@ import (
 
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/config"
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/contracts"
+	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/gateway"
+	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/gitops"
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/validator"
 )
 
@@ -63,6 +66,15 @@ type gatewayPauserResumer interface {
 	PauseGateway(ctx context.Context, slotID string) error
 	ResumeGateway(ctx context.Context, slotID string, allowedDomains []string, forwardPorts []contracts.PortSpec) (containerID string, networkName string, mappings map[string]string, recreated bool, err error)
 }
+
+type gatewayGitProxyController interface {
+	SetGitTokenProvider(fn gateway.GitTokenProvider)
+	EnsureTokenBroker(slotID string) (string, error)
+	StopTokenBroker(slotID string)
+	UpdateGitRepos(ctx context.Context, slotID string, repos []gateway.GitRepoRule) error
+}
+
+var validRemoteUserRe = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 
 type instanceIDSetter interface {
 	SetInstanceID(id string)
@@ -171,6 +183,9 @@ func New(deps Dependencies) *Manager {
 		_ = os.MkdirAll(filepath.Join(deps.StateDir, "leases"), 0o700)
 		m.loadControlState()
 	}
+	if gwCtrl, ok := deps.Gateway.(gatewayGitProxyController); ok {
+		gwCtrl.SetGitTokenProvider(m.mintSlotGitToken)
+	}
 	return m
 }
 
@@ -246,6 +261,12 @@ func (m *Manager) ReconcileStartup(ctx context.Context) error {
 					m.slots[rec.SlotID] = &rec
 					m.mu.Unlock()
 					_ = m.persistLease(&rec)
+					if rec.State == contracts.SlotStateActive {
+						if gwCtrl, ok := m.deps.Gateway.(gatewayGitProxyController); ok {
+							_, _ = gwCtrl.EnsureTokenBroker(rec.SlotID)
+						}
+						m.syncGatewayGitPolicy(ctx, rec.SlotID, rec.Repos)
+					}
 					liveSlotIDs[rec.SlotID] = true
 					if rec.NetworkName != "" {
 						liveNetworks[rec.NetworkName] = true
@@ -401,7 +422,10 @@ func (m *Manager) Acquire(ctx context.Context, req contracts.AcquireRequest) (*c
 			}
 		}
 		forwardPorts = mergedCfg.ForwardPorts
-		remoteUser = mergedCfg.RemoteUser
+		remoteUser = strings.TrimSpace(mergedCfg.RemoteUser)
+		if remoteUser == "" {
+			remoteUser = strings.TrimSpace(mergedCfg.ContainerUser)
+		}
 		if mergedCfg.Customizations != nil && mergedCfg.Customizations.AgentDevcontainer != nil {
 			baseDomains = mergedCfg.Customizations.AgentDevcontainer.FirewallExtraDomains
 			dataVolumes = mergedCfg.Customizations.AgentDevcontainer.DataVolumes
@@ -593,6 +617,13 @@ func (m *Manager) Acquire(ctx context.Context, req contracts.AcquireRequest) (*c
 				if _, vErr := m.deps.Validator.ValidatePostRead(ctx, filteredCfg, cfgPath); vErr != nil {
 					return abortCreating(vErr)
 				}
+				if remoteUser == "" {
+					if u := strings.TrimSpace(postCfg.RemoteUser); u != "" {
+						remoteUser = u
+					} else if u := strings.TrimSpace(postCfg.ContainerUser); u != "" {
+						remoteUser = u
+					}
+				}
 			}
 			if req.Refresh {
 				if err := m.deps.Devcontainer.Build(ctx, wsFolder, cfgPath, true); err != nil {
@@ -606,6 +637,8 @@ func (m *Manager) Acquire(ctx context.Context, req contracts.AcquireRequest) (*c
 			return abortCreating(err)
 		}
 		rec.PrimaryContainerID = ctrID
+		remoteUser = m.resolveEffectiveRemoteUser(ctx, slotID, remoteUser)
+		rec.RemoteUser = remoteUser
 	}
 
 	if ctx.Err() != nil {
@@ -614,18 +647,23 @@ func (m *Manager) Acquire(ctx context.Context, req contracts.AcquireRequest) (*c
 
 	if !isInline && m.deps.GitOps != nil && repoRoot != "" {
 		var gitToken string
-		if len(additionalRepos) != 0 && m.deps.Auth != nil {
-			var err error
-			gitToken, err = m.deps.Auth.MintGitToken(ctx, repoRoot, projectKey)
-			if err != nil {
-				return abortCreating(err)
+		if m.deps.Auth != nil {
+			tok, tokErr := m.deps.Auth.MintGitToken(ctx, repoRoot, projectKey)
+			if tokErr != nil {
+				if len(additionalRepos) != 0 {
+					return abortCreating(tokErr)
+				}
+			} else {
+				gitToken = tok
 			}
 		}
-		repos, err := m.deps.GitOps.SetupSlotRepos(ctx, slotID, repoRoot, additionalRepos, gitToken)
+		gitCtx := contracts.WithRemoteUser(ctx, remoteUser)
+		repos, err := m.deps.GitOps.SetupSlotRepos(gitCtx, slotID, repoRoot, additionalRepos, gitToken)
 		if err != nil {
 			return abortCreating(err)
 		}
 		rec.Repos = repos
+		m.syncGatewayGitPolicy(ctx, slotID, repos)
 	}
 
 	if !isInline && m.deps.Auth != nil && ctrID != "" {
@@ -733,9 +771,11 @@ func (m *Manager) tryReuseWarmSlot(
 	candidate.PrimaryContainerID = candidateForStart.PrimaryContainerID
 	candidate.NetworkName = candidateForStart.NetworkName
 	candidate.ForwardPorts = candidateForStart.ForwardPorts
+	candidate.RemoteUser = candidateForStart.RemoteUser
 
 	if m.deps.GitOps != nil && len(candidate.Repos) != 0 {
-		inspected, err := m.deps.GitOps.InspectSlotRepos(ctx, candidate.SlotID, candidate.Repos, "")
+		gitCtx := contracts.WithRemoteUser(ctx, candidate.RemoteUser)
+		inspected, err := m.deps.GitOps.InspectSlotRepos(gitCtx, candidate.SlotID, candidate.Repos, "")
 		if err != nil {
 			revertParked()
 			return nil, false, nil
@@ -746,12 +786,13 @@ func (m *Manager) tryReuseWarmSlot(
 				return nil, false, nil
 			}
 		}
-		if err := m.deps.GitOps.ResetWarmSlot(ctx, candidate.SlotID, inspected); err != nil {
+		if err := m.deps.GitOps.ResetWarmSlot(gitCtx, candidate.SlotID, inspected); err != nil {
 			revertParked()
 			return nil, false, err
 		}
 		candidate.Repos = inspected
 	}
+	m.syncGatewayGitPolicy(ctx, candidate.SlotID, candidate.Repos)
 
 	if m.deps.Gateway != nil {
 		if _, isResumer := m.deps.Gateway.(gatewayPauserResumer); !isResumer {
@@ -779,6 +820,9 @@ func (m *Manager) tryReuseWarmSlot(
 	cur.PrimaryContainerID = candidate.PrimaryContainerID
 	cur.GatewayContainerID = candidate.GatewayContainerID
 	cur.NetworkName = candidate.NetworkName
+	if candidate.RemoteUser != "" {
+		cur.RemoteUser = candidate.RemoteUser
+	}
 	cur.ForwardPorts = copyStringMap(candidate.ForwardPorts)
 	cur.LeaseTokenSHA256 = sha256Hex(leaseToken)
 	if strings.TrimSpace(req.SessionID) != "" {
@@ -956,7 +1000,7 @@ func (m *Manager) Release(ctx context.Context, req contracts.ReleaseRequest) (*c
 			gitToken = tok
 		}
 
-		allDelivered, updated, err := m.deps.GitOps.VerifyDelivered(ctx, req.SlotID, cp.Repos, gitToken)
+		allDelivered, updated, err := m.deps.GitOps.VerifyDelivered(contracts.WithRemoteUser(ctx, cp.RemoteUser), req.SlotID, cp.Repos, gitToken)
 		if err != nil {
 			return nil, err
 		}
@@ -1135,6 +1179,7 @@ func (m *Manager) Resume(ctx context.Context, req contracts.ResumeRequest) (*con
 			releaseActive()
 			return nil, ensureErr
 		}
+		m.syncGatewayGitPolicy(ctx, snap.SlotID, snap.Repos)
 
 		leaseToken, err := generateRandomHex(32)
 		if err != nil {
@@ -1160,6 +1205,9 @@ func (m *Manager) Resume(ctx context.Context, req contracts.ResumeRequest) (*con
 		cur.PrimaryContainerID = snap.PrimaryContainerID
 		cur.GatewayContainerID = snap.GatewayContainerID
 		cur.NetworkName = snap.NetworkName
+		if snap.RemoteUser != "" {
+			cur.RemoteUser = snap.RemoteUser
+		}
 		cur.ForwardPorts = copyStringMap(snap.ForwardPorts)
 		cur.AllowedHosts = mergeUniqueStrings(cur.AllowedHosts, req.AllowHosts)
 		cur.LeaseTokenSHA256 = sha256Hex(leaseToken)
@@ -1536,8 +1584,9 @@ func (m *Manager) Status(ctx context.Context, projectFilter string) ([]contracts
 	filter := strings.TrimSpace(projectFilter)
 
 	type inspectTarget struct {
-		slotID string
-		repos  []contracts.RepoStatus
+		slotID     string
+		remoteUser string
+		repos      []contracts.RepoStatus
 	}
 	var toInspect []inspectTarget
 
@@ -1551,8 +1600,9 @@ func (m *Manager) Status(ctx context.Context, projectFilter string) ([]contracts
 				continue
 			}
 			toInspect = append(toInspect, inspectTarget{
-				slotID: rec.SlotID,
-				repos:  append([]contracts.RepoStatus(nil), rec.Repos...),
+				slotID:     rec.SlotID,
+				remoteUser: rec.RemoteUser,
+				repos:      append([]contracts.RepoStatus(nil), rec.Repos...),
 			})
 		}
 	}
@@ -1572,7 +1622,7 @@ func (m *Manager) Status(ctx context.Context, projectFilter string) ([]contracts
 			if inspectCtx.Err() != nil {
 				break
 			}
-			if updated, err := m.deps.GitOps.InspectSlotRepos(inspectCtx, item.slotID, item.repos, ""); err == nil && len(updated) > 0 {
+			if updated, err := m.deps.GitOps.InspectSlotRepos(contracts.WithRemoteUser(inspectCtx, item.remoteUser), item.slotID, item.repos, ""); err == nil && len(updated) > 0 {
 				refreshed[item.slotID] = updated
 			}
 		}
@@ -1981,7 +2031,7 @@ func (m *Manager) archiveAndTeardown(ctx context.Context, snap *contracts.LeaseR
 	if !snap.Ephemeral && m.deps.Rescue != nil {
 		needsArchive := true
 		if m.deps.GitOps != nil && len(snap.Repos) != 0 {
-			inspected, err := m.deps.GitOps.InspectSlotRepos(ctx, snap.SlotID, snap.Repos, "")
+			inspected, err := m.deps.GitOps.InspectSlotRepos(contracts.WithRemoteUser(ctx, snap.RemoteUser), snap.SlotID, snap.Repos, "")
 			if err == nil {
 				snap.Repos = inspected
 				dirty := false
@@ -2180,7 +2230,7 @@ func (m *Manager) ensureSlotRunning(ctx context.Context, snap *contracts.LeaseRe
 func (m *Manager) recreateSlotDevcontainer(ctx context.Context, snap *contracts.LeaseRecord) (string, error) {
 	wsFolder := ""
 	cfgPath := ""
-	remoteUser := ""
+	remoteUser := strings.TrimSpace(snap.RemoteUser)
 
 	if m.deps.StateDir != "" {
 		genDir := filepath.Join(m.deps.StateDir, "generated", snap.SlotID)
@@ -2237,10 +2287,83 @@ func (m *Manager) recreateSlotDevcontainer(ctx context.Context, snap *contracts.
 	if err != nil {
 		return "", err
 	}
+	remoteUser = m.resolveEffectiveRemoteUser(ctx, snap.SlotID, remoteUser)
+	snap.RemoteUser = remoteUser
 	if !snap.InlineConfig && m.deps.Auth != nil && newCID != "" && snap.ProjectKey != "" {
 		_, _ = m.deps.Auth.ProvisionSigningKey(ctx, snap.RepoRoot, snap.ProjectKey, newCID, remoteUser)
 	}
 	return newCID, nil
+}
+
+func (m *Manager) resolveEffectiveRemoteUser(ctx context.Context, slotID, configured string) string {
+	u := strings.TrimSpace(configured)
+	if u != "" && validRemoteUserRe.MatchString(u) {
+		return u
+	}
+	if m.deps.Devcontainer == nil || strings.TrimSpace(slotID) == "" {
+		return ""
+	}
+	execCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	code, stdout, _, err := m.deps.Devcontainer.Exec(execCtx, slotID, "", []string{"id", "-un"}, nil)
+	if err != nil || code != 0 {
+		return ""
+	}
+	line := strings.TrimSpace(stdout)
+	if idx := strings.IndexAny(line, "\r\n"); idx >= 0 {
+		line = strings.TrimSpace(line[:idx])
+	}
+	if line != "" && validRemoteUserRe.MatchString(line) {
+		return line
+	}
+	return ""
+}
+
+func (m *Manager) mintSlotGitToken(ctx context.Context, slotID string) (string, error) {
+	if m.deps.Auth == nil {
+		return "", contracts.NewError(contracts.ErrAuthFailed, "auth provider is not configured")
+	}
+	m.mu.Lock()
+	rec, ok := m.slots[slotID]
+	var repoRoot, projectKey string
+	var state contracts.SlotState
+	if ok && rec != nil {
+		repoRoot = rec.RepoRoot
+		projectKey = rec.ProjectKey
+		state = rec.State
+	}
+	m.mu.Unlock()
+	if !ok || (state != contracts.SlotStateActive && state != contracts.SlotStateCreating) {
+		return "", contracts.NewError(contracts.ErrSlotNotFound, fmt.Sprintf("slot %q is not active", slotID))
+	}
+	if strings.TrimSpace(repoRoot) == "" {
+		return "", contracts.NewError(contracts.ErrInvalidState, fmt.Sprintf("slot %q has no repository root", slotID))
+	}
+	return m.deps.Auth.MintGitToken(ctx, repoRoot, projectKey)
+}
+
+func (m *Manager) syncGatewayGitPolicy(ctx context.Context, slotID string, repos []contracts.RepoStatus) {
+	gwCtrl, ok := m.deps.Gateway.(gatewayGitProxyController)
+	if !ok {
+		return
+	}
+	rules := make([]gateway.GitRepoRule, 0, len(repos))
+	for _, r := range repos {
+		owner, repo, ok := gitops.ParseGitHubOwnerRepo(r.RemoteURL)
+		if !ok {
+			continue
+		}
+		mode := r.Mode
+		if mode == "" {
+			mode = contracts.RepoModeRO
+		}
+		rules = append(rules, gateway.GitRepoRule{
+			Owner: owner,
+			Repo:  repo,
+			Mode:  mode,
+		})
+	}
+	_ = gwCtrl.UpdateGitRepos(ctx, slotID, rules)
 }
 
 func (m *Manager) cleanupSlotResources(ctx context.Context, rec *contracts.LeaseRecord, removeWorkspace bool) {

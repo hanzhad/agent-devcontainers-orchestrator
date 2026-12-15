@@ -52,15 +52,22 @@ func DefaultAllowedDomains() []string {
 	return out
 }
 
-// ProxyConfig configures the HTTP/HTTPS CONNECT allowlist proxy and port forwarders.
+// ProxyConfig configures the HTTP/HTTPS CONNECT allowlist proxy, GitHub reverse-proxy, and port forwarders.
 type ProxyConfig struct {
-	ListenAddr        string
-	AllowDomains      []string
-	ForwardPorts      []contracts.PortSpec
-	AllowlistFile     string
-	ForwardTargetHost string
-	LookupIP          func(ctx context.Context, host string) ([]net.IPAddr, error)
-	OnReady           func(proxyAddr string)
+	ListenAddr         string
+	AllowDomains       []string
+	ForwardPorts       []contracts.PortSpec
+	AllowlistFile      string
+	ForwardTargetHost  string
+	LookupIP           func(ctx context.Context, host string) ([]net.IPAddr, error)
+	OnReady            func(proxyAddr string)
+	GitListenAddr      string
+	GitPolicyFile      string
+	GitTokenSocket     string
+	GitUpstreamBaseURL string
+	GitTokenFetcher    func(ctx context.Context) (string, error)
+	GitTransport       http.RoundTripper
+	OnGitReady         func(gitAddr string)
 }
 
 type allowlistStore struct {
@@ -179,8 +186,13 @@ func RunProxyServer(ctx context.Context, cfg ProxyConfig) error {
 	}
 
 	store := newAllowlistStore(cfg.AllowDomains, cfg.AllowlistFile)
+	var gitPolicy *gitPolicyStore
+	gitEnabled := strings.TrimSpace(cfg.GitListenAddr) != "" || strings.TrimSpace(cfg.GitPolicyFile) != "" || strings.TrimSpace(cfg.GitTokenSocket) != "" || cfg.GitTokenFetcher != nil
+	if gitEnabled {
+		gitPolicy = newGitPolicyStore(cfg.GitPolicyFile)
+	}
 
-	if sigs := sighupSignals(); len(sigs) > 0 && cfg.AllowlistFile != "" {
+	if sigs := sighupSignals(); len(sigs) > 0 && (cfg.AllowlistFile != "" || cfg.GitPolicyFile != "") {
 		sigCh := make(chan os.Signal, 1)
 		signal.Notify(sigCh, sigs...)
 		defer signal.Stop(sigCh)
@@ -190,7 +202,12 @@ func RunProxyServer(ctx context.Context, cfg ProxyConfig) error {
 				case <-ctx.Done():
 					return
 				case <-sigCh:
-					store.reload(cfg.AllowDomains, cfg.AllowlistFile)
+					if cfg.AllowlistFile != "" {
+						store.reload(cfg.AllowDomains, cfg.AllowlistFile)
+					}
+					if gitPolicy != nil {
+						gitPolicy.reload()
+					}
 				}
 			}
 		}()
@@ -216,12 +233,45 @@ func RunProxyServer(ctx context.Context, cfg ProxyConfig) error {
 		ReadHeaderTimeout: 30 * time.Second,
 	}
 
-	errCh := make(chan error, 1+len(cfg.ForwardPorts))
+	errCh := make(chan error, 2+len(cfg.ForwardPorts))
 	go func() {
 		if sErr := srv.Serve(ln); sErr != nil && !errors.Is(sErr, http.ErrServerClosed) {
 			errCh <- sErr
 		}
 	}()
+
+	var gitSrv *http.Server
+	var gitLn net.Listener
+	if gitEnabled {
+		gitListen := strings.TrimSpace(cfg.GitListenAddr)
+		if gitListen == "" {
+			gitListen = defaultGitListenAddr
+		}
+		gitHandler, gErr := newGitReverseProxy(cfg, gitPolicy, lookup)
+		if gErr != nil {
+			_ = srv.Close()
+			return gErr
+		}
+		var lErr error
+		gitLn, lErr = net.Listen("tcp", gitListen)
+		if lErr != nil {
+			_ = srv.Close()
+			return contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("listen git proxy on %q", gitListen), lErr)
+		}
+		defer gitLn.Close()
+		if cfg.OnGitReady != nil {
+			cfg.OnGitReady(gitLn.Addr().String())
+		}
+		gitSrv = &http.Server{
+			Handler:           gitHandler,
+			ReadHeaderTimeout: 30 * time.Second,
+		}
+		go func() {
+			if sErr := gitSrv.Serve(gitLn); sErr != nil && !errors.Is(sErr, http.ErrServerClosed) {
+				errCh <- sErr
+			}
+		}()
+	}
 
 	var fwdListeners []net.Listener
 	for _, fp := range cfg.ForwardPorts {
@@ -232,6 +282,9 @@ func RunProxyServer(ctx context.Context, cfg ProxyConfig) error {
 		fLn, fErr := net.Listen("tcp", fmt.Sprintf(":%d", fp.Port))
 		if fErr != nil {
 			_ = srv.Close()
+			if gitSrv != nil {
+				_ = gitSrv.Close()
+			}
 			for _, l := range fwdListeners {
 				_ = l.Close()
 			}
@@ -245,12 +298,19 @@ func RunProxyServer(ctx context.Context, cfg ProxyConfig) error {
 	case <-ctx.Done():
 		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		_ = srv.Shutdown(shutCtx)
+		if gitSrv != nil {
+			_ = gitSrv.Shutdown(shutCtx)
+		}
 		cancel()
 		for _, l := range fwdListeners {
 			_ = l.Close()
 		}
 		return nil
 	case sErr := <-errCh:
+		_ = srv.Close()
+		if gitSrv != nil {
+			_ = gitSrv.Close()
+		}
 		for _, l := range fwdListeners {
 			_ = l.Close()
 		}

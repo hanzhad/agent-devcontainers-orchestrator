@@ -13,6 +13,7 @@ import (
 
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/auth"
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/contracts"
+	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/gateway"
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/lease"
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/project"
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/scheduler"
@@ -1748,5 +1749,207 @@ func TestReconcileStartupIsolatesInstances(t *testing.T) {
 	}
 	if !foundVolLabel {
 		t.Fatalf("expected workspace volume to carry %s=inst-test, got %+v", contracts.InstanceLabelKey, insp.ensuredVols)
+	}
+}
+
+type spyGitOps struct {
+	mu                sync.Mutex
+	setupRemoteUser   string
+	setupToken        string
+	inspectRemoteUser string
+	repos             []contracts.RepoStatus
+}
+
+func (s *spyGitOps) SetupSlotRepos(ctx context.Context, _ string, _ string, _ []contracts.AdditionalRepoSpec, token string) ([]contracts.RepoStatus, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.setupRemoteUser = contracts.RemoteUserFromContext(ctx)
+	s.setupToken = token
+	return append([]contracts.RepoStatus(nil), s.repos...), nil
+}
+
+func (s *spyGitOps) InspectSlotRepos(ctx context.Context, _ string, repos []contracts.RepoStatus, _ string) ([]contracts.RepoStatus, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.inspectRemoteUser = contracts.RemoteUserFromContext(ctx)
+	return repos, nil
+}
+
+func (s *spyGitOps) ResetWarmSlot(context.Context, string, []contracts.RepoStatus) error { return nil }
+func (s *spyGitOps) VerifyDelivered(_ context.Context, _ string, repos []contracts.RepoStatus, _ string) (bool, []contracts.RepoStatus, error) {
+	return true, repos, nil
+}
+
+type spyAuth struct {
+	mu               sync.Mutex
+	mintCalls        int
+	mintToken        string
+	provisionedUsers []string
+}
+
+func (a *spyAuth) ValidateIdentity(context.Context, string) (string, string, contracts.AuthMode, error) {
+	return "Agent", "agent@example.com", contracts.AuthModeToken, nil
+}
+func (a *spyAuth) ResolveAuthConfig(context.Context, string, string) (*contracts.ProjectAuthConfig, error) {
+	return &contracts.ProjectAuthConfig{GitUserName: "Agent", GitUserEmail: "agent@example.com", AuthMode: contracts.AuthModeToken}, nil
+}
+func (a *spyAuth) UnlockRAM(context.Context, contracts.SecretKind, string, string) error { return nil }
+func (a *spyAuth) IsRAMUnlocked(contracts.SecretKind, string) bool                       { return true }
+func (a *spyAuth) MintGitToken(context.Context, string, string) (string, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.mintCalls++
+	return a.mintToken, nil
+}
+func (a *spyAuth) ProvisionSigningKey(_ context.Context, _, _, _ string, remoteUser string) (string, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.provisionedUsers = append(a.provisionedUsers, remoteUser)
+	return "ssh-ed25519 AAAA", nil
+}
+func (a *spyAuth) DoctorLive(context.Context, string, string) (*contracts.DoctorCheck, error) {
+	return &contracts.DoctorCheck{Status: "ok"}, nil
+}
+
+type remoteUserDevcontainer struct {
+	fakeDevcontainer
+	detectedUser string
+}
+
+func (r *remoteUserDevcontainer) Exec(ctx context.Context, slotID string, cwd string, cmd []string, env map[string]string) (int, string, string, error) {
+	if len(cmd) == 2 && cmd[0] == "id" && cmd[1] == "-un" {
+		return 0, r.detectedUser + "\n", "", nil
+	}
+	return r.fakeDevcontainer.Exec(ctx, slotID, cwd, cmd, env)
+}
+
+type spyGatewayGitController struct {
+	fakeGateway
+	provider     gateway.GitTokenProvider
+	brokerSlots  map[string]bool
+	updatedRules map[string][]gateway.GitRepoRule
+}
+
+func (g *spyGatewayGitController) SetGitTokenProvider(fn gateway.GitTokenProvider) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.provider = fn
+}
+func (g *spyGatewayGitController) EnsureTokenBroker(slotID string) (string, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.brokerSlots == nil {
+		g.brokerSlots = map[string]bool{}
+	}
+	g.brokerSlots[slotID] = true
+	return "/tmp/" + slotID + ".sock", nil
+}
+func (g *spyGatewayGitController) StopTokenBroker(slotID string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	delete(g.brokerSlots, slotID)
+}
+func (g *spyGatewayGitController) UpdateGitRepos(_ context.Context, slotID string, repos []gateway.GitRepoRule) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.updatedRules == nil {
+		g.updatedRules = map[string][]gateway.GitRepoRule{}
+	}
+	g.updatedRules[slotID] = append([]gateway.GitRepoRule(nil), repos...)
+	return nil
+}
+
+func TestAcquireRemoteUserFallbackTokenMintAndGatewayGitPolicy(t *testing.T) {
+	ctx := context.Background()
+	stateDir := t.TempDir()
+	projRoot := setupTestProject(t, t.TempDir(), stateDir)
+
+	gw := &spyGatewayGitController{}
+	dc := &remoteUserDevcontainer{detectedUser: "devuser"}
+	au := &spyAuth{mintToken: "ghp_freshMintToken12345"}
+	goSpy := &spyGitOps{
+		repos: []contracts.RepoStatus{
+			{
+				Name:      filepath.Base(projRoot),
+				Path:      "/workspaces/" + filepath.Base(projRoot),
+				Mode:      contracts.RepoModeRW,
+				Branch:    "main",
+				HasRemote: true,
+				RemoteURL: "https://github.com/acme/sample-app.git",
+			},
+			{
+				Name:      "shared-lib",
+				Path:      "/workspaces/shared-lib",
+				Mode:      contracts.RepoModeRO,
+				Branch:    "main",
+				HasRemote: true,
+				RemoteURL: "https://github.com/acme/shared-lib.git",
+			},
+		},
+	}
+
+	mgr := lease.New(lease.Dependencies{
+		StateDir:     stateDir,
+		ProjectMgr:   project.NewManager(filepath.Dir(projRoot), stateDir),
+		Gateway:      gw,
+		Devcontainer: dc,
+		Auth:         au,
+		GitOps:       goSpy,
+	})
+
+	resp, err := mgr.Acquire(ctx, contracts.AcquireRequest{
+		Project: projRoot,
+		Holder:  "agent-a",
+		SlotID:  "slot-ru-1",
+	})
+	if err != nil {
+		t.Fatalf("Acquire failed: %v", err)
+	}
+
+	// 1. Effective remoteUser detected via `id -un` propagated to SetupSlotRepos, ProvisionSigningKey, and LeaseRecord.
+	goSpy.mu.Lock()
+	if goSpy.setupRemoteUser != "devuser" {
+		t.Fatalf("SetupSlotRepos remoteUser = %q, want devuser", goSpy.setupRemoteUser)
+	}
+	if goSpy.setupToken != "ghp_freshMintToken12345" {
+		t.Fatalf("SetupSlotRepos token = %q, want ghp_freshMintToken12345", goSpy.setupToken)
+	}
+	goSpy.mu.Unlock()
+
+	au.mu.Lock()
+	if len(au.provisionedUsers) != 1 || au.provisionedUsers[0] != "devuser" {
+		t.Fatalf("ProvisionSigningKey remoteUsers = %v, want [devuser]", au.provisionedUsers)
+	}
+	au.mu.Unlock()
+
+	rec, ok := mgr.GetSlot(resp.SlotID)
+	if !ok || rec.RemoteUser != "devuser" {
+		t.Fatalf("LeaseRecord.RemoteUser = %q, want devuser", rec.RemoteUser)
+	}
+
+	// 2. Status -> InspectSlotRepos propagates persisted RemoteUser via context.
+	if _, _, err := mgr.Status(ctx, ""); err != nil {
+		t.Fatalf("Status failed: %v", err)
+	}
+	goSpy.mu.Lock()
+	if goSpy.inspectRemoteUser != "devuser" {
+		t.Fatalf("InspectSlotRepos remoteUser = %q, want devuser", goSpy.inspectRemoteUser)
+	}
+	goSpy.mu.Unlock()
+
+	// 3. Gateway git policy synced with rw/ro rules and GitTokenProvider wired to mint fresh slot tokens.
+	gw.mu.Lock()
+	rules := gw.updatedRules[resp.SlotID]
+	provider := gw.provider
+	gw.mu.Unlock()
+	if len(rules) != 2 || rules[0].Owner != "acme" || rules[0].Repo != "sample-app" || rules[0].Mode != contracts.RepoModeRW || rules[1].Repo != "shared-lib" || rules[1].Mode != contracts.RepoModeRO {
+		t.Fatalf("unexpected gateway git rules: %+v", rules)
+	}
+	if provider == nil {
+		t.Fatal("expected GitTokenProvider to be wired on gateway")
+	}
+	tok, err := provider(ctx, resp.SlotID)
+	if err != nil || tok != "ghp_freshMintToken12345" {
+		t.Fatalf("provider(%s) = (%q, %v), want ghp_freshMintToken12345", resp.SlotID, tok, err)
 	}
 }
