@@ -1,0 +1,315 @@
+package devcontainer
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/contracts"
+)
+
+type recordedCall struct {
+	cwd  string
+	env  map[string]string
+	name string
+	args []string
+}
+
+type mockRunner struct {
+	mu    sync.Mutex
+	calls []recordedCall
+	hook  func(cwd string, env map[string]string, name string, args []string) (int, string, string, error)
+}
+
+func (m *mockRunner) Run(_ context.Context, cwd string, env map[string]string, name string, args ...string) (int, string, string, error) {
+	m.mu.Lock()
+	m.calls = append(m.calls, recordedCall{
+		cwd:  cwd,
+		env:  env,
+		name: name,
+		args: append([]string(nil), args...),
+	})
+	hook := m.hook
+	m.mu.Unlock()
+
+	if hook != nil {
+		return hook(cwd, env, name, args)
+	}
+	return 0, "", "", nil
+}
+
+func TestReadConfigurationBuildUpExecDown(t *testing.T) {
+	runner := &mockRunner{
+		hook: func(cwd string, env map[string]string, name string, args []string) (int, string, string, error) {
+			joined := strings.Join(args, " ")
+			switch {
+			case strings.HasPrefix(joined, "read-configuration"):
+				return 0, `{"configuration":{"name":"go-dev","image":"golang:1.25","mounts":["type=volume,source=go-mod,target=/go/pkg/mod"],"forwardPorts":[3000],"hostRequirements":{"memory":"4gb"}}}`, "", nil
+			case strings.HasPrefix(joined, "up "):
+				return 0, "log line\n{\"outcome\":\"success\",\"containerId\":\"cid-slot-1\"}\n", "", nil
+			case strings.HasPrefix(joined, "exec "):
+				return 2, "out", "err", fmt.Errorf("exit status 2")
+			case strings.HasPrefix(joined, "ps -aq"):
+				return 0, "cid-slot-1\ngw-slot-1\n", "", nil
+			case strings.HasPrefix(joined, "volume ls -q"):
+				return 0, "ws-slot-1\n", "", nil
+			case strings.HasPrefix(joined, "network ls -q"):
+				return 0, "net-slot-1\n", "", nil
+			default:
+				return 0, "", "", nil
+			}
+		},
+	}
+
+	r := New(Config{CgroupParent: "/sys/fs/cgroup/agent-devcontainer", Runner: runner})
+	if r.CgroupParent() != "/sys/fs/cgroup/agent-devcontainer" {
+		t.Fatalf("unexpected CgroupParent: %q", r.CgroupParent())
+	}
+	ctx := context.Background()
+
+	cfg, err := r.ReadConfiguration(ctx, "/ws", "/cfg/devcontainer.json")
+	if err != nil {
+		t.Fatalf("ReadConfiguration failed: %v", err)
+	}
+	if cfg.Name != "go-dev" || cfg.HostRequirements.MemoryBytes != 4*1024*1024*1024 {
+		t.Fatalf("unexpected ReadConfiguration result: %+v", cfg)
+	}
+	if len(cfg.Mounts) != 1 || cfg.Mounts[0].Source != "go-mod" {
+		t.Fatalf("unexpected mounts: %+v", cfg.Mounts)
+	}
+
+	if err := r.Build(ctx, "/ws", "/cfg/devcontainer.json", true); err != nil {
+		t.Fatalf("Build failed: %v", err)
+	}
+
+	cid, err := r.Up(ctx, "slot-1", "/ws", "/cfg/devcontainer.json")
+	if err != nil {
+		t.Fatalf("Up failed: %v", err)
+	}
+	if cid != "cid-slot-1" {
+		t.Fatalf("expected cid-slot-1, got %q", cid)
+	}
+
+	exitCode, out, errOut, err := r.Exec(ctx, "slot-1", "/workspaces/app", []string{"go", "test"}, map[string]string{"FOO": "bar"})
+	if err != nil {
+		t.Fatalf("non-zero child exit should return nil error, got %v", err)
+	}
+	if exitCode != 2 || out != "out" || errOut != "err" {
+		t.Fatalf("unexpected exec output: code=%d out=%q err=%q", exitCode, out, errOut)
+	}
+
+	runner.mu.Lock()
+	var upArgs, execArgs []string
+	for _, c := range runner.calls {
+		if len(c.args)!=0 && c.args[0] == "up" {
+			upArgs = c.args
+		}
+		if len(c.args)!=0 && c.args[0] == "exec" {
+			execArgs = c.args
+		}
+	}
+	runner.mu.Unlock()
+	if !strings.Contains(strings.Join(upArgs, " "), "--id-label agent-devcontainer.primary=slot-1") {
+		t.Fatalf("Up must pass --id-label agent-devcontainer.primary=slot-1, got %v", upArgs)
+	}
+	if !strings.Contains(strings.Join(execArgs, " "), "--id-label agent-devcontainer.primary=slot-1") {
+		t.Fatalf("Exec must pass --id-label agent-devcontainer.primary=slot-1, got %v", execArgs)
+	}
+	if slices.Contains(execArgs, "--workspace-folder") {
+		t.Fatalf("Exec must not pass --workspace-folder for in-container cwd, got %v", execArgs)
+	}
+	joinedExec := strings.Join(execArgs, " ")
+	if !strings.Contains(joinedExec, `sh -c cd '/workspaces/app' && exec "$@" _ go test`) {
+		t.Fatalf("expected sh -c cd wrapper in Exec args, got %v", execArgs)
+	}
+
+	if err := r.Down(ctx, "slot-1", "", true); err != nil {
+		t.Fatalf("Down failed: %v", err)
+	}
+}
+
+func TestLogsStatsCleanupAndListLabeledSlots(t *testing.T) {
+	runner := &mockRunner{
+		hook: func(cwd string, env map[string]string, name string, args []string) (int, string, string, error) {
+			joined := strings.Join(args, " ")
+			switch {
+			case strings.HasPrefix(joined, "ps -aq"):
+				return 0, "cid-1\n", "", nil
+			case strings.HasPrefix(joined, "logs --tail 50 cid-1"):
+				return 0, "hello logs", "", nil
+			case strings.HasPrefix(joined, "stats --no-stream"):
+				return 0, "12.50%|256MiB / 2GiB\n", "", nil
+			case strings.HasPrefix(joined, "ps -a --filter label=agent-devcontainer.slot"):
+				return 0, "slot-b\nslot-a\nslot-b\n", "", nil
+			case strings.HasPrefix(joined, "volume ls -q"):
+				return 0, "ws-vol\n", "", nil
+			default:
+				return 0, "", "", nil
+			}
+		},
+	}
+
+	r := New(Config{Runner: runner})
+	ctx := context.Background()
+
+	logs, err := r.Logs(ctx, "slot-a", "app", 50)
+	if err != nil || logs != "hello logs" {
+		t.Fatalf("Logs unexpected: logs=%q err=%v", logs, err)
+	}
+
+	cpu, mem, err := r.StatsCPUAndMem(ctx, "cid-1")
+	if err != nil {
+		t.Fatalf("StatsCPUAndMem failed: %v", err)
+	}
+	if cpu != 12.50 || mem != 256*1024*1024 {
+		t.Fatalf("unexpected stats: cpu=%v mem=%d", cpu, mem)
+	}
+
+	slots, err := r.ListLabeledSlots(ctx)
+	if err != nil {
+		t.Fatalf("ListLabeledSlots failed: %v", err)
+	}
+	if !slices.Equal(slots, []string{"slot-a", "slot-b"}) {
+		t.Fatalf("unexpected labeled slots: %v", slots)
+	}
+
+	if err := r.CleanupSlotContainersAndVolumes(ctx, "slot-a", "ws-vol", []string{"pg-data"}); err != nil {
+		t.Fatalf("CleanupSlotContainersAndVolumes failed: %v", err)
+	}
+
+	runner.mu.Lock()
+	defer runner.mu.Unlock()
+	var sawVolRm bool
+	for _, c := range runner.calls {
+		cmd := strings.Join(c.args, " ")
+		if strings.HasPrefix(cmd, "volume rm -f") && strings.Contains(cmd, "ws-vol") && strings.Contains(cmd, "pg-data") {
+			sawVolRm = true
+		}
+	}
+	if !sawVolRm {
+		t.Fatalf("expected volume rm for workspaceVolume and dataVolumes")
+	}
+}
+
+func TestProcessGroupKillOnContextCancel(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX process-group kill test runs on Unix/Linux")
+	}
+
+	pidFile := filepath.Join(t.TempDir(), "child.pid")
+	runner := processGroupRunner{}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Spawn a shell that spawns a background sleep grandchild and records its PID.
+	script := fmt.Sprintf("sleep 30 & echo $! > %q; wait", pidFile)
+
+	done := make(chan error, 1)
+	go func() {
+		_, _, _, err := runner.Run(ctx, "", nil, "sh", "-c", script)
+		done <- err
+	}()
+
+	// Wait until grandchild PID is written.
+	var childPID int
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		raw, err := os.ReadFile(pidFile)
+		if err == nil {
+			if p, pErr := strconv.Atoi(strings.TrimSpace(string(raw))); pErr == nil && p > 0 {
+				childPID = p
+				break
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if childPID == 0 {
+		t.Fatal("grandchild process never wrote PID file")
+	}
+
+	// Verify grandchild is alive before cancellation.
+	if err := syscall.Kill(childPID, 0); err != nil {
+		t.Fatalf("expected grandchild %d to be alive, got %v", childPID, err)
+	}
+
+	// Cancel context -> Caller Lifeline must SIGKILL the entire process group immediately.
+	cancel()
+
+	select {
+	case err := <-done:
+		if !contracts.IsCode(err, contracts.ErrCallerCancelled) {
+			t.Fatalf("expected %s, got %v", contracts.ErrCallerCancelled, err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("processGroupRunner.Run did not return promptly after ctx cancel")
+	}
+
+	// In containers, PID 1 may not reap reparented grandchildren immediately,
+	// leaving them in 'Z' (zombie) state. Treat gone or zombie as terminated.
+	dead := false
+	for i := 0; i < 40; i++ {
+		if isPIDDeadOrZombie(childPID) {
+			dead = true
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !dead {
+		_ = syscall.Kill(childPID, syscall.SIGKILL)
+		t.Fatalf("grandchild PID %d survived process-group kill", childPID)
+	}
+}
+
+func isPIDDeadOrZombie(pid int) bool {
+	if err := syscall.Kill(pid, 0); err != nil {
+		return true
+	}
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return true
+	}
+	if idx := strings.LastIndexByte(string(data), ')'); idx >= 0 {
+		rest := strings.TrimSpace(string(data[idx+1:]))
+		if strings.HasPrefix(rest, "Z") || strings.HasPrefix(rest, "X") {
+			return true
+		}
+	}
+	return false
+}
+
+func TestLogsPrefersPrimaryAndExcludesGatewayFallback(t *testing.T) {
+	runner := &mockRunner{
+		hook: func(cwd string, env map[string]string, name string, args []string) (int, string, string, error) {
+			joined := strings.Join(args, " ")
+			switch {
+			case strings.Contains(joined, "label=agent-devcontainer.primary=slot-x"):
+				return 0, "", "", nil
+			case strings.Contains(joined, "label=agent-devcontainer.slot=slot-x"):
+				return 0, "gw-1|gateway\nslot-ctr-1|\n", "", nil
+			case strings.HasPrefix(joined, "logs --tail 25 slot-ctr-1"):
+				return 0, "slot-log-line", "", nil
+			default:
+				return 0, "", "", nil
+			}
+		},
+	}
+
+	r := New(Config{Runner: runner})
+	out, err := r.Logs(context.Background(), "slot-x", "", 25)
+	if err != nil {
+		t.Fatalf("Logs fallback failed: %v", err)
+	}
+	if out != "slot-log-line" {
+		t.Fatalf("expected logs from slot-ctr-1 (excluding gateway), got %q", out)
+	}
+}

@@ -1,0 +1,107 @@
+package contracts
+
+import "time"
+
+// OperatorAPIVersion is the current stable version of the Operator & Telemetry JSON API.
+const OperatorAPIVersion = "v1"
+
+// PoolStatusV1 is the top-level versioned JSON snapshot returned by status and operator pool endpoints.
+type PoolStatusV1 struct {
+	Version               string               `json:"version"`
+	Paused                bool                 `json:"paused"`
+	IdleLimitSec          int64                `json:"idle_limit_sec"`
+	EphemeralIdleLimitSec int64                `json:"ephemeral_idle_limit_sec"`
+	RAM                   RAMTelemetryV1       `json:"ram"`
+	ExecQueueDepth        int                  `json:"exec_queue_depth"`
+	Caches                CacheTelemetryV1     `json:"caches"`
+	Cleaners              CleanersTelemetryV1  `json:"cleaners"`
+	HolderQuotas          map[string]int       `json:"holder_quotas"`
+	Slots                 []SlotTelemetryV1    `json:"slots"`
+	Projects              []ProjectTelemetryV1 `json:"projects"`
+}
+
+// RAMTelemetryV1 reports pool memory budget, live cgroups usage, and MemoryHigh threshold.
+type RAMTelemetryV1 struct {
+	PoolLimitBytes    int64 `json:"pool_limit_bytes"`
+	PoolUsedBytes     int64 `json:"pool_used_bytes"`
+	MemoryHighBytes   int64 `json:"memory_high_bytes"`
+	AdmittedPeakBytes int64 `json:"admitted_peak_bytes"`
+}
+
+// CacheTelemetryV1 reports shared cache volume and BuildKit usage vs configured limits.
+type CacheTelemetryV1 struct {
+	VolumesBytes       int64 `json:"volumes_bytes"`
+	VolumesLimitBytes  int64 `json:"volumes_limit_bytes"`
+	BuildKitBytes      int64 `json:"buildkit_bytes"`
+	BuildKitLimitBytes int64 `json:"buildkit_limit_bytes"`
+}
+
+// CleanerRunStatusV1 reports the latest execution status of a background cleaner.
+type CleanerRunStatusV1 struct {
+	Running     bool       `json:"running"`
+	LastRunAt   *time.Time `json:"last_run_at,omitempty"`
+	LastError   string     `json:"last_error,omitempty"`
+	CleanedLast int        `json:"cleaned_last"`
+}
+
+// CleanersTelemetryV1 groups Fast and Slow cleaner status snapshots.
+type CleanersTelemetryV1 struct {
+	Fast CleanerRunStatusV1 `json:"fast"`
+	Slow CleanerRunStatusV1 `json:"slow"`
+}
+
+// SlotTelemetryV1 reports full telemetry for one live or transitioning slot.
+type SlotTelemetryV1 struct {
+	SlotID          string            `json:"slot_id"`
+	ProjectKey      string            `json:"project_key"`
+	ProjectLabel    string            `json:"project_label"`
+	RepoRoot        string            `json:"repo_root,omitempty"`
+	State           SlotState         `json:"state"`
+	Holder          string            `json:"holder,omitempty"`
+	SessionSHA256   string            `json:"session_sha256,omitempty"`
+	Ephemeral       bool              `json:"ephemeral"`
+	CreatedAt       time.Time         `json:"created_at"`
+	LastActivityAt  time.Time         `json:"last_activity_at"`
+	LeaseAgeSec     int64             `json:"lease_age_sec"`
+	Branch          string            `json:"branch,omitempty"`
+	Branches        map[string]string `json:"branches,omitempty"`
+	RAMCurrentBytes int64             `json:"ram_current_bytes"`
+	RAMPeakBytes    int64             `json:"ram_peak_bytes"`
+	RAMLimitBytes   int64             `json:"ram_limit_bytes"`
+	ForwardPorts    map[string]string `json:"forward_ports,omitempty"`
+	AllowedHosts    []string          `json:"allowed_hosts,omitempty"`
+	Repos           []RepoStatus      `json:"repos,omitempty"`
+}
+
+// ProjectTelemetryV1 summarizes a registered project known to the orchestrator.
+type ProjectTelemetryV1 struct {
+	ProjectKey   string   `json:"project_key"`
+	ProjectLabel string   `json:"project_label"`
+	RepoRoot     string   `json:"repo_root"`
+	AuthMode     AuthMode `json:"auth_mode,omitempty"`
+	RAMUnlocked  bool     `json:"ram_unlocked"`
+	ActiveSlots  int      `json:"active_slots"`
+	ParkedSlots  int      `json:"parked_slots"`
+}
+
+// LogsResponseV1 returns container log output for a slot.
+type LogsResponseV1 struct {
+	Version string `json:"version"`
+	SlotID  string `json:"slot_id"`
+	Service string `json:"service,omitempty"`
+	Logs    string `json:"logs"`
+}
+
+// CachePruneResponseV1 reports cache pruning progress and reclaimed bytes.
+type CachePruneResponseV1 struct {
+	Version        string `json:"version"`
+	Triggered      bool   `json:"triggered"`
+	Completed      bool   `json:"completed"`
+	ReclaimedBytes int64  `json:"reclaimed_bytes"`
+}
+
+// QuotaResponseV1 returns the active holder quota map.
+type QuotaResponseV1 struct {
+	Version      string         `json:"version"`
+	HolderQuotas map[string]int `json:"holder_quotas"`
+}

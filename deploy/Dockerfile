@@ -1,0 +1,49 @@
+# syntax=docker/dockerfile:1.7
+
+FROM golang:1.25-bookworm AS builder
+WORKDIR /src
+
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY . .
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/dev-engine ./cmd/dev-engine \
+ && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/agent-mcp ./cmd/agent-mcp
+
+FROM node:24-bookworm-slim AS runtime
+
+ARG DEVCONTAINERS_CLI_VERSION=0.92.0
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      ca-certificates \
+      curl \
+      git \
+      gnupg \
+      openssh-client \
+ && install -m 0755 -d /etc/apt/keyrings \
+ && curl -fsSL https://download.docker.com/linux/debian/gpg | gpg --dearmor -o /etc/apt/keyrings/docker.gpg \
+ && chmod a+r /etc/apt/keyrings/docker.gpg \
+ && echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/debian bookworm stable" \
+      > /etc/apt/sources.list.d/docker.list \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends \
+      docker-ce-cli \
+      docker-compose-plugin \
+ && rm -rf /var/lib/apt/lists/*
+
+RUN npm install -g "@devcontainers/cli@${DEVCONTAINERS_CLI_VERSION}" --ignore-scripts \
+ && npm cache clean --force
+
+COPY --from=builder /out/dev-engine /usr/local/bin/dev-engine
+COPY --from=builder /out/agent-mcp /usr/local/bin/agent-mcp
+
+RUN mkdir -p /projects /state /run/dev-engine \
+ && chmod 0700 /run/dev-engine
+
+ENV PROJECTS_ROOT=/projects \
+    STATE_DIR=/state \
+    ENGINE_SOCKET=/run/dev-engine/engine.sock
+
+ENTRYPOINT ["/usr/local/bin/dev-engine"]
+CMD ["daemon"]

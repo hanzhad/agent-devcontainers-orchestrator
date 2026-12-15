@@ -1,0 +1,356 @@
+package contracts
+
+import (
+	"encoding/json"
+	"time"
+)
+
+// IPC method identifiers served over /run/dev-engine/engine.sock.
+const (
+	MethodAcquire            = "acquire"
+	MethodRelease            = "release"
+	MethodPark               = "park"
+	MethodResume             = "resume"
+	MethodExec               = "exec"
+	MethodFS                 = "fs"
+	MethodLeaseCheck         = "lease_check"
+	MethodStatus             = "status"
+	MethodDoctor             = "doctor"
+	MethodInit               = "init"
+	MethodProjectCreate      = "project_create"
+	MethodProjectSync        = "project_sync"
+	MethodSetRemote          = "set_remote"
+	MethodAuthUnlock         = "auth_unlock"
+	MethodRescueList         = "rescue_list"
+	MethodRescueInspect      = "rescue_inspect"
+	MethodRescueAnnotate     = "rescue_annotate"
+	MethodRescuePurge        = "rescue_purge"
+	MethodOperatorPool       = "operator_pool"
+	MethodOperatorLogs       = "operator_logs"
+	MethodOperatorPause      = "operator_pause"
+	MethodOperatorQuotaSet   = "operator_quota_set"
+	MethodOperatorQuotaGet   = "operator_quota_get"
+	MethodOperatorCachePrune = "operator_cache_prune"
+)
+
+// IPCRequest is the wire envelope sent by dev-engine CLI and agent-mcp to the daemon.
+type IPCRequest struct {
+	Method    string          `json:"method"`
+	RequestID string          `json:"request_id,omitempty"`
+	Payload   json.RawMessage `json:"payload,omitempty"`
+}
+
+// IPCResponse is the wire envelope returned by the daemon over the Unix socket.
+type IPCResponse struct {
+	OK        bool            `json:"ok"`
+	RequestID string          `json:"request_id,omitempty"`
+	Error     *EngineError    `json:"error,omitempty"`
+	Payload   json.RawMessage `json:"payload,omitempty"`
+}
+
+// AcquireRequest requests leasing or creating an isolated slot.
+type AcquireRequest struct {
+	Project    string   `json:"project,omitempty"`
+	Holder     string   `json:"holder"`
+	SessionID  string   `json:"session_id,omitempty"`
+	SlotID     string   `json:"slot_id,omitempty"`
+	Ephemeral  bool     `json:"ephemeral,omitempty"`
+	Wait       bool     `json:"wait,omitempty"`
+	TimeoutSec int64    `json:"timeout_sec,omitempty"`
+	FreshDB    bool     `json:"fresh_db,omitempty"`
+	Refresh    bool     `json:"refresh,omitempty"`
+	AllowHosts []string `json:"allow_hosts,omitempty"`
+	InlineJSON string   `json:"inline_json,omitempty"`
+}
+
+// AcquireResponse returns the active slot lease and one-time raw lease token.
+type AcquireResponse struct {
+	SlotID         string            `json:"slot_id"`
+	LeaseToken     string            `json:"lease_token"`
+	ProjectKey     string            `json:"project_key"`
+	ProjectLabel   string            `json:"project_label"`
+	Holder         string            `json:"holder"`
+	State          SlotState         `json:"state"`
+	Ephemeral      bool              `json:"ephemeral"`
+	Reused         bool              `json:"reused"`
+	ForwardPorts   map[string]string `json:"forward_ports,omitempty"`
+	AllowedHosts   []string          `json:"allowed_hosts,omitempty"`
+	Repos          []RepoStatus      `json:"repos,omitempty"`
+	WorkspacePaths map[string]string `json:"workspace_paths,omitempty"`
+}
+
+// ReleaseRequest requests returning or discarding a slot lease.
+type ReleaseRequest struct {
+	SlotID  string `json:"slot_id"`
+	Holder  string `json:"holder"`
+	Discard bool   `json:"discard,omitempty"`
+}
+
+// ReleaseResponse reports slot release completion.
+type ReleaseResponse struct {
+	SlotID   string    `json:"slot_id"`
+	State    SlotState `json:"state"`
+	Released bool      `json:"released"`
+	Archived bool      `json:"archived,omitempty"`
+}
+
+// ParkRequest requests suspending an active slot while preserving its lease.
+type ParkRequest struct {
+	SlotID string `json:"slot_id"`
+	Holder string `json:"holder"`
+	Reason string `json:"reason,omitempty"`
+}
+
+// ParkResponse reports slot parking completion.
+type ParkResponse struct {
+	SlotID string    `json:"slot_id"`
+	State  SlotState `json:"state"`
+}
+
+// ResumeRequest requests resuming an existing slot, rescue archive, or remote branch.
+type ResumeRequest struct {
+	Target     string   `json:"target"`
+	Project    string   `json:"project,omitempty"`
+	Holder     string   `json:"holder"`
+	SessionID  string   `json:"session_id,omitempty"`
+	AllowHosts []string `json:"allow_hosts,omitempty"`
+}
+
+// ResumeResponse returns the resumed slot lease details.
+type ResumeResponse struct {
+	AcquireResponse
+	RestoredFrom string `json:"restored_from,omitempty"`
+}
+
+// ExecRequest requests running a command inside an active slot via the Admission Queue.
+type ExecRequest struct {
+	SlotID     string            `json:"slot_id"`
+	LeaseToken string            `json:"lease_token"`
+	Cwd        string            `json:"cwd,omitempty"`
+	Command    []string          `json:"command"`
+	Env        map[string]string `json:"env,omitempty"`
+	TimeoutSec int64             `json:"timeout_sec,omitempty"`
+}
+
+// ExecResponse captures command exit status and output from slot execution.
+type ExecResponse struct {
+	SlotID     string `json:"slot_id"`
+	ExitCode   int    `json:"exit_code"`
+	Stdout     string `json:"stdout"`
+	Stderr     string `json:"stderr"`
+	DurationMs int64  `json:"duration_ms"`
+}
+
+// FSOperation names a helper-container slotfs operation.
+type FSOperation string
+
+const (
+	FSOpRead  FSOperation = "read"
+	FSOpGrep  FSOperation = "grep"
+	FSOpGlob  FSOperation = "glob"
+	FSOpDiff  FSOperation = "diff"
+	FSOpWrite FSOperation = "write"
+	FSOpEdit  FSOperation = "edit"
+	FSOpPut   FSOperation = "put"
+	FSOpGet   FSOperation = "get"
+)
+
+// SlotFSRequest carries parameters for any slotfs operation on a slot or @main.
+type SlotFSRequest struct {
+	Op             FSOperation `json:"op"`
+	Target         string      `json:"target"`
+	Project        string      `json:"project,omitempty"`
+	Path           string      `json:"path,omitempty"`
+	Subdir         string      `json:"subdir,omitempty"`
+	Pattern        string      `json:"pattern,omitempty"`
+	StartLine      int         `json:"start_line,omitempty"`
+	EndLine        int         `json:"end_line,omitempty"`
+	Content        string      `json:"content,omitempty"`
+	OldText        string      `json:"old_text,omitempty"`
+	NewText        string      `json:"new_text,omitempty"`
+	ExpectedSHA256 string      `json:"expected_sha256,omitempty"`
+	DataBase64     string      `json:"data_base64,omitempty"`
+	MaxBytes       int64       `json:"max_bytes,omitempty"`
+}
+
+// SlotFSResponse returns structured output from a slotfs operation.
+type SlotFSResponse struct {
+	Target     string   `json:"target"`
+	Path       string   `json:"path,omitempty"`
+	Content    string   `json:"content,omitempty"`
+	DataBase64 string   `json:"data_base64,omitempty"`
+	SHA256     string   `json:"sha256,omitempty"`
+	Matches    []string `json:"matches,omitempty"`
+	Diff       string   `json:"diff,omitempty"`
+	SizeBytes  int64    `json:"size_bytes,omitempty"`
+	Truncated  bool     `json:"truncated,omitempty"`
+}
+
+// LeaseCheckRequest verifies that a session still holds an active lease on a slot.
+type LeaseCheckRequest struct {
+	SlotID      string `json:"slot_id"`
+	Project     string `json:"project,omitempty"`
+	SessionID   string `json:"session_id,omitempty"`
+	TokenSHA256 string `json:"token_sha256,omitempty"`
+}
+
+// LeaseCheckResponse reports whether the queried slot lease is valid and active.
+type LeaseCheckResponse struct {
+	Valid         bool      `json:"valid"`
+	SlotID        string    `json:"slot_id"`
+	State         SlotState `json:"state,omitempty"`
+	Holder        string    `json:"holder,omitempty"`
+	SessionSHA256 string    `json:"session_sha256,omitempty"`
+	Reason        string    `json:"reason,omitempty"`
+}
+
+// StatusRequest queries pool or project slot status.
+type StatusRequest struct {
+	Project string `json:"project,omitempty"`
+}
+
+// DoctorRequest invokes engine and project health diagnostics.
+type DoctorRequest struct {
+	Project string `json:"project,omitempty"`
+	Live    bool   `json:"live,omitempty"`
+}
+
+// DoctorCheck describes one diagnostic check result.
+type DoctorCheck struct {
+	Name    string `json:"name"`
+	Status  string `json:"status"`
+	Message string `json:"message"`
+	Hint    string `json:"hint,omitempty"`
+}
+
+// DoctorResponse aggregates diagnostic check results.
+type DoctorResponse struct {
+	OK     bool          `json:"ok"`
+	Checks []DoctorCheck `json:"checks"`
+}
+
+// InitRequest initializes .devcontainer/agent-devcontainer/ in an existing repository.
+type InitRequest struct {
+	Project string `json:"project"`
+	Force   bool   `json:"force,omitempty"`
+}
+
+// InitResponse returns paths generated by init.
+type InitResponse struct {
+	ProjectKey   string   `json:"project_key"`
+	ProjectLabel string   `json:"project_label"`
+	RepoRoot     string   `json:"repo_root"`
+	CreatedFiles []string `json:"created_files"`
+	SkippedFiles []string `json:"skipped_files,omitempty"`
+}
+
+// ProjectCreateRequest creates a fresh local git repository in PROJECTS_ROOT and initializes it.
+type ProjectCreateRequest struct {
+	Name   string `json:"name"`
+	Holder string `json:"holder,omitempty"`
+}
+
+// ProjectCreateResponse describes the created project repository.
+type ProjectCreateResponse struct {
+	ProjectKey   string `json:"project_key"`
+	ProjectLabel string `json:"project_label"`
+	RepoRoot     string `json:"repo_root"`
+	Branch       string `json:"branch"`
+}
+
+// ProjectSyncRequest imports an in-memory file map or tar.gz base64 archive into PROJECTS_ROOT.
+type ProjectSyncRequest struct {
+	Name          string            `json:"name"`
+	Files         map[string]string `json:"files,omitempty"`
+	ArchiveBase64 string            `json:"archive_base64,omitempty"`
+	RemoteURL     string            `json:"remote_url,omitempty"`
+}
+
+// ProjectSyncResponse describes the synced project repository and stripped secret files.
+type ProjectSyncResponse struct {
+	ProjectKey    string   `json:"project_key"`
+	ProjectLabel  string   `json:"project_label"`
+	RepoRoot      string   `json:"repo_root"`
+	WrittenFiles  []string `json:"written_files"`
+	StrippedFiles []string `json:"stripped_files,omitempty"`
+	InitialCommit bool     `json:"initial_commit"`
+}
+
+// SetRemoteRequest binds or updates the origin remote URL on a project repository.
+type SetRemoteRequest struct {
+	Project   string `json:"project"`
+	RemoteURL string `json:"remote_url"`
+}
+
+// SetRemoteResponse confirms the updated origin remote.
+type SetRemoteResponse struct {
+	ProjectKey string `json:"project_key"`
+	RepoRoot   string `json:"repo_root"`
+	RemoteURL  string `json:"remote_url"`
+}
+
+// AuthUnlockRequest stores a project's RAM credential secret in the daemon.
+type AuthUnlockRequest struct {
+	Project string `json:"project"`
+	Token   string `json:"token"`
+}
+
+// AuthUnlockResponse confirms RAM credential unlocking for a project.
+type AuthUnlockResponse struct {
+	ProjectKey   string    `json:"project_key"`
+	ProjectLabel string    `json:"project_label"`
+	UnlockedAt   time.Time `json:"unlocked_at"`
+}
+
+// RescueListRequest lists rescue archives, optionally filtered by project.
+type RescueListRequest struct {
+	Project string `json:"project,omitempty"`
+}
+
+// RescueInspectRequest fetches metadata, file list, and patch diff for an archive.
+type RescueInspectRequest struct {
+	ArchiveID string `json:"archive_id"`
+}
+
+// RescueInspectResponse returns rescue archive metadata and patch contents for external inspection.
+type RescueInspectResponse struct {
+	Metadata RescueMetadata `json:"metadata"`
+	Patch    string         `json:"patch,omitempty"`
+	NewFiles []string       `json:"new_files,omitempty"`
+}
+
+// RescueAnnotateRequest attaches an external annotation to a rescue archive.
+type RescueAnnotateRequest struct {
+	ArchiveID string `json:"archive_id"`
+	Author    string `json:"author,omitempty"`
+	Note      string `json:"note"`
+}
+
+// RescuePurgeRequest deletes a rescue archive after review or delivery verification.
+type RescuePurgeRequest struct {
+	ArchiveID string `json:"archive_id"`
+	Force     bool   `json:"force,omitempty"`
+}
+
+// OperatorLogsRequest fetches container logs for a slot.
+type OperatorLogsRequest struct {
+	SlotID  string `json:"slot_id"`
+	Service string `json:"service,omitempty"`
+	Tail    int    `json:"tail,omitempty"`
+}
+
+// OperatorPauseRequest toggles the global server pause flag.
+type OperatorPauseRequest struct {
+	Paused bool `json:"paused"`
+}
+
+// OperatorQuotaRequest sets or reads holder hierarchy quotas.
+type OperatorQuotaRequest struct {
+	HolderPrefix string `json:"holder_prefix,omitempty"`
+	MaxSlots     *int   `json:"max_slots,omitempty"`
+}
+
+// OperatorCachePruneRequest triggers an immediate asynchronous or synchronous cache prune pass.
+type OperatorCachePruneRequest struct {
+	Wait bool `json:"wait,omitempty"`
+}

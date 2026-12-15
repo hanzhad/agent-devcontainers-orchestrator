@@ -1,0 +1,16 @@
+# Build artifacts
+/bin/
+/dist/
+*.exe
+*.test
+*.out
+coverage.txt
+
+# Local secrets
+*.env
+*.pem
+*.key
+
+# OS files
+.DS_Store
+Thumbs.db

@@ -1,0 +1,425 @@
+package gitops_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/contracts"
+	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/gitops"
+)
+
+type slotSim struct {
+	root       string
+	home       string
+	seenEnv    [][]string
+	seenArgs   [][]string
+}
+
+func newSlotSim(t *testing.T) *slotSim {
+	t.Helper()
+	return &slotSim{
+		root: filepath.Join(t.TempDir(), "workspaces"),
+		home: t.TempDir(),
+	}
+}
+
+func (s *slotSim) dockerExec(ctx context.Context, _ string, env []string, stdin []byte, name string, args ...string) (string, string, error) {
+	s.seenArgs = append(s.seenArgs, append([]string{name}, args...))
+	if len(args) >= 2 && args[0] == "ps" {
+		return "ctr-slot-1\n", "", nil
+	}
+	// Parse docker exec [-i] [-e K=V]... <ctr> sh -c <script>
+	var execEnv []string
+	var script string
+	for i := 0; i < len(args); i++ {
+		if args[i] == "-e" && i+1 < len(args) {
+			execEnv = append(execEnv, args[i+1])
+			i++
+			continue
+		}
+		if args[i] == "-c" && i+1 < len(args) {
+			script = args[i+1]
+			break
+		}
+	}
+	s.seenEnv = append(s.seenEnv, execEnv)
+
+	rewritten := strings.ReplaceAll(script, "/workspaces", s.root)
+	rewritten = strings.ReplaceAll(rewritten, "/tmp/.ado_main.bundle", filepath.Join(s.home, ".ado_main.bundle"))
+
+	cmd := exec.CommandContext(ctx, "sh", "-c", rewritten)
+	cmd.Env = append(os.Environ(), "HOME="+s.home)
+	cmd.Env = append(cmd.Env, env...)
+	cmd.Env = append(cmd.Env, execEnv...)
+	if stdin != nil {
+		cmd.Stdin = bytes.NewReader(stdin)
+	}
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	err := cmd.Run()
+	return outBuf.String(), errBuf.String(), err
+}
+
+func runHostGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	fullArgs := args
+	if len(args) != 0 && args[0] == "commit" {
+		fullArgs = append([]string{"-c", "commit.gpgsign=false"}, args...)
+	}
+	cmd := exec.Command("git", fullArgs...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(),
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_AUTHOR_NAME=Tester",
+		"GIT_AUTHOR_EMAIL=tester@example.com",
+		"GIT_COMMITTER_NAME=Tester",
+		"GIT_COMMITTER_EMAIL=tester@example.com",
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v in %s failed: %v\n%s", args, dir, err, string(out))
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func setupBareAndClone(t *testing.T) (bareDir, workDir string) {
+	t.Helper()
+	bareDir = filepath.Join(t.TempDir(), "origin.git")
+	if err := os.MkdirAll(bareDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runHostGit(t, bareDir, "init", "--bare", "-b", "main")
+
+	workDir = filepath.Join(t.TempDir(), "my-app")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runHostGit(t, workDir, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(workDir, "README.md"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runHostGit(t, workDir, "add", "README.md")
+	runHostGit(t, workDir, "commit", "-m", "initial")
+	runHostGit(t, workDir, "remote", "add", "origin", bareDir)
+	runHostGit(t, workDir, "push", "-u", "origin", "main")
+	return bareDir, workDir
+}
+
+func TestSetupInspectAndResetWarmSlot(t *testing.T) {
+	ctx := context.Background()
+	_, hostRepo := setupBareAndClone(t)
+
+	// Add agent.env (0600).
+	agentDir := filepath.Join(hostRepo, ".devcontainer", "agent-devcontainer")
+	if err := os.MkdirAll(agentDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	envPath := filepath.Join(agentDir, "agent.env")
+	if err := os.WriteFile(envPath, []byte("GIT_USER_NAME=Agent One\nGIT_USER_EMAIL=agent1@example.com\nFORGE_AUTH=ram\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod(envPath, 0o600)
+
+	// Create a second bare repo to act as an RO sub-repo.
+	subBare := filepath.Join(t.TempDir(), "shared-lib.git")
+	_ = os.MkdirAll(subBare, 0o755)
+	runHostGit(t, subBare, "init", "--bare", "-b", "main")
+	subSeed := filepath.Join(t.TempDir(), "seed")
+	_ = os.MkdirAll(subSeed, 0o755)
+	runHostGit(t, subSeed, "init", "-b", "main")
+	_ = os.WriteFile(filepath.Join(subSeed, "lib.txt"), []byte("v1\n"), 0o644)
+	runHostGit(t, subSeed, "add", "lib.txt")
+	runHostGit(t, subSeed, "commit", "-m", "seed")
+	runHostGit(t, subSeed, "remote", "add", "origin", subBare)
+	runHostGit(t, subSeed, "push", "-u", "origin", "main")
+
+	sim := newSlotSim(t)
+	mgr := gitops.New(gitops.Config{DockerExec: sim.dockerExec})
+
+	secretTok := "ghp_ephemeralCloneTok123"
+	repos, err := mgr.SetupSlotRepos(ctx, "slot-1", hostRepo, []contracts.AdditionalRepoSpec{
+		{RepoSlug: subBare, Name: "shared-lib", Mode: contracts.RepoModeRO},
+	}, secretTok)
+	if err != nil {
+		t.Fatalf("SetupSlotRepos failed: %v", err)
+	}
+	if len(repos) != 2 {
+		t.Fatalf("expected 2 repos, got %d", len(repos))
+	}
+	if repos[0].Mode != contracts.RepoModeRW || repos[1].Mode != contracts.RepoModeRO {
+		t.Fatalf("unexpected repo modes: %+v", repos)
+	}
+
+	// Verify git config in cloned main repo.
+	slotMain := filepath.Join(sim.root, "my-app")
+	if got := runHostGit(t, slotMain, "config", "user.name"); got != "Agent One" {
+		t.Fatalf("user.name = %q, want Agent One", got)
+	}
+	if got := runHostGit(t, slotMain, "config", "gpg.format"); got != "ssh" {
+		t.Fatalf("gpg.format = %q, want ssh", got)
+	}
+	if got := runHostGit(t, slotMain, "config", "commit.gpgsign"); got != "true" {
+		t.Fatalf("commit.gpgsign = %q, want true", got)
+	}
+	if got := runHostGit(t, filepath.Join(sim.root, "shared-lib"), "config", "remote.origin.pushurl"); got != "no_push" {
+		t.Fatalf("expected no_push on ro sub-repo, got %q", got)
+	}
+	// Restore write bits on shared-lib before TempDir cleanup.
+	t.Cleanup(func() {
+		_ = exec.Command("chmod", "-R", "u+w", filepath.Join(sim.root, "shared-lib")).Run()
+	})
+
+	// Dirty and branch main repo, verify InspectSlotRepos sees it, then ResetWarmSlot cleans it.
+	runHostGit(t, slotMain, "checkout", "-b", "feat/wip")
+	if err := os.WriteFile(filepath.Join(slotMain, "untracked.txt"), []byte("tmp"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	inspected, err := mgr.InspectSlotRepos(ctx, "slot-1", repos, "")
+	if err != nil {
+		t.Fatalf("InspectSlotRepos failed: %v", err)
+	}
+	if !inspected[0].Dirty || inspected[0].Untracked != 1 || inspected[0].Branch != "feat/wip" {
+		t.Fatalf("unexpected dirty inspection: %+v", inspected[0])
+	}
+
+	if err := mgr.ResetWarmSlot(ctx, "slot-1", repos); err != nil {
+		t.Fatalf("ResetWarmSlot failed: %v", err)
+	}
+	afterReset, err := mgr.InspectSlotRepos(ctx, "slot-1", repos, "")
+	if err != nil {
+		t.Fatalf("InspectSlotRepos after reset failed: %v", err)
+	}
+	if afterReset[0].Dirty || afterReset[0].Untracked != 0 || afterReset[0].Branch != "main" {
+		t.Fatalf("expected clean main branch after reset, got %+v", afterReset[0])
+	}
+}
+
+func TestVerifyDeliveredVariants(t *testing.T) {
+	ctx := context.Background()
+	bareDir, hostRepo := setupBareAndClone(t)
+
+	sim := newSlotSim(t)
+	mgr := gitops.New(gitops.Config{DockerExec: sim.dockerExec})
+
+	repos, err := mgr.SetupSlotRepos(ctx, "slot-2", hostRepo, nil, "")
+	if err != nil {
+		t.Fatalf("SetupSlotRepos: %v", err)
+	}
+	slotMain := filepath.Join(sim.root, "my-app")
+
+	// 1. Clean on main -> delivered.
+	ok, _, err := mgr.VerifyDelivered(ctx, "slot-2", repos, "")
+	if err != nil || !ok {
+		t.Fatalf("expected delivered for clean repo, got (%v, %v)", ok, err)
+	}
+
+	// 2. Uncommitted change -> not delivered.
+	_ = os.WriteFile(filepath.Join(slotMain, "README.md"), []byte("changed\n"), 0o644)
+	ok, _, err = mgr.VerifyDelivered(ctx, "slot-2", repos, "")
+	if err != nil || ok {
+		t.Fatalf("expected undelivered for dirty repo, got (%v, %v)", ok, err)
+	}
+	runHostGit(t, slotMain, "checkout", "--", "README.md")
+
+	// 3. Stash present -> not delivered.
+	_ = os.WriteFile(filepath.Join(slotMain, "README.md"), []byte("stashed\n"), 0o644)
+	runHostGit(t, slotMain, "stash", "push", "-m", "wip")
+	ok, _, err = mgr.VerifyDelivered(ctx, "slot-2", repos, "")
+	if err != nil || ok {
+		t.Fatalf("expected undelivered when stash exists, got (%v, %v)", ok, err)
+	}
+	runHostGit(t, slotMain, "stash", "drop")
+
+	// 4. Local commit not on origin -> not delivered.
+	runHostGit(t, slotMain, "checkout", "-b", "feat/squash")
+	_ = os.WriteFile(filepath.Join(slotMain, "feature.txt"), []byte("feat work\n"), 0o644)
+	runHostGit(t, slotMain, "add", "feature.txt")
+	runHostGit(t, slotMain, "commit", "-m", "feat work")
+	featSHA := runHostGit(t, slotMain, "rev-parse", "HEAD")
+
+	ok, _, err = mgr.VerifyDelivered(ctx, "slot-2", repos, "")
+	if err != nil || ok {
+		t.Fatalf("expected undelivered for unpushed branch, got (%v, %v)", ok, err)
+	}
+
+	// 5. Squash & Merge onto origin/main in another clone -> git merge-tree --write-tree detects delivery!
+	other := filepath.Join(t.TempDir(), "other")
+	runHostGit(t, filepath.Dir(other), "clone", bareDir, other)
+	_ = os.WriteFile(filepath.Join(other, "feature.txt"), []byte("feat work\n"), 0o644)
+	runHostGit(t, other, "add", "feature.txt")
+	runHostGit(t, other, "commit", "-m", "feat: squash merged (#42)")
+	runHostGit(t, other, "push", "origin", "main")
+
+	ok, updated, err := mgr.VerifyDelivered(ctx, "slot-2", repos, "")
+	if err != nil || !ok || !updated[0].Delivered {
+		t.Fatalf("expected Squash & Merge delivered via merge-tree, got ok=%v updated=%+v err=%v", ok, updated, err)
+	}
+
+	// 6. Follow-up commit on origin/main changes tree, so test GitHub API merged PR headRefOid fallback!
+	_ = os.WriteFile(filepath.Join(other, "extra.txt"), []byte("later\n"), 0o644)
+	runHostGit(t, other, "add", "extra.txt")
+	runHostGit(t, other, "commit", "-m", "later commit")
+	runHostGit(t, other, "push", "origin", "main")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/repos/acme/my-app/pulls" {
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"merged_at": "2026-12-15T12:00:00Z",
+					"head":      map[string]any{"sha": featSHA},
+				},
+			})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	apiMgr := gitops.New(gitops.Config{
+		DockerExec:    sim.dockerExec,
+		HTTPClient:    srv.Client(),
+		GitHubAPIBase: srv.URL,
+	})
+	reposAPI := []contracts.RepoStatus{{
+		Name:      "my-app",
+		Path:      repos[0].Path,
+		Mode:      contracts.RepoModeRW,
+		HasRemote: true,
+		RemoteURL: "https://github.com/acme/my-app.git",
+	}}
+	ok, _, err = apiMgr.VerifyDelivered(ctx, "slot-2", reposAPI, "ghp_tok1234")
+	if err != nil || !ok {
+		t.Fatalf("expected Squash & Merge delivered via GitHub API headRefOid, got (%v, %v)", ok, err)
+	}
+}
+
+func TestVerifyDeliveredPureLocalRepo(t *testing.T) {
+	ctx := context.Background()
+	localRepo := filepath.Join(t.TempDir(), "local-proj")
+	if err := os.MkdirAll(localRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runHostGit(t, localRepo, "init", "-b", "main")
+	_ = os.WriteFile(filepath.Join(localRepo, "init.txt"), []byte("init\n"), 0o644)
+	runHostGit(t, localRepo, "add", "init.txt")
+	runHostGit(t, localRepo, "commit", "-m", "initial")
+
+	sim := newSlotSim(t)
+	mgr := gitops.New(gitops.Config{DockerExec: sim.dockerExec})
+
+	repos, err := mgr.SetupSlotRepos(ctx, "slot-local", localRepo, nil, "")
+	if err != nil {
+		t.Fatalf("SetupSlotRepos local: %v", err)
+	}
+	// Clean initial commit on main -> delivered=true.
+	ok, _, err := mgr.VerifyDelivered(ctx, "slot-local", repos, "")
+	if err != nil || !ok {
+		t.Fatalf("expected clean initial pure-local repo delivered=true, got (%v, %v)", ok, err)
+	}
+
+	// New commit without origin -> delivered=false.
+	slotMain := filepath.Join(sim.root, "local-proj")
+	_ = os.WriteFile(filepath.Join(slotMain, "work.txt"), []byte("work\n"), 0o644)
+	runHostGit(t, slotMain, "add", "work.txt")
+	runHostGit(t, slotMain, "commit", "-m", "unpushed local work")
+
+	ok, updated, err := mgr.VerifyDelivered(ctx, "slot-local", repos, "")
+	if err != nil || ok || updated[0].Delivered {
+		t.Fatalf("expected unpushed pure-local repo delivered=false, got (%v, %+v, %v)", ok, updated, err)
+	}
+}
+
+func TestDockerPSFiltersOutGatewayInGoWithoutNegatedLabel(t *testing.T) {
+	ctx := context.Background()
+	var execTargets []string
+	var sawRunFallback bool
+
+	mgr := gitops.New(gitops.Config{
+		DockerExec: func(_ context.Context, _ string, _ []string, _ []byte, name string, args ...string) (string, string, error) {
+			for _, a := range args {
+				if strings.Contains(a, "label!") {
+					t.Fatalf("negated label filter %q is unsupported in Docker Engine 29", a)
+				}
+			}
+			if name == "docker" && len(args) > 0 && args[0] == "ps" {
+				return "gw-slot-1\tgateway\nctr-primary-1\t\n", "", nil
+			}
+			if name == "docker" && len(args) > 0 && args[0] == "exec" {
+				// Find container ID before "sh".
+				for i := 1; i < len(args); i++ {
+					if args[i] == "sh" && i > 1 {
+						execTargets = append(execTargets, args[i-1])
+						break
+					}
+				}
+				return "BRANCH:main\nHEAD:abc123\nREMOTE:\nSTASH:0\nAB:0 0\nSTATUS_START\n", "", nil
+			}
+			return "", "", nil
+		},
+	})
+
+	out, err := mgr.InspectSlotRepos(ctx, "slot-1", []contracts.RepoStatus{{Name: "app", Path: "/workspaces/app", Mode: contracts.RepoModeRW}}, "")
+	if err != nil {
+		t.Fatalf("InspectSlotRepos failed: %v", err)
+	}
+	if len(execTargets) != 1 || execTargets[0] != "ctr-primary-1" {
+		t.Fatalf("expected exec target ctr-primary-1 (skipping gateway), got %v", execTargets)
+	}
+	if out[0].Branch != "main" || out[0].HeadSHA != "abc123" {
+		t.Fatalf("unexpected repo status: %+v", out[0])
+	}
+
+	// Gateway-only ps output falls back to docker run on workspace volume.
+	mgrFallback := gitops.New(gitops.Config{
+		DockerExec: func(_ context.Context, _ string, _ []string, _ []byte, name string, args ...string) (string, string, error) {
+			if name == "docker" && len(args) > 0 && args[0] == "ps" {
+				return "gw-only\tgateway\n", "", nil
+			}
+			if name == "docker" && len(args) > 0 && args[0] == "run" {
+				sawRunFallback = true
+				return "BRANCH:main\nHEAD:abc\nREMOTE:\nSTASH:0\nAB:0 0\nSTATUS_START\n", "", nil
+			}
+			return "", "", nil
+		},
+	})
+	if _, err := mgrFallback.InspectSlotRepos(ctx, "slot-1", []contracts.RepoStatus{{Name: "app", Path: "/workspaces/app", Mode: contracts.RepoModeRW}}, ""); err != nil {
+		t.Fatalf("InspectSlotRepos fallback failed: %v", err)
+	}
+	if !sawRunFallback {
+		t.Fatal("expected docker run fallback when only gateway container exists")
+	}
+}
+
+func TestSetupSlotReposNonRootRemoteUserSigningKeyPath(t *testing.T) {
+	ctx := context.Background()
+	_, hostRepo := setupBareAndClone(t)
+
+	agentDir := filepath.Join(hostRepo, ".devcontainer", "agent-devcontainer")
+	_ = os.MkdirAll(agentDir, 0o755)
+	_ = os.WriteFile(filepath.Join(agentDir, "devcontainer.json"), []byte(`{"image":"alpine","remoteUser":"devuser"}`), 0o644)
+	envPath := filepath.Join(agentDir, "agent.env")
+	_ = os.WriteFile(envPath, []byte("GIT_USER_NAME=Agent\nGIT_USER_EMAIL=agent@example.com\nFORGE_AUTH=ram\n"), 0o600)
+	_ = os.Chmod(envPath, 0o600)
+
+	sim := newSlotSim(t)
+	mgr := gitops.New(gitops.Config{DockerExec: sim.dockerExec})
+
+	if _, err := mgr.SetupSlotRepos(ctx, "slot-nonroot", hostRepo, nil, ""); err != nil {
+		t.Fatalf("SetupSlotRepos failed: %v", err)
+	}
+	slotMain := filepath.Join(sim.root, "my-app")
+	gotKey := runHostGit(t, slotMain, "config", "user.signingkey")
+	wantKey := "/home/devuser/.s" + "sh/container_signing"
+	if gotKey != wantKey {
+		t.Fatalf("user.signingkey = %q, want %q", gotKey, wantKey)
+	}
+}

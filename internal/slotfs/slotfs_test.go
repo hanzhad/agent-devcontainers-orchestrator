@@ -1,0 +1,545 @@
+package slotfs
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/contracts"
+	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/project"
+)
+
+func TestRunOpOnRoot_SymlinkEscapeBlocked(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX symlinks tested in Linux container")
+	}
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "secret.txt")
+	if err := os.WriteFile(outsideFile, []byte("top-secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "ok.txt"), []byte("hello\nworld\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Absolute symlink outside root
+	if err := os.Symlink(outsideFile, filepath.Join(root, "abs-escape.txt")); err != nil {
+		t.Fatal(err)
+	}
+	// Directory symlink outside root
+	if err := os.Symlink(outsideDir, filepath.Join(root, "dir-escape")); err != nil {
+		t.Fatal(err)
+	}
+	// Relative symlink escaping root
+	if err := os.Symlink("../../"+filepath.Base(outsideDir)+"/secret.txt", filepath.Join(root, "sub", "rel-escape.txt")); err != nil {
+		t.Fatal(err)
+	}
+	// Dangling symlink pointing outside root
+	if err := os.Symlink(filepath.Join(outsideDir, "new-pwn.txt"), filepath.Join(root, "dangling-escape.txt")); err != nil {
+		t.Fatal(err)
+	}
+	// Safe internal symlink inside root
+	if err := os.Symlink("../ok.txt", filepath.Join(root, "sub", "internal-link.txt")); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+
+	for _, tc := range []struct {
+		name string
+		req  contracts.SlotFSRequest
+	}{
+		{"read abs symlink", contracts.SlotFSRequest{Op: contracts.FSOpRead, Target: "slot-1", Path: "abs-escape.txt"}},
+		{"read dir symlink", contracts.SlotFSRequest{Op: contracts.FSOpRead, Target: "slot-1", Path: "dir-escape/secret.txt"}},
+		{"read rel symlink", contracts.SlotFSRequest{Op: contracts.FSOpRead, Target: "slot-1", Path: "sub/rel-escape.txt"}},
+		{"write dangling symlink", contracts.SlotFSRequest{Op: contracts.FSOpWrite, Target: "slot-1", Path: "dangling-escape.txt", Content: "pwn"}},
+		{"put through dir symlink", contracts.SlotFSRequest{Op: contracts.FSOpPut, Target: "slot-1", Path: "dir-escape/x.bin", DataBase64: base64.StdEncoding.EncodeToString([]byte("x"))}},
+		{"grep dir symlink", contracts.SlotFSRequest{Op: contracts.FSOpGrep, Target: "slot-1", Subdir: "dir-escape", Pattern: "secret"}},
+		{"dotdot path", contracts.SlotFSRequest{Op: contracts.FSOpRead, Target: "slot-1", Path: "../secret.txt"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := RunOpOnRoot(ctx, root, tc.req, nil)
+			if !contracts.IsCode(err, contracts.ErrPathEscape) {
+				t.Fatalf("expected ERR_PATH_ESCAPE, got %v", err)
+			}
+		})
+	}
+
+	// Internal symlink inside workspace is allowed
+	resp, err := RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
+		Op:     contracts.FSOpRead,
+		Target: "slot-1",
+		Path:   "sub/internal-link.txt",
+	}, nil)
+	if err != nil {
+		t.Fatalf("internal symlink read failed: %v", err)
+	}
+	if resp.Content != "hello\nworld\n" {
+		t.Fatalf("unexpected content: %q", resp.Content)
+	}
+}
+
+func TestRunOpOnRoot_EditableDevcontainerAndEnv_GitAndROBlocked(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+
+	if err := os.MkdirAll(filepath.Join(root, ".git", "objects"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".git", "config"), []byte("[core]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "ro-lib", ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "ro-lib", "lib.go"), []byte("package lib\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "rw-app"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	repos := []contracts.RepoStatus{
+		{Name: "ro-lib", Path: "/workspaces/ro-lib", Mode: contracts.RepoModeRO},
+		{Name: "rw-app", Path: "/workspaces/rw-app", Mode: contracts.RepoModeRW},
+	}
+
+	// .devcontainer and local .env MUST be editable inside isolated slot volume
+	wResp, err := RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
+		Op:      contracts.FSOpWrite,
+		Target:  "slot-1",
+		Path:    ".devcontainer/devcontainer.json",
+		Content: `{"name":"slot-test"}`,
+	}, repos)
+	if err != nil {
+		t.Fatalf("expected .devcontainer write to succeed, got %v", err)
+	}
+	if wResp.SHA256 == "" {
+		t.Fatal("expected sha256 on write")
+	}
+
+	envResp, err := RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
+		Op:      contracts.FSOpWrite,
+		Target:  "slot-1",
+		Path:    ".env",
+		Content: "PORT=3000\n",
+	}, repos)
+	if err != nil {
+		t.Fatalf("expected .env write to succeed, got %v", err)
+	}
+	if _, err := RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
+		Op:             contracts.FSOpEdit,
+		Target:         "slot-1",
+		Path:           ".env",
+		ExpectedSHA256: envResp.SHA256,
+		OldText:        "PORT=3000",
+		NewText:        "PORT=4000",
+	}, repos); err != nil {
+		t.Fatalf("expected .env edit to succeed, got %v", err)
+	}
+
+	// .git/ internals MUST be blocked
+	for _, p := range []string{".git/config", ".git", "ro-lib/.git/HEAD", "rw-app/.git/hooks/pre-commit"} {
+		_, err := RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
+			Op:      contracts.FSOpWrite,
+			Target:  "slot-1",
+			Path:    p,
+			Content: "hack",
+		}, repos)
+		if !contracts.IsCode(err, contracts.ErrReadOnlyRepo) {
+			t.Fatalf("expected ERR_READONLY_REPO for %q, got %v", p, err)
+		}
+	}
+
+	// ro sub-repo MUST be blocked for write, edit, put
+	_, err = RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
+		Op:      contracts.FSOpWrite,
+		Target:  "slot-1",
+		Path:    "ro-lib/lib.go",
+		Content: "package hacked\n",
+	}, repos)
+	if !contracts.IsCode(err, contracts.ErrReadOnlyRepo) {
+		t.Fatalf("expected ERR_READONLY_REPO on ro sub-repo write, got %v", err)
+	}
+
+	_, err = RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
+		Op:         contracts.FSOpPut,
+		Target:     "slot-1",
+		Path:       "ro-lib/blob.bin",
+		DataBase64: base64.StdEncoding.EncodeToString([]byte("abc")),
+	}, repos)
+	if !contracts.IsCode(err, contracts.ErrReadOnlyRepo) {
+		t.Fatalf("expected ERR_READONLY_REPO on ro sub-repo put, got %v", err)
+	}
+
+	// Reading ro sub-repo succeeds
+	rResp, err := RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
+		Op:     contracts.FSOpRead,
+		Target: "slot-1",
+		Path:   "ro-lib/lib.go",
+	}, repos)
+	if err != nil || rResp.Content != "package lib\n" {
+		t.Fatalf("expected ro sub-repo read to succeed, got resp=%+v err=%v", rResp, err)
+	}
+
+	// rw sub-repo write succeeds
+	if _, err := RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
+		Op:      contracts.FSOpWrite,
+		Target:  "slot-1",
+		Path:    "rw-app/main.go",
+		Content: "package main\n",
+	}, repos); err != nil {
+		t.Fatalf("expected rw sub-repo write to succeed, got %v", err)
+	}
+}
+
+func TestRunOpOnRoot_CASAndBinaryAndReadSlice(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+
+	wResp, err := RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
+		Op:      contracts.FSOpWrite,
+		Target:  "slot-1",
+		Path:    "code.txt",
+		Content: "line1\nline2\nline3\nline4",
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Read slice preserves full file sha256
+	rSlice, err := RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
+		Op:        contracts.FSOpRead,
+		Target:    "slot-1",
+		Path:      "code.txt",
+		StartLine: 2,
+		EndLine:   3,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rSlice.Content != "line2\nline3" {
+		t.Fatalf("unexpected slice: %q", rSlice.Content)
+	}
+	if rSlice.SHA256 != wResp.SHA256 {
+		t.Fatalf("slice sha256 %s != full sha256 %s", rSlice.SHA256, wResp.SHA256)
+	}
+
+	// CAS mismatch
+	_, err = RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
+		Op:             contracts.FSOpEdit,
+		Target:         "slot-1",
+		Path:           "code.txt",
+		ExpectedSHA256: strings.Repeat("0", 64),
+		OldText:        "line2",
+		NewText:        "LINE2",
+	}, nil)
+	if !contracts.IsCode(err, contracts.ErrCASMismatch) {
+		t.Fatalf("expected ERR_CAS_MISMATCH, got %v", err)
+	}
+
+	// CAS success
+	eResp, err := RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
+		Op:             contracts.FSOpEdit,
+		Target:         "slot-1",
+		Path:           "code.txt",
+		ExpectedSHA256: rSlice.SHA256,
+		OldText:        "line2",
+		NewText:        "LINE2",
+	}, nil)
+	if err != nil {
+		t.Fatalf("expected CAS edit success, got %v", err)
+	}
+	if eResp.SHA256 == rSlice.SHA256 {
+		t.Fatal("expected sha256 to change after edit")
+	}
+
+	// Put / Get binary
+	rawBin := []byte{0x00, 0x01, 0xfe, 0xff, 'a', 'b'}
+	pResp, err := RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
+		Op:         contracts.FSOpPut,
+		Target:     "slot-1",
+		Path:       "assets/logo.bin",
+		DataBase64: base64.StdEncoding.EncodeToString(rawBin),
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gResp, err := RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
+		Op:     contracts.FSOpGet,
+		Target: "slot-1",
+		Path:   "assets/logo.bin",
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := base64.StdEncoding.DecodeString(gResp.DataBase64)
+	if err != nil || !bytes.Equal(decoded, rawBin) || gResp.SHA256 != pResp.SHA256 {
+		t.Fatalf("binary roundtrip mismatch: got=%x err=%v", decoded, err)
+	}
+
+	// Grep & Glob
+	grepResp, err := RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
+		Op:      contracts.FSOpGrep,
+		Target:  "slot-1",
+		Pattern: "LINE2",
+	}, nil)
+	if err != nil || len(grepResp.Matches) != 1 || grepResp.Matches[0] != "code.txt:2:LINE2" {
+		t.Fatalf("unexpected grep matches: %+v err=%v", grepResp, err)
+	}
+
+	globResp, err := RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
+		Op:      contracts.FSOpGlob,
+		Target:  "slot-1",
+		Pattern: "**/*.bin",
+	}, nil)
+	if err != nil || len(globResp.Matches) != 1 || globResp.Matches[0] != "assets/logo.bin" {
+		t.Fatalf("unexpected glob matches: %+v err=%v", globResp, err)
+	}
+}
+
+func TestRunOpOnRoot_DiffWithSubdir(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+
+	subA := filepath.Join(root, "repo-a")
+	subB := filepath.Join(root, "repo-b")
+	for _, dir := range []string{subA, subB} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		runGit(t, dir, "init", "-b", "main")
+		runGit(t, dir, "config", "user.name", "Test")
+		runGit(t, dir, "config", "user.email", "test@example.com")
+		if err := os.WriteFile(filepath.Join(dir, "file.txt"), []byte("base\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGit(t, dir, "add", "file.txt")
+		runGit(t, dir, "commit", "-m", "init")
+	}
+
+	if err := os.WriteFile(filepath.Join(subA, "file.txt"), []byte("changed-a\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subB, "file.txt"), []byte("changed-b\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	resp, err := RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
+		Op:     contracts.FSOpDiff,
+		Target: "slot-1",
+		Subdir: "repo-b",
+	}, nil)
+	if err != nil {
+		t.Fatalf("diff subdir failed: %v", err)
+	}
+	if !strings.Contains(resp.Diff, "changed-b") || strings.Contains(resp.Diff, "changed-a") {
+		t.Fatalf("expected only repo-b diff, got:\n%s", resp.Diff)
+	}
+}
+
+type fakeRunner struct {
+	lastName string
+	lastArgs []string
+	workDir  string
+}
+
+func (f *fakeRunner) Run(ctx context.Context, stdin []byte, name string, args ...string) (string, string, error) {
+	f.lastName = name
+	f.lastArgs = append([]string(nil), args...)
+
+	var in helperInput
+	if err := json.Unmarshal(stdin, &in); err != nil {
+		return "", "", err
+	}
+	resp, opErr := RunOpOnRoot(ctx, f.workDir, in.Req, in.Repos)
+	out := helperOutput{Resp: resp}
+	if opErr != nil {
+		if ee, ok := contracts.AsEngineError(opErr); ok {
+			out.Error = ee
+		} else {
+			out.Error = contracts.WrapError(contracts.ErrInternal, opErr.Error(), opErr)
+		}
+	}
+	raw, _ := json.Marshal(out)
+	return string(raw), "", nil
+}
+
+func TestManagerExecute_MainAndLeaseStates(t *testing.T) {
+	ctx := context.Background()
+	projectsRoot := t.TempDir()
+	stateDir := t.TempDir()
+	projDir := filepath.Join(projectsRoot, "demo")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(projDir, "README.md"), []byte("# Demo\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	pm := project.NewManager(projectsRoot, stateDir)
+	runner := &fakeRunner{workDir: projDir}
+	touched := 0
+
+	leases := map[string]*contracts.LeaseRecord{
+		"slot-active": {
+			SlotID:          "slot-active",
+			State:           contracts.SlotStateActive,
+			WorkspaceVolume: "vol-slot-active",
+		},
+		"slot-parked": {
+			SlotID:          "slot-parked",
+			State:           contracts.SlotStateParked,
+			WorkspaceVolume: "vol-slot-parked",
+		},
+	}
+
+	mgr := New(Config{
+		EngineImage:     "dev-engine:test",
+		DockerBin:       "docker",
+		ProjectsRoot:    projectsRoot,
+		ProjectResolver: pm,
+		Runner:          runner,
+		LeaseLookup: func(slotID string) (*contracts.LeaseRecord, bool) {
+			l, ok := leases[slotID]
+			return l, ok
+		},
+		TouchActivity: func(slotID string) {
+			touched++
+		},
+	})
+
+	// @main mutating ops blocked immediately
+	for _, op := range []contracts.FSOperation{contracts.FSOpWrite, contracts.FSOpEdit, contracts.FSOpPut} {
+		_, err := mgr.Execute(ctx, contracts.SlotFSRequest{
+			Op:      op,
+			Target:  "@main",
+			Project: projDir,
+			Path:    "README.md",
+		})
+		if !contracts.IsCode(err, contracts.ErrReadOnlyRepo) {
+			t.Fatalf("expected ERR_READONLY_REPO for @main %s, got %v", op, err)
+		}
+	}
+
+	// @main read invokes helper with --network none and :ro mount
+	resp, err := mgr.Execute(ctx, contracts.SlotFSRequest{
+		Op:      contracts.FSOpRead,
+		Target:  "@main",
+		Project: projDir,
+		Path:    "README.md",
+	})
+	if err != nil {
+		t.Fatalf("@main read failed: %v", err)
+	}
+	if resp.Content != "# Demo\n" {
+		t.Fatalf("unexpected @main content: %q", resp.Content)
+	}
+	joinedArgs := strings.Join(runner.lastArgs, " ")
+	if !strings.Contains(joinedArgs, "--network none") || !strings.Contains(joinedArgs, ":/workspaces:ro") {
+		t.Fatalf("expected --network none and :ro mount in args, got: %s", joinedArgs)
+	}
+
+	// Parked slot rejected
+	_, err = mgr.Execute(ctx, contracts.SlotFSRequest{
+		Op:     contracts.FSOpRead,
+		Target: "slot-parked",
+		Path:   "README.md",
+	})
+	if !contracts.IsCode(err, contracts.ErrInvalidState) {
+		t.Fatalf("expected ERR_INVALID_STATE for parked slot, got %v", err)
+	}
+
+	// Active slot write uses :rw and touches activity
+	_, err = mgr.Execute(ctx, contracts.SlotFSRequest{
+		Op:      contracts.FSOpWrite,
+		Target:  "slot-active",
+		Path:    "note.txt",
+		Content: "ok",
+	})
+	if err != nil {
+		t.Fatalf("active slot write failed: %v", err)
+	}
+	if touched != 1 {
+		t.Fatalf("expected TouchActivity to be called once, got %d", touched)
+	}
+	joinedArgs = strings.Join(runner.lastArgs, " ")
+	if !strings.Contains(joinedArgs, "vol-slot-active:/workspaces:rw") {
+		t.Fatalf("expected :rw mount for write, got: %s", joinedArgs)
+	}
+}
+
+func runGit(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+	}
+}
+func TestRunHelper_StdinStdout(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "hello.txt"), []byte("from helper\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	inBytes, err := json.Marshal(helperInput{
+		Root: root,
+		Req: contracts.SlotFSRequest{
+			Op:     contracts.FSOpRead,
+			Target: "slot-1",
+			Path:   "hello.txt",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	origIn := os.Stdin
+	origOut := os.Stdout
+	inR, inW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdin = inR
+	os.Stdout = outW
+	defer func() {
+		os.Stdin = origIn
+		os.Stdout = origOut
+	}()
+
+	_, _ = inW.Write(inBytes)
+	_ = inW.Close()
+
+	runErr := RunHelper(context.Background(), []string{"--root", root})
+	_ = outW.Close()
+	if runErr != nil {
+		t.Fatalf("RunHelper failed: %v", runErr)
+	}
+
+	var buf bytes.Buffer
+	_, _ = buf.ReadFrom(outR)
+	var out helperOutput
+	if err := json.Unmarshal(buf.Bytes(), &out); err != nil {
+		t.Fatalf("decode helper output: %v (%s)", err, buf.String())
+	}
+	if out.Error != nil || out.Resp == nil || out.Resp.Content != "from helper\n" {
+		t.Fatalf("unexpected RunHelper output: %+v", out)
+	}
+}

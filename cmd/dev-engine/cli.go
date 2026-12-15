@@ -1,0 +1,875 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/contracts"
+	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/operator"
+)
+
+type stringListFlag []string
+
+func (s *stringListFlag) String() string {
+	return strings.Join(*s, ",")
+}
+
+func (s *stringListFlag) Set(val string) error {
+	*s = append(*s, val)
+	return nil
+}
+
+func defaultSocket() string {
+	if v := strings.TrimSpace(os.Getenv("ENGINE_SOCKET")); v != "" {
+		return v
+	}
+	return operator.DefaultSocketPath
+}
+
+func runCLI(ctx context.Context, args []string) (int, error) {
+	return runCLIWithClient(ctx, args, nil, os.Stdin, os.Stdout, os.Stderr)
+}
+
+func runCLIWithClient(ctx context.Context, args []string, client contracts.EngineClient, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
+	if len(args) == 0 {
+		return 1, contracts.NewError(contracts.ErrInvalidArgument, "missing subcommand")
+	}
+	sub := args[0]
+	rest := args[1:]
+
+	getClient := func(socketPath string) contracts.EngineClient {
+		if client != nil {
+			return client
+		}
+		return operator.NewIPCClient(socketPath)
+	}
+
+	switch sub {
+	case "auth-unlock":
+		return cliAuthUnlock(ctx, rest, getClient, stdin, stdout)
+	case "doctor":
+		return cliDoctor(ctx, rest, getClient, stdout)
+	case "init":
+		return cliInit(ctx, rest, getClient, stdout)
+	case "project":
+		return cliProject(ctx, rest, getClient, stdin, stdout)
+	case "set-remote":
+		return cliSetRemote(ctx, rest, getClient, stdout)
+	case "acquire":
+		return cliAcquire(ctx, rest, getClient, stdout)
+	case "release":
+		return cliRelease(ctx, rest, getClient, stdout)
+	case "park":
+		return cliPark(ctx, rest, getClient, stdout)
+	case "resume":
+		return cliResume(ctx, rest, getClient, stdout)
+	case "exec":
+		return cliExec(ctx, rest, getClient, stdout, stderr)
+	case "fs":
+		return cliFS(ctx, rest, getClient, stdin, stdout)
+	case "lease-check":
+		return cliLeaseCheck(ctx, rest, getClient, stdout)
+	case "status":
+		return cliStatus(ctx, rest, getClient, stdout)
+	case "operator":
+		return cliOperator(ctx, rest, getClient, stdin, stdout, stderr)
+	case "rescue":
+		return cliRescue(ctx, rest, getClient, stdout)
+	default:
+		return 1, contracts.NewError(contracts.ErrInvalidArgument, fmt.Sprintf("unknown subcommand %q", sub))
+	}
+}
+
+func cliAuthUnlock(ctx context.Context, args []string, getClient func(string) contracts.EngineClient, stdin io.Reader, stdout io.Writer) (int, error) {
+	fsFlags := newFlagSet("auth-unlock")
+	socket := fsFlags.String("socket", defaultSocket(), "daemon socket path")
+	project := fsFlags.String("project", "", "project key, label, or path")
+	jsonOut := fsFlags.Bool("json", false, "output JSON")
+	if err := parseFlexibleFlags(fsFlags, args, map[string]bool{"socket": true, "project": true}); err != nil {
+		return 1, err
+	}
+	if strings.TrimSpace(*project) == "" {
+		return 1, contracts.NewError(contracts.ErrInvalidArgument, "--project is required")
+	}
+	raw, err := io.ReadAll(stdin)
+	if err != nil {
+		return 1, contracts.WrapError(contracts.ErrInvalidArgument, "read token from stdin", err)
+	}
+	token := strings.TrimRight(string(raw), "\r\n")
+	if strings.TrimSpace(token) == "" {
+		return 1, contracts.NewError(contracts.ErrInvalidArgument, "token on stdin cannot be empty")
+	}
+	var resp contracts.AuthUnlockResponse
+	if err := getClient(*socket).Call(ctx, contracts.MethodAuthUnlock, contracts.AuthUnlockRequest{
+		Project: *project,
+		Token:   token,
+	}, &resp); err != nil {
+		return 1, err
+	}
+	if *jsonOut {
+		return 0, writeJSON(stdout, resp)
+	}
+	_, _ = fmt.Fprintf(stdout, "Unlocked RAM credentials for %s (%s)\n", resp.ProjectLabel, resp.ProjectKey)
+	return 0, nil
+}
+
+func cliDoctor(ctx context.Context, args []string, getClient func(string) contracts.EngineClient, stdout io.Writer) (int, error) {
+	fsFlags := newFlagSet("doctor")
+	socket := fsFlags.String("socket", defaultSocket(), "daemon socket path")
+	project := fsFlags.String("project", "", "project path, label, or key")
+	live := fsFlags.Bool("live", false, "verify remote credentials live")
+	jsonOut := fsFlags.Bool("json", false, "output JSON")
+	if err := parseFlexibleFlags(fsFlags, args, map[string]bool{"socket": true, "project": true}); err != nil {
+		return 1, err
+	}
+	var resp contracts.DoctorResponse
+	if err := getClient(*socket).Call(ctx, contracts.MethodDoctor, contracts.DoctorRequest{
+		Project: *project,
+		Live:    *live,
+	}, &resp); err != nil {
+		return 1, err
+	}
+	if *jsonOut {
+		if err := writeJSON(stdout, resp); err != nil {
+			return 1, err
+		}
+		if !resp.OK {
+			return 1, nil
+		}
+		return 0, nil
+	}
+	for _, c := range resp.Checks {
+		_, _ = fmt.Fprintf(stdout, "[%s] %s: %s\n", strings.ToUpper(c.Status), c.Name, c.Message)
+		if c.Hint != "" {
+			_, _ = fmt.Fprintf(stdout, "      hint: %s\n", c.Hint)
+		}
+	}
+	if !resp.OK {
+		return 1, nil
+	}
+	return 0, nil
+}
+
+func cliInit(ctx context.Context, args []string, getClient func(string) contracts.EngineClient, stdout io.Writer) (int, error) {
+	fsFlags := newFlagSet("init")
+	socket := fsFlags.String("socket", defaultSocket(), "daemon socket path")
+	project := fsFlags.String("project", "", "project path")
+	force := fsFlags.Bool("force", false, "overwrite existing templates")
+	jsonOut := fsFlags.Bool("json", false, "output JSON")
+	if err := parseFlexibleFlags(fsFlags, args, map[string]bool{"socket": true, "project": true}); err != nil {
+		return 1, err
+	}
+	if strings.TrimSpace(*project) == "" {
+		return 1, contracts.NewError(contracts.ErrInvalidArgument, "--project is required")
+	}
+	var resp contracts.InitResponse
+	if err := getClient(*socket).Call(ctx, contracts.MethodInit, contracts.InitRequest{
+		Project: *project,
+		Force:   *force,
+	}, &resp); err != nil {
+		return 1, err
+	}
+	return 0, writeResult(stdout, *jsonOut, resp)
+}
+
+func cliProject(ctx context.Context, args []string, getClient func(string) contracts.EngineClient, stdin io.Reader, stdout io.Writer) (int, error) {
+	if len(args) == 0 {
+		return 1, contracts.NewError(contracts.ErrInvalidArgument, "project subcommand required (create|sync)")
+	}
+	action := args[0]
+	rest := args[1:]
+	switch action {
+	case "create":
+		fsFlags := newFlagSet("project create")
+		socket := fsFlags.String("socket", defaultSocket(), "daemon socket path")
+		holder := fsFlags.String("holder", "", "optional holder")
+		jsonOut := fsFlags.Bool("json", false, "output JSON")
+		if err := parseFlexibleFlags(fsFlags, rest, map[string]bool{"socket": true, "holder": true}); err != nil {
+			return 1, err
+		}
+		if fsFlags.NArg() < 1 {
+			return 1, contracts.NewError(contracts.ErrInvalidArgument, "project name is required")
+		}
+		var resp contracts.ProjectCreateResponse
+		if err := getClient(*socket).Call(ctx, contracts.MethodProjectCreate, contracts.ProjectCreateRequest{
+			Name:   fsFlags.Arg(0),
+			Holder: *holder,
+		}, &resp); err != nil {
+			return 1, err
+		}
+		return 0, writeResult(stdout, *jsonOut, resp)
+
+	case "sync":
+		fsFlags := newFlagSet("project sync")
+		socket := fsFlags.String("socket", defaultSocket(), "daemon socket path")
+		archiveB64 := fsFlags.String("archive-base64", "", "base64 tar.gz archive")
+		remoteURL := fsFlags.String("remote", "", "optional origin remote URL")
+		stdinJSON := fsFlags.Bool("stdin-json", false, "read ProjectSyncRequest JSON from stdin")
+		jsonOut := fsFlags.Bool("json", false, "output JSON")
+		if err := parseFlexibleFlags(fsFlags, rest, map[string]bool{"socket": true, "archive-base64": true, "remote": true}); err != nil {
+			return 1, err
+		}
+		var req contracts.ProjectSyncRequest
+		if *stdinJSON {
+			if err := json.NewDecoder(stdin).Decode(&req); err != nil {
+				return 1, contracts.WrapError(contracts.ErrInvalidArgument, "decode stdin JSON", err)
+			}
+		}
+		if req.Name == "" && fsFlags.NArg() > 0 {
+			req.Name = fsFlags.Arg(0)
+		}
+		if *archiveB64 != "" {
+			req.ArchiveBase64 = *archiveB64
+		}
+		if *remoteURL != "" {
+			req.RemoteURL = *remoteURL
+		}
+		if strings.TrimSpace(req.Name) == "" {
+			return 1, contracts.NewError(contracts.ErrInvalidArgument, "project name is required")
+		}
+		var resp contracts.ProjectSyncResponse
+		if err := getClient(*socket).Call(ctx, contracts.MethodProjectSync, req, &resp); err != nil {
+			return 1, err
+		}
+		return 0, writeResult(stdout, *jsonOut, resp)
+
+	default:
+		return 1, contracts.NewError(contracts.ErrInvalidArgument, fmt.Sprintf("unknown project subcommand %q", action))
+	}
+}
+
+func cliSetRemote(ctx context.Context, args []string, getClient func(string) contracts.EngineClient, stdout io.Writer) (int, error) {
+	fsFlags := newFlagSet("set-remote")
+	socket := fsFlags.String("socket", defaultSocket(), "daemon socket path")
+	project := fsFlags.String("project", "", "project path, label, or key")
+	remote := fsFlags.String("remote", "", "origin remote URL")
+	jsonOut := fsFlags.Bool("json", false, "output JSON")
+	if err := parseFlexibleFlags(fsFlags, args, map[string]bool{"socket": true, "project": true, "remote": true}); err != nil {
+		return 1, err
+	}
+	if strings.TrimSpace(*project) == "" || strings.TrimSpace(*remote) == "" {
+		return 1, contracts.NewError(contracts.ErrInvalidArgument, "--project and --remote are required")
+	}
+	var resp contracts.SetRemoteResponse
+	if err := getClient(*socket).Call(ctx, contracts.MethodSetRemote, contracts.SetRemoteRequest{
+		Project:   *project,
+		RemoteURL: *remote,
+	}, &resp); err != nil {
+		return 1, err
+	}
+	return 0, writeResult(stdout, *jsonOut, resp)
+}
+
+func cliAcquire(ctx context.Context, args []string, getClient func(string) contracts.EngineClient, stdout io.Writer) (int, error) {
+	fsFlags := newFlagSet("acquire")
+	socket := fsFlags.String("socket", defaultSocket(), "daemon socket path")
+	project := fsFlags.String("project", "", "project path, label, or key")
+	holder := fsFlags.String("holder", "", "holder identifier")
+	session := fsFlags.String("session", "", "optional session identifier")
+	slotID := fsFlags.String("slot", "", "optional specific slot ID")
+	ephemeral := fsFlags.Bool("ephemeral", false, "use 15m idle limit and skip rescue archive")
+	wait := fsFlags.Bool("wait", false, "wait for quota/capacity")
+	timeoutStr := fsFlags.String("timeout", "", "wait timeout duration")
+	freshDB := fsFlags.Bool("fresh-db", false, "recreate dataVolumes")
+	refresh := fsFlags.Bool("refresh", false, "rebuild with --build-no-cache")
+	inlineJSON := fsFlags.String("inline-json", "", "raw devcontainer.json string")
+	jsonOut := fsFlags.Bool("json", false, "output JSON")
+	var allowHosts stringListFlag
+	fsFlags.Var(&allowHosts, "allow-host", "extra allowed domain (repeatable)")
+
+	if err := parseFlexibleFlags(fsFlags, args, map[string]bool{
+		"socket": true, "project": true, "holder": true, "session": true,
+		"slot": true, "timeout": true, "allow-host": true, "inline-json": true,
+	}); err != nil {
+		return 1, err
+	}
+	if strings.TrimSpace(*holder) == "" {
+		return 1, contracts.NewError(contracts.ErrInvalidArgument, "--holder is required")
+	}
+	timeoutSec, err := parseDurationSeconds(*timeoutStr)
+	if err != nil {
+		return 1, err
+	}
+
+	var resp contracts.AcquireResponse
+	if err := getClient(*socket).Call(ctx, contracts.MethodAcquire, contracts.AcquireRequest{
+		Project:    *project,
+		Holder:     *holder,
+		SessionID:  *session,
+		SlotID:     *slotID,
+		Ephemeral:  *ephemeral,
+		Wait:       *wait,
+		TimeoutSec: timeoutSec,
+		FreshDB:    *freshDB,
+		Refresh:    *refresh,
+		AllowHosts: allowHosts,
+		InlineJSON: *inlineJSON,
+	}, &resp); err != nil {
+		return 1, err
+	}
+	return 0, writeResult(stdout, *jsonOut, resp)
+}
+
+func cliRelease(ctx context.Context, args []string, getClient func(string) contracts.EngineClient, stdout io.Writer) (int, error) {
+	fsFlags := newFlagSet("release")
+	socket := fsFlags.String("socket", defaultSocket(), "daemon socket path")
+	holder := fsFlags.String("holder", "", "holder identifier")
+	discard := fsFlags.Bool("discard", false, "discard dirty or undelivered changes")
+	jsonOut := fsFlags.Bool("json", false, "output JSON")
+	if err := parseFlexibleFlags(fsFlags, args, map[string]bool{"socket": true, "holder": true}); err != nil {
+		return 1, err
+	}
+	if fsFlags.NArg() < 1 || strings.TrimSpace(*holder) == "" {
+		return 1, contracts.NewError(contracts.ErrInvalidArgument, "usage: dev-engine release <slot_id> --holder <id> [--discard]")
+	}
+	var resp contracts.ReleaseResponse
+	if err := getClient(*socket).Call(ctx, contracts.MethodRelease, contracts.ReleaseRequest{
+		SlotID:  fsFlags.Arg(0),
+		Holder:  *holder,
+		Discard: *discard,
+	}, &resp); err != nil {
+		return 1, err
+	}
+	return 0, writeResult(stdout, *jsonOut, resp)
+}
+
+func cliPark(ctx context.Context, args []string, getClient func(string) contracts.EngineClient, stdout io.Writer) (int, error) {
+	fsFlags := newFlagSet("park")
+	socket := fsFlags.String("socket", defaultSocket(), "daemon socket path")
+	holder := fsFlags.String("holder", "", "holder identifier")
+	reason := fsFlags.String("reason", "", "optional park reason")
+	jsonOut := fsFlags.Bool("json", false, "output JSON")
+	if err := parseFlexibleFlags(fsFlags, args, map[string]bool{"socket": true, "holder": true, "reason": true}); err != nil {
+		return 1, err
+	}
+	if fsFlags.NArg() < 1 || strings.TrimSpace(*holder) == "" {
+		return 1, contracts.NewError(contracts.ErrInvalidArgument, "usage: dev-engine park <slot_id> --holder <id> [--reason <text>]")
+	}
+	var resp contracts.ParkResponse
+	if err := getClient(*socket).Call(ctx, contracts.MethodPark, contracts.ParkRequest{
+		SlotID: fsFlags.Arg(0),
+		Holder: *holder,
+		Reason: *reason,
+	}, &resp); err != nil {
+		return 1, err
+	}
+	return 0, writeResult(stdout, *jsonOut, resp)
+}
+
+func cliResume(ctx context.Context, args []string, getClient func(string) contracts.EngineClient, stdout io.Writer) (int, error) {
+	fsFlags := newFlagSet("resume")
+	socket := fsFlags.String("socket", defaultSocket(), "daemon socket path")
+	project := fsFlags.String("project", "", "project path, label, or key")
+	holder := fsFlags.String("holder", "", "holder identifier")
+	session := fsFlags.String("session", "", "optional session identifier")
+	jsonOut := fsFlags.Bool("json", false, "output JSON")
+	var allowHosts stringListFlag
+	fsFlags.Var(&allowHosts, "allow-host", "extra allowed domain (repeatable)")
+	if err := parseFlexibleFlags(fsFlags, args, map[string]bool{
+		"socket": true, "project": true, "holder": true, "session": true, "allow-host": true,
+	}); err != nil {
+		return 1, err
+	}
+	if fsFlags.NArg() < 1 || strings.TrimSpace(*holder) == "" {
+		return 1, contracts.NewError(contracts.ErrInvalidArgument, "usage: dev-engine resume <target> [--project <path>] --holder <id>")
+	}
+	var resp contracts.ResumeResponse
+	if err := getClient(*socket).Call(ctx, contracts.MethodResume, contracts.ResumeRequest{
+		Target:     fsFlags.Arg(0),
+		Project:    *project,
+		Holder:     *holder,
+		SessionID:  *session,
+		AllowHosts: allowHosts,
+	}, &resp); err != nil {
+		return 1, err
+	}
+	return 0, writeResult(stdout, *jsonOut, resp)
+}
+func cliExec(ctx context.Context, args []string, getClient func(string) contracts.EngineClient, stdout, stderr io.Writer) (int, error) {
+	var head, cmdArgs []string
+	splitIdx := -1
+	for i, a := range args {
+		if a == "--" {
+			splitIdx = i
+			break
+		}
+	}
+	if splitIdx >= 0 {
+		head = args[:splitIdx]
+		cmdArgs = args[splitIdx+1:]
+	} else {
+		head = args
+	}
+
+	fsFlags := newFlagSet("exec")
+	socket := fsFlags.String("socket", defaultSocket(), "daemon socket path")
+	leaseToken := fsFlags.String("lease-token", "", "one-time lease token")
+	cwd := fsFlags.String("cwd", "", "relative working directory inside /workspaces")
+	timeoutStr := fsFlags.String("timeout", "", "command timeout duration")
+	jsonOut := fsFlags.Bool("json", false, "output JSON")
+	if err := parseFlexibleFlags(fsFlags, head, map[string]bool{
+		"socket": true, "lease-token": true, "cwd": true, "timeout": true,
+	}); err != nil {
+		return 1, err
+	}
+	if fsFlags.NArg() < 1 || strings.TrimSpace(*leaseToken) == "" {
+		return 1, contracts.NewError(contracts.ErrInvalidArgument, "usage: dev-engine exec <slot_id> --lease-token <tok> -- <cmd...>")
+	}
+	slotID := fsFlags.Arg(0)
+	if len(cmdArgs) == 0 && fsFlags.NArg() > 1 {
+		cmdArgs = fsFlags.Args()[1:]
+	}
+	if len(cmdArgs) == 0 {
+		return 1, contracts.NewError(contracts.ErrInvalidArgument, "command after -- is required")
+	}
+	timeoutSec, err := parseDurationSeconds(*timeoutStr)
+	if err != nil {
+		return 1, err
+	}
+
+	var resp contracts.ExecResponse
+	if err := getClient(*socket).Call(ctx, contracts.MethodExec, contracts.ExecRequest{
+		SlotID:     slotID,
+		LeaseToken: *leaseToken,
+		Cwd:        *cwd,
+		Command:    cmdArgs,
+		TimeoutSec: timeoutSec,
+	}, &resp); err != nil {
+		return 1, err
+	}
+	if *jsonOut {
+		if err := writeJSON(stdout, resp); err != nil {
+			return 1, err
+		}
+		return resp.ExitCode, nil
+	}
+	if resp.Stdout != "" {
+		_, _ = io.WriteString(stdout, resp.Stdout)
+	}
+	if resp.Stderr != "" {
+		_, _ = io.WriteString(stderr, resp.Stderr)
+	}
+	return resp.ExitCode, nil
+}
+
+func cliFS(ctx context.Context, args []string, getClient func(string) contracts.EngineClient, stdin io.Reader, stdout io.Writer) (int, error) {
+	if len(args) < 2 {
+		return 1, contracts.NewError(contracts.ErrInvalidArgument, "usage: dev-engine fs <read|grep|glob|diff|write|edit|put|get> <slot_id|@main> [--project <path>] --stdin-json")
+	}
+	op := contracts.FSOperation(args[0])
+	target := args[1]
+	rest := args[2:]
+
+	fsFlags := newFlagSet("fs")
+	socket := fsFlags.String("socket", defaultSocket(), "daemon socket path")
+	project := fsFlags.String("project", "", "project path, label, or key (required for @main)")
+	stdinJSON := fsFlags.Bool("stdin-json", false, "read SlotFSRequest parameters from stdin JSON")
+	jsonOut := fsFlags.Bool("json", false, "output JSON")
+	if err := parseFlexibleFlags(fsFlags, rest, map[string]bool{"socket": true, "project": true}); err != nil {
+		return 1, err
+	}
+
+	var req contracts.SlotFSRequest
+	if *stdinJSON {
+		raw, err := io.ReadAll(stdin)
+		if err != nil {
+			return 1, contracts.WrapError(contracts.ErrInvalidArgument, "read --stdin-json", err)
+		}
+		if len(strings.TrimSpace(string(raw))) > 0 {
+			if err := json.Unmarshal(raw, &req); err != nil {
+				return 1, contracts.WrapError(contracts.ErrInvalidArgument, "decode --stdin-json", err)
+			}
+		}
+	}
+	req.Op = op
+	if req.Target == "" {
+		req.Target = target
+	}
+	if *project != "" {
+		req.Project = *project
+	}
+
+	var resp contracts.SlotFSResponse
+	if err := getClient(*socket).Call(ctx, contracts.MethodFS, req, &resp); err != nil {
+		return 1, err
+	}
+	_ = jsonOut
+	return 0, writeJSON(stdout, resp)
+}
+
+func cliLeaseCheck(ctx context.Context, args []string, getClient func(string) contracts.EngineClient, stdout io.Writer) (int, error) {
+	fsFlags := newFlagSet("lease-check")
+	socket := fsFlags.String("socket", defaultSocket(), "daemon socket path")
+	project := fsFlags.String("project", "", "project path, label, or key")
+	session := fsFlags.String("session", "", "session ID")
+	tokenSHA := fsFlags.String("token-sha256", "", "sha256 hex digest of lease_token")
+	jsonOut := fsFlags.Bool("json", false, "output JSON")
+	if err := parseFlexibleFlags(fsFlags, args, map[string]bool{
+		"socket": true, "project": true, "session": true, "token-sha256": true,
+	}); err != nil {
+		return 1, err
+	}
+	if fsFlags.NArg() < 1 {
+		return 1, contracts.NewError(contracts.ErrInvalidArgument, "slot_id is required")
+	}
+	var resp contracts.LeaseCheckResponse
+	if err := getClient(*socket).Call(ctx, contracts.MethodLeaseCheck, contracts.LeaseCheckRequest{
+		SlotID:      fsFlags.Arg(0),
+		Project:     *project,
+		SessionID:   *session,
+		TokenSHA256: *tokenSHA,
+	}, &resp); err != nil {
+		return 1, err
+	}
+	if *jsonOut {
+		if err := writeJSON(stdout, resp); err != nil {
+			return 1, err
+		}
+	} else {
+		_, _ = fmt.Fprintf(stdout, "valid=%v slot=%s state=%s holder=%s\n", resp.Valid, resp.SlotID, resp.State, resp.Holder)
+	}
+	if !resp.Valid {
+		return 1, nil
+	}
+	return 0, nil
+}
+
+func cliStatus(ctx context.Context, args []string, getClient func(string) contracts.EngineClient, stdout io.Writer) (int, error) {
+	fsFlags := newFlagSet("status")
+	socket := fsFlags.String("socket", defaultSocket(), "daemon socket path")
+	project := fsFlags.String("project", "", "project path, label, or key filter")
+	jsonOut := fsFlags.Bool("json", false, "output JSON")
+	if err := parseFlexibleFlags(fsFlags, args, map[string]bool{"socket": true, "project": true}); err != nil {
+		return 1, err
+	}
+	var resp contracts.PoolStatusV1
+	if err := getClient(*socket).Call(ctx, contracts.MethodStatus, contracts.StatusRequest{
+		Project: *project,
+	}, &resp); err != nil {
+		return 1, err
+	}
+	return 0, writeResult(stdout, *jsonOut, resp)
+}
+
+func cliOperator(ctx context.Context, args []string, getClient func(string) contracts.EngineClient, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
+	if len(args) == 0 {
+		return 1, contracts.NewError(contracts.ErrInvalidArgument, "operator subcommand required (pool|status|fs|acquire|resume|park|release|exec|lease-check|logs|pause|quota|cache|rescue)")
+	}
+	sub := args[0]
+	rest := args[1:]
+
+	switch sub {
+	case "status":
+		return cliStatus(ctx, rest, getClient, stdout)
+	case "fs":
+		return cliFS(ctx, rest, getClient, stdin, stdout)
+	case "acquire":
+		return cliAcquire(ctx, rest, getClient, stdout)
+	case "resume":
+		return cliResume(ctx, rest, getClient, stdout)
+	case "park":
+		return cliPark(ctx, rest, getClient, stdout)
+	case "release":
+		return cliRelease(ctx, rest, getClient, stdout)
+	case "exec":
+		return cliExec(ctx, rest, getClient, stdout, stderr)
+	case "lease-check":
+		return cliLeaseCheck(ctx, rest, getClient, stdout)
+	case "pool":
+		fsFlags := newFlagSet("operator pool")
+		socket := fsFlags.String("socket", defaultSocket(), "daemon socket path")
+		project := fsFlags.String("project", "", "project filter")
+		jsonOut := fsFlags.Bool("json", false, "output JSON")
+		if err := parseFlexibleFlags(fsFlags, rest, map[string]bool{"socket": true, "project": true}); err != nil {
+			return 1, err
+		}
+		var resp contracts.PoolStatusV1
+		if err := getClient(*socket).Call(ctx, contracts.MethodOperatorPool, contracts.StatusRequest{Project: *project}, &resp); err != nil {
+			return 1, err
+		}
+		return 0, writeResult(stdout, *jsonOut, resp)
+
+	case "logs":
+		fsFlags := newFlagSet("operator logs")
+		socket := fsFlags.String("socket", defaultSocket(), "daemon socket path")
+		service := fsFlags.String("service", "", "optional service name")
+		tail := fsFlags.Int("tail", 200, "trailing log lines")
+		jsonOut := fsFlags.Bool("json", false, "output JSON")
+		if err := parseFlexibleFlags(fsFlags, rest, map[string]bool{"socket": true, "service": true, "tail": true}); err != nil {
+			return 1, err
+		}
+		if fsFlags.NArg() < 1 {
+			return 1, contracts.NewError(contracts.ErrInvalidArgument, "slot_id is required")
+		}
+		var resp contracts.LogsResponseV1
+		if err := getClient(*socket).Call(ctx, contracts.MethodOperatorLogs, contracts.OperatorLogsRequest{
+			SlotID:  fsFlags.Arg(0),
+			Service: *service,
+			Tail:    *tail,
+		}, &resp); err != nil {
+			return 1, err
+		}
+		if *jsonOut {
+			return 0, writeJSON(stdout, resp)
+		}
+		_, _ = io.WriteString(stdout, resp.Logs)
+		return 0, nil
+
+	case "pause":
+		fsFlags := newFlagSet("operator pause")
+		socket := fsFlags.String("socket", defaultSocket(), "daemon socket path")
+		onFlag := fsFlags.Bool("on", false, "pause acquires")
+		offFlag := fsFlags.Bool("off", false, "resume acquires")
+		jsonOut := fsFlags.Bool("json", false, "output JSON")
+		if err := parseFlexibleFlags(fsFlags, rest, map[string]bool{"socket": true}); err != nil {
+			return 1, err
+		}
+		paused := *onFlag
+		if !*onFlag && !*offFlag {
+			if fsFlags.NArg() < 1 {
+				return 1, contracts.NewError(contracts.ErrInvalidArgument, "specify true|false or --on|--off")
+			}
+			v, err := strconv.ParseBool(fsFlags.Arg(0))
+			if err != nil {
+				return 1, contracts.WrapError(contracts.ErrInvalidArgument, "invalid pause boolean", err)
+			}
+			paused = v
+		}
+		var resp contracts.PoolStatusV1
+		if err := getClient(*socket).Call(ctx, contracts.MethodOperatorPause, contracts.OperatorPauseRequest{Paused: paused}, &resp); err != nil {
+			return 1, err
+		}
+		return 0, writeResult(stdout, *jsonOut, resp)
+
+	case "quota":
+		if len(rest) > 0 && (rest[0] == "get" || rest[0] == "set") {
+			mode := rest[0]
+			rest = rest[1:]
+			if mode == "get" {
+				fsFlags := newFlagSet("operator quota get")
+				socket := fsFlags.String("socket", defaultSocket(), "daemon socket path")
+				jsonOut := fsFlags.Bool("json", false, "output JSON")
+				if err := parseFlexibleFlags(fsFlags, rest, map[string]bool{"socket": true}); err != nil {
+					return 1, err
+				}
+				var resp contracts.QuotaResponseV1
+				if err := getClient(*socket).Call(ctx, contracts.MethodOperatorQuotaGet, contracts.OperatorQuotaRequest{}, &resp); err != nil {
+					return 1, err
+				}
+				return 0, writeResult(stdout, *jsonOut, resp)
+			}
+		}
+		fsFlags := newFlagSet("operator quota")
+		socket := fsFlags.String("socket", defaultSocket(), "daemon socket path")
+		holder := fsFlags.String("holder", "", "holder prefix")
+		maxSlots := fsFlags.Int("max", -1, "max slots (0 pauses subtree)")
+		jsonOut := fsFlags.Bool("json", false, "output JSON")
+		if err := parseFlexibleFlags(fsFlags, rest, map[string]bool{"socket": true, "holder": true, "max": true}); err != nil {
+			return 1, err
+		}
+		if *holder == "" {
+			var resp contracts.QuotaResponseV1
+			if err := getClient(*socket).Call(ctx, contracts.MethodOperatorQuotaGet, contracts.OperatorQuotaRequest{}, &resp); err != nil {
+				return 1, err
+			}
+			return 0, writeResult(stdout, *jsonOut, resp)
+		}
+		if *maxSlots < 0 {
+			return 1, contracts.NewError(contracts.ErrInvalidArgument, "--max >= 0 is required when setting quota")
+		}
+		var resp contracts.QuotaResponseV1
+		if err := getClient(*socket).Call(ctx, contracts.MethodOperatorQuotaSet, contracts.OperatorQuotaRequest{
+			HolderPrefix: *holder,
+			MaxSlots:     maxSlots,
+		}, &resp); err != nil {
+			return 1, err
+		}
+		return 0, writeResult(stdout, *jsonOut, resp)
+
+	case "cache":
+		if len(rest) == 0 || rest[0] != "prune" {
+			return 1, contracts.NewError(contracts.ErrInvalidArgument, "usage: dev-engine operator cache prune [--wait] [--json]")
+		}
+		fsFlags := newFlagSet("operator cache prune")
+		socket := fsFlags.String("socket", defaultSocket(), "daemon socket path")
+		wait := fsFlags.Bool("wait", false, "wait for prune completion")
+		jsonOut := fsFlags.Bool("json", false, "output JSON")
+		if err := parseFlexibleFlags(fsFlags, rest[1:], map[string]bool{"socket": true}); err != nil {
+			return 1, err
+		}
+		var resp contracts.CachePruneResponseV1
+		if err := getClient(*socket).Call(ctx, contracts.MethodOperatorCachePrune, contracts.OperatorCachePruneRequest{Wait: *wait}, &resp); err != nil {
+			return 1, err
+		}
+		return 0, writeResult(stdout, *jsonOut, resp)
+
+	case "rescue":
+		return cliRescue(ctx, rest, getClient, stdout)
+
+	default:
+		return 1, contracts.NewError(contracts.ErrInvalidArgument, fmt.Sprintf("unknown operator subcommand %q", sub))
+	}
+}
+
+func cliRescue(ctx context.Context, args []string, getClient func(string) contracts.EngineClient, stdout io.Writer) (int, error) {
+	if len(args) == 0 {
+		return 1, contracts.NewError(contracts.ErrInvalidArgument, "rescue subcommand required (list|inspect|annotate|purge)")
+	}
+	sub := args[0]
+	rest := args[1:]
+
+	switch sub {
+	case "list":
+		fsFlags := newFlagSet("rescue list")
+		socket := fsFlags.String("socket", defaultSocket(), "daemon socket path")
+		project := fsFlags.String("project", "", "optional project filter")
+		jsonOut := fsFlags.Bool("json", false, "output JSON")
+		if err := parseFlexibleFlags(fsFlags, rest, map[string]bool{"socket": true, "project": true}); err != nil {
+			return 1, err
+		}
+		var resp []contracts.RescueMetadata
+		if err := getClient(*socket).Call(ctx, contracts.MethodRescueList, contracts.RescueListRequest{Project: *project}, &resp); err != nil {
+			return 1, err
+		}
+		return 0, writeResult(stdout, *jsonOut, resp)
+
+	case "inspect":
+		fsFlags := newFlagSet("rescue inspect")
+		socket := fsFlags.String("socket", defaultSocket(), "daemon socket path")
+		jsonOut := fsFlags.Bool("json", false, "output JSON")
+		if err := parseFlexibleFlags(fsFlags, rest, map[string]bool{"socket": true}); err != nil {
+			return 1, err
+		}
+		if fsFlags.NArg() < 1 {
+			return 1, contracts.NewError(contracts.ErrInvalidArgument, "archive_id is required")
+		}
+		var resp contracts.RescueInspectResponse
+		if err := getClient(*socket).Call(ctx, contracts.MethodRescueInspect, contracts.RescueInspectRequest{ArchiveID: fsFlags.Arg(0)}, &resp); err != nil {
+			return 1, err
+		}
+		return 0, writeResult(stdout, *jsonOut, resp)
+
+	case "annotate":
+		fsFlags := newFlagSet("rescue annotate")
+		socket := fsFlags.String("socket", defaultSocket(), "daemon socket path")
+		note := fsFlags.String("note", "", "annotation text")
+		author := fsFlags.String("author", "", "annotation author")
+		jsonOut := fsFlags.Bool("json", false, "output JSON")
+		if err := parseFlexibleFlags(fsFlags, rest, map[string]bool{"socket": true, "note": true, "author": true}); err != nil {
+			return 1, err
+		}
+		if fsFlags.NArg() < 1 || strings.TrimSpace(*note) == "" {
+			return 1, contracts.NewError(contracts.ErrInvalidArgument, "usage: dev-engine rescue annotate <archive_id> --note <text>")
+		}
+		var resp contracts.RescueMetadata
+		if err := getClient(*socket).Call(ctx, contracts.MethodRescueAnnotate, contracts.RescueAnnotateRequest{
+			ArchiveID: fsFlags.Arg(0),
+			Author:    *author,
+			Note:      *note,
+		}, &resp); err != nil {
+			return 1, err
+		}
+		return 0, writeResult(stdout, *jsonOut, resp)
+
+	case "purge":
+		fsFlags := newFlagSet("rescue purge")
+		socket := fsFlags.String("socket", defaultSocket(), "daemon socket path")
+		force := fsFlags.Bool("force", false, "force purge")
+		jsonOut := fsFlags.Bool("json", false, "output JSON")
+		if err := parseFlexibleFlags(fsFlags, rest, map[string]bool{"socket": true}); err != nil {
+			return 1, err
+		}
+		if fsFlags.NArg() < 1 {
+			return 1, contracts.NewError(contracts.ErrInvalidArgument, "archive_id is required")
+		}
+		var resp map[string]any
+		if err := getClient(*socket).Call(ctx, contracts.MethodRescuePurge, contracts.RescuePurgeRequest{
+			ArchiveID: fsFlags.Arg(0),
+			Force:     *force,
+		}, &resp); err != nil {
+			return 1, err
+		}
+		return 0, writeResult(stdout, *jsonOut, resp)
+
+	default:
+		return 1, contracts.NewError(contracts.ErrInvalidArgument, fmt.Sprintf("unknown rescue subcommand %q", sub))
+	}
+}
+
+func newFlagSet(name string) *flag.FlagSet {
+	fsFlags := flag.NewFlagSet(name, flag.ContinueOnError)
+	fsFlags.SetOutput(io.Discard)
+	return fsFlags
+}
+
+// parseFlexibleFlags reorders flags before positional arguments so callers can mix flag/positional ordering.
+func parseFlexibleFlags(fsFlags *flag.FlagSet, args []string, valueFlags map[string]bool) error {
+	var flagArgs, posArgs []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			posArgs = append(posArgs, args[i+1:]...)
+			break
+		}
+		if strings.HasPrefix(a, "-") && a != "-" {
+			flagArgs = append(flagArgs, a)
+			name := strings.TrimLeft(a, "-")
+			if !strings.Contains(name, "=") && valueFlags[name] && i+1 < len(args) {
+				i++
+				flagArgs = append(flagArgs, args[i])
+			}
+		} else {
+			posArgs = append(posArgs, a)
+		}
+	}
+	reordered := append(flagArgs, posArgs...)
+	if err := fsFlags.Parse(reordered); err != nil {
+		return contracts.WrapError(contracts.ErrInvalidArgument, err.Error(), err)
+	}
+	return nil
+}
+
+func parseDurationSeconds(raw string) (int64, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, nil
+	}
+	if secs, err := strconv.ParseInt(s, 10, 64); err == nil {
+		return secs, nil
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil {
+		return 0, contracts.WrapError(contracts.ErrInvalidArgument, fmt.Sprintf("invalid duration %q", raw), err)
+	}
+	return int64(d.Seconds()), nil
+}
+
+func writeResult(w io.Writer, _ bool, v any) error {
+	return writeJSON(w, v)
+}
+
+func writeJSON(w io.Writer, v any) error {
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	_, err = w.Write(append(b, '\n'))
+	return err
+}
+
+func formatCLIError(err error) string {
+	if ee, ok := contracts.AsEngineError(err); ok {
+		if ee.Hint != "" {
+			return fmt.Sprintf("%s\nHint: %s", ee.Error(), ee.Hint)
+		}
+		return ee.Error()
+	}
+	return err.Error()
+}

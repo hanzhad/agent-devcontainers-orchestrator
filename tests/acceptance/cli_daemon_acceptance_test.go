@@ -1,0 +1,523 @@
+package acceptance
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/contracts"
+)
+
+func buildBinaries(t *testing.T, root string) (devEngineBin, agentMCPBin string) {
+	t.Helper()
+	binDir := t.TempDir()
+	devEngineBin = filepath.Join(binDir, "dev-engine")
+	agentMCPBin = filepath.Join(binDir, "agent-mcp")
+	if runtime.GOOS == "windows" {
+		devEngineBin += ".exe"
+		agentMCPBin += ".exe"
+	}
+
+	buildOne := func(pkg, out string) {
+		cmd := exec.Command("go", "build", "-buildvcs=false", "-o", out, pkg)
+		cmd.Dir = root
+		if res, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("go build %s failed: %v\n%s", pkg, err, string(res))
+		}
+	}
+	buildOne("./cmd/dev-engine", devEngineBin)
+	buildOne("./cmd/agent-mcp", agentMCPBin)
+	return devEngineBin, agentMCPBin
+}
+
+func startDaemonProcess(t *testing.T, devEngineBin, projectsRoot, stateDir, sockPath string, extraEnv []string) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	cmd := exec.CommandContext(ctx, devEngineBin, "daemon",
+		"--socket", sockPath,
+		"--projects-root", projectsRoot,
+		"--state-dir", stateDir,
+	)
+	env := append(os.Environ(), extraEnv...)
+	env = append(env,
+		"PROJECTS_ROOT="+projectsRoot,
+		"STATE_DIR="+stateDir,
+		"ENGINE_SOCKET="+sockPath,
+	)
+	cmd.Env = env
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		cancel()
+		t.Fatalf("start dev-engine daemon: %v", err)
+	}
+
+	waitDone := make(chan error, 1)
+	go func() {
+		waitDone <- cmd.Wait()
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	ready := false
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(sockPath); err == nil {
+			conn, dErr := net.DialTimeout("unix", sockPath, 200*time.Millisecond)
+			if dErr == nil {
+				_ = conn.Close()
+				ready = true
+				break
+			}
+		}
+		select {
+		case wErr := <-waitDone:
+			cancel()
+			t.Fatalf("dev-engine daemon exited prematurely: %v\nstderr: %s", wErr, stderr.String())
+		default:
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !ready {
+		cancel()
+		t.Fatalf("timed out waiting for daemon socket %s\nstderr: %s", sockPath, stderr.String())
+	}
+
+	t.Cleanup(func() {
+		_ = cmd.Process.Signal(os.Interrupt)
+		cancel()
+		select {
+		case <-waitDone:
+		case <-time.After(3 * time.Second):
+			_ = cmd.Process.Kill()
+			<-waitDone
+		}
+	})
+}
+
+func runCLI(t *testing.T, devEngineBin string, stdinData string, args ...string) (string, string, int) {
+	t.Helper()
+	cmd := exec.Command(devEngineBin, args...)
+	if stdinData != "" {
+		cmd.Stdin = strings.NewReader(stdinData)
+	}
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	err := cmd.Run()
+	code := 0
+	if err != nil {
+		if ee, ok := err.(*exec.ExitError); ok {
+			code = ee.ExitCode()
+		} else {
+			code = -1
+		}
+	}
+	return outBuf.String(), errBuf.String(), code
+}
+
+func makeTarGzBase64(t *testing.T, files map[string]string) string {
+	t.Helper()
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	for name, content := range files {
+		hdr := &tar.Header{
+			Name: name,
+			Mode: 0o644,
+			Size: int64(len(content)),
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write([]byte(content)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return base64.StdEncoding.EncodeToString(buf.Bytes())
+}
+
+func TestCLI_InitProjectCreateSyncSetRemoteAndOperatorV1(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix socket daemon tests run inside Linux container")
+	}
+
+	root := repoRootDir(t)
+	devEngineBin, _ := buildBinaries(t, root)
+
+	base := t.TempDir()
+	projectsRoot := filepath.Join(base, "projects")
+	stateDir := filepath.Join(base, "state")
+	sockPath := filepath.Join(base, "run", "engine.sock")
+	if err := os.MkdirAll(projectsRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(stateDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	startDaemonProcess(t, devEngineBin, projectsRoot, stateDir, sockPath, nil)
+
+	// Verify socket permissions 0600
+	sockInfo, err := os.Stat(sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sockInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("expected daemon socket mode 0600, got %o", sockInfo.Mode().Perm())
+	}
+
+	// 1. init on a temp git repo (preserving existing base devcontainer.json)
+	repoDir := filepath.Join(base, "existing-repo")
+	if err := os.MkdirAll(filepath.Join(repoDir, ".devcontainer"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	baseDC := `{"name":"team-base","image":"node:24.11-alpine3.22"}`
+	if err := os.WriteFile(filepath.Join(repoDir, ".devcontainer", "devcontainer.json"), []byte(baseDC), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "-C", repoDir, "init", "-b", "main").CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v\n%s", err, string(out))
+	}
+
+	stdout, stderr, code := runCLI(t, devEngineBin, "", "init", "--socket", sockPath, "--project", repoDir, "--json")
+	if code != 0 {
+		t.Fatalf("init failed (code=%d): stderr=%s stdout=%s", code, stderr, stdout)
+	}
+	var initResp contracts.InitResponse
+	if err := json.Unmarshal([]byte(stdout), &initResp); err != nil {
+		t.Fatalf("decode init JSON: %v\n%s", err, stdout)
+	}
+	if len(initResp.ProjectKey) != 8 || initResp.ProjectLabel == "" {
+		t.Fatalf("unexpected init identity: %+v", initResp)
+	}
+	for _, fn := range []string{".gitignore", "devcontainer.json", "README.md", "AGENTS.md"} {
+		p := filepath.Join(repoDir, ".devcontainer", "agent-devcontainer", fn)
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("expected generated template %s: %v", p, err)
+		}
+	}
+	gotBase, _ := os.ReadFile(filepath.Join(repoDir, ".devcontainer", "devcontainer.json"))
+	if string(gotBase) != baseDC {
+		t.Fatalf("init mutated existing team devcontainer.json: %s", string(gotBase))
+	}
+
+	// 2. project create
+	stdout, stderr, code = runCLI(t, devEngineBin, "", "project", "create", "alpha-app", "--socket", sockPath, "--json")
+	if code != 0 {
+		t.Fatalf("project create failed (code=%d): stderr=%s", code, stderr)
+	}
+	var createResp contracts.ProjectCreateResponse
+	if err := json.Unmarshal([]byte(stdout), &createResp); err != nil {
+		t.Fatalf("decode project create JSON: %v\n%s", err, stdout)
+	}
+	if createResp.Branch != "main" || createResp.ProjectLabel != "alpha-app" {
+		t.Fatalf("unexpected project create response: %+v", createResp)
+	}
+	if out, err := exec.Command("git", "-C", createResp.RepoRoot, "rev-parse", "--verify", "HEAD").CombinedOutput(); err != nil {
+		t.Fatalf("expected initial commit in project_create repo: %v (%s)", err, string(out))
+	}
+
+	// 3. project sync (files map + archive_base64) stripping .env, *.env, *.pem, *.key, .git/
+	syncReq := contracts.ProjectSyncRequest{
+		Name: "synced-app",
+		Files: map[string]string{
+			"README.md":          "# Synced\n",
+			"src/main.go":        "package main\n",
+			".env":               "SECRET=drop\n",
+			"config/prod.env":    "SECRET=drop2\n",
+			"certs/tls.pem":      "PEM_DROP\n",
+			"certs/private.key":  "KEY_DROP\n",
+			".git/config":        "GIT_DROP\n",
+			"sub/.git/HEAD":      "GIT_DROP2\n",
+		},
+	}
+	syncReqBytes, _ := json.Marshal(syncReq)
+	stdout, stderr, code = runCLI(t, devEngineBin, string(syncReqBytes), "project", "sync", "--socket", sockPath, "--stdin-json", "--json")
+	if code != 0 {
+		t.Fatalf("project sync failed (code=%d): stderr=%s stdout=%s", code, stderr, stdout)
+	}
+	var syncResp contracts.ProjectSyncResponse
+	if err := json.Unmarshal([]byte(stdout), &syncResp); err != nil {
+		t.Fatalf("decode project sync JSON: %v\n%s", err, stdout)
+	}
+	if !syncResp.InitialCommit || len(syncResp.StrippedFiles) != 6 {
+		t.Fatalf("unexpected project sync response: %+v", syncResp)
+	}
+	for _, secretRel := range []string{".env", "config/prod.env", "certs/tls.pem", "certs/private.key", ".git/config", "sub/.git/HEAD"} {
+		target := filepath.Join(syncResp.RepoRoot, filepath.FromSlash(secretRel))
+		if secretRel == ".git/config" {
+			rawCfg, _ := os.ReadFile(target)
+			if strings.Contains(string(rawCfg), "GIT_DROP") {
+				t.Fatalf("synced .git/config overwrote repo git config")
+			}
+			continue
+		}
+		if _, err := os.Stat(target); !os.IsNotExist(err) {
+			t.Fatalf("stripped secret path %s must not exist on disk", target)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(syncResp.RepoRoot, "src", "main.go")); err != nil {
+		t.Fatalf("expected synced file src/main.go: %v", err)
+	}
+
+	// Also verify archive_base64 stripping
+	archB64 := makeTarGzBase64(t, map[string]string{
+		"app.txt":      "ok\n",
+		".env":         "DROP_ARCHIVE_ENV\n",
+		"key.pem":      "DROP_ARCHIVE_PEM\n",
+		".git/objects": "DROP_ARCHIVE_GIT\n",
+	})
+	archReqBytes, _ := json.Marshal(contracts.ProjectSyncRequest{
+		Name:          "synced-archive",
+		ArchiveBase64: archB64,
+	})
+	stdout, stderr, code = runCLI(t, devEngineBin, string(archReqBytes), "project", "sync", "--socket", sockPath, "--stdin-json", "--json")
+	if code != 0 {
+		t.Fatalf("project sync archive failed (code=%d): stderr=%s", code, stderr)
+	}
+	var archResp contracts.ProjectSyncResponse
+	_ = json.Unmarshal([]byte(stdout), &archResp)
+	if len(archResp.StrippedFiles) != 3 {
+		t.Fatalf("expected 3 stripped files from archive, got %+v", archResp.StrippedFiles)
+	}
+	if _, err := os.Stat(filepath.Join(archResp.RepoRoot, ".env")); !os.IsNotExist(err) {
+		t.Fatalf("archive .env should have been stripped")
+	}
+
+	// 4. set-remote
+	wantRemote := "https://github.com/example-org/synced-app.git"
+	stdout, stderr, code = runCLI(t, devEngineBin, "", "set-remote", "--socket", sockPath, "--project", "synced-app", "--remote", wantRemote, "--json")
+	if code != 0 {
+		t.Fatalf("set-remote failed (code=%d): stderr=%s", code, stderr)
+	}
+	var remResp contracts.SetRemoteResponse
+	_ = json.Unmarshal([]byte(stdout), &remResp)
+	if remResp.RemoteURL != wantRemote {
+		t.Fatalf("unexpected set-remote response: %+v", remResp)
+	}
+	gotRemote, err := exec.Command("git", "-C", syncResp.RepoRoot, "remote", "get-url", "origin").Output()
+	if err != nil || strings.TrimSpace(string(gotRemote)) != wantRemote {
+		t.Fatalf("expected git remote %q, got %q (err=%v)", wantRemote, string(gotRemote), err)
+	}
+
+	// 5. operator pool --json v1 schema + pause/quota round-trips
+	stdout, stderr, code = runCLI(t, devEngineBin, "", "operator", "pool", "--socket", sockPath, "--json")
+	if code != 0 {
+		t.Fatalf("operator pool failed (code=%d): stderr=%s", code, stderr)
+	}
+	var rawPool map[string]any
+	if err := json.Unmarshal([]byte(stdout), &rawPool); err != nil {
+		t.Fatalf("decode operator pool JSON: %v\n%s", err, stdout)
+	}
+	for _, key := range []string{
+		"version", "paused", "idle_limit_sec", "ephemeral_idle_limit_sec",
+		"ram", "exec_queue_depth", "caches", "cleaners", "holder_quotas", "slots", "projects",
+	} {
+		if _, ok := rawPool[key]; !ok {
+			t.Fatalf("operator pool v1 JSON missing required field %q; got %s", key, stdout)
+		}
+	}
+	if rawPool["version"] != "v1" {
+		t.Fatalf("expected version=v1, got %v", rawPool["version"])
+	}
+
+	// Pause on -> verify acquire rejected with ERR_PAUSED -> pause off
+	stdout, stderr, code = runCLI(t, devEngineBin, "", "operator", "pause", "--socket", sockPath, "--on", "--json")
+	if code != 0 {
+		t.Fatalf("operator pause --on failed: %s", stderr)
+	}
+	var pausedPool contracts.PoolStatusV1
+	_ = json.Unmarshal([]byte(stdout), &pausedPool)
+	if !pausedPool.Paused {
+		t.Fatalf("expected paused=true")
+	}
+	_, acqErr, acqCode := runCLI(t, devEngineBin, "", "acquire", "--socket", sockPath, "--project", "alpha-app", "--holder", "alice/chat-1", "--json")
+	if acqCode == 0 || !strings.Contains(acqErr, string(contracts.ErrPaused)) {
+		t.Fatalf("expected ERR_PAUSED while paused, got code=%d stderr=%s", acqCode, acqErr)
+	}
+
+	stdout, stderr, code = runCLI(t, devEngineBin, "", "operator", "pause", "--socket", sockPath, "--off", "--json")
+	if code != 0 {
+		t.Fatalf("operator pause --off failed: %s", stderr)
+	}
+	_ = json.Unmarshal([]byte(stdout), &pausedPool)
+	if pausedPool.Paused {
+		t.Fatalf("expected paused=false after --off")
+	}
+
+	// Quota set/get round-trip
+	stdout, stderr, code = runCLI(t, devEngineBin, "", "operator", "quota", "set", "--socket", sockPath, "--holder", "alice/laptop", "--max", "2", "--json")
+	if code != 0 {
+		t.Fatalf("operator quota set failed: %s", stderr)
+	}
+	var quotaResp contracts.QuotaResponseV1
+	_ = json.Unmarshal([]byte(stdout), &quotaResp)
+	if quotaResp.Version != "v1" || quotaResp.HolderQuotas["alice/laptop"] != 2 {
+		t.Fatalf("unexpected quota set response: %+v", quotaResp)
+	}
+	stdout, stderr, code = runCLI(t, devEngineBin, "", "operator", "quota", "get", "--socket", sockPath, "--json")
+	if code != 0 {
+		t.Fatalf("operator quota get failed: %s", stderr)
+	}
+	quotaResp = contracts.QuotaResponseV1{}
+	_ = json.Unmarshal([]byte(stdout), &quotaResp)
+	if quotaResp.HolderQuotas["alice/laptop"] != 2 {
+		t.Fatalf("quota get did not persist alice/laptop=2: %+v", quotaResp)
+	}
+
+	// Sanity check pool projects reflects created/synced projects
+	stdout, _, code = runCLI(t, devEngineBin, "", "operator", "pool", "--socket", sockPath, "--json")
+	if code != 0 {
+		t.Fatalf("operator pool second read failed")
+	}
+	var finalPool contracts.PoolStatusV1
+	_ = json.Unmarshal([]byte(stdout), &finalPool)
+	if len(finalPool.Projects) < 2 {
+		t.Fatalf("expected >= 2 registered projects in pool telemetry, got %d", len(finalPool.Projects))
+	}
+
+	// 6. Verify owner/repo slug and Windows client path resolution mapped to PROJECTS_ROOT
+	stdout, stderr, code = runCLI(t, devEngineBin, `{"path":"src/main.go"}`, "fs", "read", "@main", "--socket", sockPath, "--project", "example-org/synced-app", "--stdin-json")
+	// Note: without docker shim on this daemon, slotfs returns docker error ONLY AFTER resolving project identity;
+	// test operator status --project with owner/repo and Windows client path directly:
+	_, _, _ = stdout, stderr, code
+	for _, projIdent := range []string{
+		"example-org/synced-app",
+		`C:\Users\dev\IdeaProjects\synced-app`,
+	} {
+		stOut, stErr, stCode := runCLI(t, devEngineBin, "", "operator", "status", "--socket", sockPath, "--project", projIdent, "--json")
+		if stCode != 0 {
+			t.Fatalf("operator status --project %q failed (code=%d): %s", projIdent, stCode, stErr)
+		}
+		var stPool contracts.PoolStatusV1
+		if err := json.Unmarshal([]byte(stOut), &stPool); err != nil || stPool.Version != "v1" {
+			t.Fatalf("invalid operator status JSON for %q: %v (%s)", projIdent, err, stOut)
+		}
+	}
+}
+
+func TestCLI_OperatorFullLifecycleSurfaceAndPathMapping(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix socket daemon tests run inside Linux container")
+	}
+
+	root := repoRootDir(t)
+	devEngineBin, _ := buildBinaries(t, root)
+
+	base := t.TempDir()
+	projectsRoot := filepath.Join(base, "projects")
+	stateDir := filepath.Join(base, "state")
+	volsDir := filepath.Join(base, "vols")
+	sockPath := filepath.Join(base, "run", "engine.sock")
+	for _, d := range []string{projectsRoot, stateDir, volsDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	shimDir := setupShims(t, devEngineBin, volsDir)
+	extraEnv := []string{
+		"PATH=" + shimDir + ":" + os.Getenv("PATH"),
+		"DOCKER_BIN=" + filepath.Join(shimDir, "docker"),
+	}
+	startDaemonProcess(t, devEngineBin, projectsRoot, stateDir, sockPath, extraEnv)
+
+	// Sync a project with remote URL so owner/repo and client path resolve to it
+	syncReqBytes, _ := json.Marshal(contracts.ProjectSyncRequest{
+		Name:      "op-app",
+		RemoteURL: "https://github.com/acme-corp/op-app.git",
+		Files:     map[string]string{"hello.txt": "operator-main-content\n"},
+	})
+	_, stderr, code := runCLI(t, devEngineBin, string(syncReqBytes), "project", "sync", "--socket", sockPath, "--stdin-json", "--json")
+	if code != 0 {
+		t.Fatalf("project sync failed: %s", stderr)
+	}
+
+	// operator fs read @main via owner/repo and via Windows client path
+	for _, projIdent := range []string{
+		"acme-corp/op-app",
+		`C:\Users\alice\IdeaProjects\op-app`,
+	} {
+		fsOut, fsErr, fsCode := runCLI(t, devEngineBin, `{"path":"hello.txt"}`, "operator", "fs", "read", "@main", "--socket", sockPath, "--project", projIdent, "--stdin-json")
+		if fsCode != 0 {
+			t.Fatalf("operator fs read @main (%q) failed: %s", projIdent, fsErr)
+		}
+		var fsResp contracts.SlotFSResponse
+		if err := json.Unmarshal([]byte(fsOut), &fsResp); err != nil || !strings.Contains(fsResp.Content, "operator-main-content") {
+			t.Fatalf("unexpected operator fs read output for %q: %s (err=%v)", projIdent, fsOut, err)
+		}
+	}
+
+	// operator acquire -> lease-check -> exec -> park -> resume -> release
+	acqOut, acqErr, acqCode := runCLI(t, devEngineBin, "", "operator", "acquire", "--socket", sockPath, "--holder", "op-holder", "--session", "sess-1", "--inline-json", `{"image":"node:24.11-alpine3.22"}`, "--json")
+	if acqCode != 0 {
+		t.Fatalf("operator acquire failed (code=%d): %s", acqCode, acqErr)
+	}
+	var acq contracts.AcquireResponse
+	if err := json.Unmarshal([]byte(acqOut), &acq); err != nil || acq.SlotID == "" || acq.LeaseToken == "" {
+		t.Fatalf("unexpected operator acquire response: %s (err=%v)", acqOut, err)
+	}
+
+	lcOut, lcErr, lcCode := runCLI(t, devEngineBin, "", "operator", "lease-check", acq.SlotID, "--socket", sockPath, "--session", "sess-1", "--json")
+	if lcCode != 0 {
+		t.Fatalf("operator lease-check failed (code=%d): %s", lcCode, lcErr)
+	}
+	var lc contracts.LeaseCheckResponse
+	if err := json.Unmarshal([]byte(lcOut), &lc); err != nil || !lc.Valid {
+		t.Fatalf("expected valid lease-check, got %s (err=%v)", lcOut, err)
+	}
+
+	exOut, exErr, exCode := runCLI(t, devEngineBin, "", "operator", "exec", acq.SlotID, "--socket", sockPath, "--lease-token", acq.LeaseToken, "--json", "--", "echo", "op-ok")
+	if exCode != 0 {
+		t.Fatalf("operator exec failed (code=%d): %s", exCode, exErr)
+	}
+	var ex contracts.ExecResponse
+	if err := json.Unmarshal([]byte(exOut), &ex); err != nil || !strings.Contains(ex.Stdout, "op-ok") {
+		t.Fatalf("unexpected operator exec output: %s (err=%v)", exOut, err)
+	}
+
+	pkOut, pkErr, pkCode := runCLI(t, devEngineBin, "", "operator", "park", acq.SlotID, "--socket", sockPath, "--holder", "op-holder", "--reason", "idle", "--json")
+	if pkCode != 0 {
+		t.Fatalf("operator park failed: %s", pkErr)
+	}
+	var pk contracts.ParkResponse
+	if err := json.Unmarshal([]byte(pkOut), &pk); err != nil || pk.State != contracts.SlotStateParked {
+		t.Fatalf("expected parked state, got %s (err=%v)", pkOut, err)
+	}
+
+	rsOut, rsErr, rsCode := runCLI(t, devEngineBin, "", "operator", "resume", acq.SlotID, "--socket", sockPath, "--holder", "op-holder", "--json")
+	if rsCode != 0 {
+		t.Fatalf("operator resume failed: %s", rsErr)
+	}
+	var rs contracts.ResumeResponse
+	if err := json.Unmarshal([]byte(rsOut), &rs); err != nil || rs.State != contracts.SlotStateActive {
+		t.Fatalf("expected active state after resume, got %s (err=%v)", rsOut, err)
+	}
+
+	rlOut, rlErr, rlCode := runCLI(t, devEngineBin, "", "operator", "release", acq.SlotID, "--socket", sockPath, "--holder", "op-holder", "--discard", "--json")
+	if rlCode != 0 {
+		t.Fatalf("operator release failed: %s", rlErr)
+	}
+	var rl contracts.ReleaseResponse
+	if err := json.Unmarshal([]byte(rlOut), &rl); err != nil || !rl.Released {
+		t.Fatalf("expected released=true, got %s (err=%v)", rlOut, err)
+	}
+	_ = fmt.Sprintf("verified operator lifecycle for %s", acq.SlotID)
+}

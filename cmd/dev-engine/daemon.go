@@ -1,0 +1,650 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/contracts"
+	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/operator"
+)
+
+// DaemonHandlers bundles subsystem interfaces served over the daemon Unix socket.
+type DaemonHandlers struct {
+	Lease        contracts.LeaseManager
+	Operator     contracts.OperatorService
+	SlotFS       contracts.SlotFS
+	Project      contracts.ProjectManager
+	Auth         contracts.AuthProvider
+	Rescue       contracts.RescueManager
+	Cache        contracts.CachePruner
+	RAM          contracts.RAMScheduler
+	ConfigLoader contracts.ConfigLoader
+	Validator    contracts.ConfigValidator
+
+	ProjectsRoot string
+	StateDir     string
+	DockerBin    string
+}
+
+type daemonRuntimeConfig struct {
+	ProjectsRoot          string
+	StateDir              string
+	SocketPath            string
+	EngineImage           string
+	DockerBin             string
+	ExternalNet           string
+	CgroupParent          string
+	PoolRAMLimitBytes     int64
+	CacheMaxGB            float64
+	BuildKitMaxGB         float64
+	IdleLimitSec          int64
+	EphemeralIdleLimitSec int64
+}
+
+func runDaemon(ctx context.Context, args []string) error {
+	cfg := loadDaemonRuntimeConfig()
+	fsFlags := flag.NewFlagSet("daemon", flag.ContinueOnError)
+	fsFlags.StringVar(&cfg.SocketPath, "socket", cfg.SocketPath, "Unix domain socket path")
+	fsFlags.StringVar(&cfg.ProjectsRoot, "projects-root", cfg.ProjectsRoot, "projects root directory")
+	fsFlags.StringVar(&cfg.StateDir, "state-dir", cfg.StateDir, "state directory")
+	if err := fsFlags.Parse(args); err != nil {
+		return contracts.WrapError(contracts.ErrInvalidArgument, "parse daemon flags", err)
+	}
+
+	if err := os.MkdirAll(cfg.ProjectsRoot, 0o755); err != nil {
+		return contracts.WrapError(contracts.ErrInternal, "create PROJECTS_ROOT", err)
+	}
+	if err := os.MkdirAll(cfg.StateDir, 0o755); err != nil {
+		return contracts.WrapError(contracts.ErrInternal, "create STATE_DIR", err)
+	}
+
+	handlers, err := buildDaemonHandlers(cfg)
+	if err != nil {
+		return err
+	}
+
+	if handlers.Lease != nil {
+		if err := handlers.Lease.ReconcileStartup(ctx); err != nil {
+			return contracts.WrapError(contracts.ErrInternal, "startup reconciliation failed", err)
+		}
+		if cleaners, ok := handlers.Lease.(interface {
+			StartCleaners(context.Context)
+			StopCleaners()
+		}); ok {
+			cleaners.StartCleaners(ctx)
+			defer cleaners.StopCleaners()
+		}
+	}
+	discoverProjectCacheVolumes(ctx, handlers)
+
+	var bgWG sync.WaitGroup
+	if handlers.Cache != nil {
+		bgWG.Add(1)
+		go func() {
+			defer bgWG.Done()
+			ticker := time.NewTicker(15 * time.Minute)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					discoverProjectCacheVolumes(ctx, handlers)
+					handlers.Cache.TriggerAsync(ctx)
+				}
+			}
+		}()
+	}
+	if handlers.Rescue != nil {
+		bgWG.Add(1)
+		go func() {
+			defer bgWG.Done()
+			ticker := time.NewTicker(1 * time.Hour)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					if _, rErr := handlers.Rescue.RunSlowClean(ctx); rErr != nil {
+						fmt.Fprintf(os.Stderr, "daemon warning: RunSlowClean: %v\n", rErr)
+					}
+				}
+			}
+		}()
+	}
+
+	err = serveIPC(ctx, cfg.SocketPath, handlers)
+	bgWG.Wait()
+	return err
+}
+
+func serveIPC(ctx context.Context, socketPath string, handlers *DaemonHandlers) error {
+	if socketPath == "" {
+		socketPath = operator.DefaultSocketPath
+	}
+	sockDir := filepath.Dir(socketPath)
+	if err := os.MkdirAll(sockDir, 0o700); err != nil {
+		return contracts.WrapError(contracts.ErrInternal, "create socket directory", err)
+	}
+	_ = os.Remove(socketPath)
+
+	ln, err := net.Listen("unix", socketPath)
+	if err != nil {
+		return contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("listen unix socket %s", socketPath), err)
+	}
+	if err := os.Chmod(socketPath, 0o600); err != nil {
+		_ = ln.Close()
+		return contracts.WrapError(contracts.ErrInternal, "chmod unix socket 0600", err)
+	}
+	defer func() {
+		_ = ln.Close()
+		_ = os.Remove(socketPath)
+	}()
+
+	go func() {
+		<-ctx.Done()
+		_ = ln.Close()
+	}()
+
+	var connWG sync.WaitGroup
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+				break
+			}
+			continue
+		}
+		connWG.Add(1)
+		go func(c net.Conn) {
+			defer connWG.Done()
+			handleIPCConn(ctx, c, handlers)
+		}(conn)
+	}
+	connWG.Wait()
+	return nil
+}
+
+func handleIPCConn(daemonCtx context.Context, conn net.Conn, handlers *DaemonHandlers) {
+	defer conn.Close()
+
+	reader := bufio.NewReader(conn)
+	line, err := reader.ReadBytes('\n')
+	if err != nil && (len(line) == 0 || err != io.EOF) {
+		return
+	}
+
+	var req contracts.IPCRequest
+	if err := json.Unmarshal(line, &req); err != nil {
+		writeIPCError(conn, "", contracts.WrapError(contracts.ErrInvalidArgument, "decode IPC request", err))
+		return
+	}
+
+	reqCtx, cancel := context.WithCancel(daemonCtx)
+	defer cancel()
+
+	// Caller Lifeline: cancel reqCtx immediately if client disconnects or closes socket.
+	done := make(chan struct{})
+	go func() {
+		var buf [1]byte
+		for {
+			_, rErr := reader.Read(buf[:])
+			if rErr != nil {
+				select {
+				case <-done:
+				default:
+					cancel()
+				}
+				return
+			}
+		}
+	}()
+
+	payload, callErr := dispatchIPC(reqCtx, daemonCtx, handlers, req)
+	close(done)
+
+	if callErr != nil {
+		writeIPCError(conn, req.RequestID, callErr)
+		return
+	}
+
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		writeIPCError(conn, req.RequestID, contracts.WrapError(contracts.ErrInternal, "marshal IPC response payload", err))
+		return
+	}
+	writeIPCResponse(conn, contracts.IPCResponse{
+		OK:        true,
+		RequestID: req.RequestID,
+		Payload:   raw,
+	})
+}
+
+func writeIPCError(w io.Writer, reqID string, err error) {
+	var ee *contracts.EngineError
+	if existing, ok := contracts.AsEngineError(err); ok {
+		ee = existing
+	} else {
+		ee = contracts.WrapError(contracts.ErrInternal, err.Error(), err)
+	}
+	writeIPCResponse(w, contracts.IPCResponse{
+		OK:        false,
+		RequestID: reqID,
+		Error:     ee,
+	})
+}
+
+func writeIPCResponse(w io.Writer, resp contracts.IPCResponse) {
+	b, err := json.Marshal(resp)
+	if err != nil {
+		return
+	}
+	b = append(b, '\n')
+	_, _ = w.Write(b)
+}
+
+func dispatchIPC(ctx context.Context, daemonCtx context.Context, h *DaemonHandlers, req contracts.IPCRequest) (any, error) {
+	unmarshal := func(dst any) error {
+		if len(req.Payload) == 0 || string(req.Payload) == "null" {
+			return nil
+		}
+		if err := json.Unmarshal(req.Payload, dst); err != nil {
+			return contracts.WrapError(contracts.ErrInvalidArgument, "decode request payload", err)
+		}
+		return nil
+	}
+
+	switch req.Method {
+	case contracts.MethodAcquire:
+		var in contracts.AcquireRequest
+		if err := unmarshal(&in); err != nil {
+			return nil, err
+		}
+		if h.Cache != nil {
+			h.Cache.TriggerAsync(daemonCtx)
+		}
+		return h.Lease.Acquire(ctx, in)
+
+	case contracts.MethodRelease:
+		var in contracts.ReleaseRequest
+		if err := unmarshal(&in); err != nil {
+			return nil, err
+		}
+		resp, err := h.Lease.Release(ctx, in)
+		if err == nil && h.Cache != nil {
+			h.Cache.TriggerAsync(daemonCtx)
+		}
+		return resp, err
+
+	case contracts.MethodPark:
+		var in contracts.ParkRequest
+		if err := unmarshal(&in); err != nil {
+			return nil, err
+		}
+		return h.Lease.Park(ctx, in)
+
+	case contracts.MethodResume:
+		var in contracts.ResumeRequest
+		if err := unmarshal(&in); err != nil {
+			return nil, err
+		}
+		if h.Cache != nil {
+			h.Cache.TriggerAsync(daemonCtx)
+		}
+		return h.Lease.Resume(ctx, in)
+
+	case contracts.MethodExec:
+		var in contracts.ExecRequest
+		if err := unmarshal(&in); err != nil {
+			return nil, err
+		}
+		return h.Lease.Exec(ctx, in)
+
+	case contracts.MethodFS:
+		var in contracts.SlotFSRequest
+		if err := unmarshal(&in); err != nil {
+			return nil, err
+		}
+		return h.SlotFS.Execute(ctx, in)
+
+	case contracts.MethodLeaseCheck:
+		var in contracts.LeaseCheckRequest
+		if err := unmarshal(&in); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(in.Project) != "" && h.Project != nil {
+			if id, err := resolveProjectIdentity(ctx, h.Project, in.Project); err == nil && id != nil && id.ProjectKey != "" {
+				in.Project = id.ProjectKey
+			}
+		}
+		return h.Lease.LeaseCheck(ctx, in)
+
+	case contracts.MethodStatus, contracts.MethodOperatorPool:
+		var in contracts.StatusRequest
+		if err := unmarshal(&in); err != nil {
+			return nil, err
+		}
+		filter := strings.TrimSpace(in.Project)
+		if filter != "" && h.Project != nil {
+			if id, err := resolveProjectIdentity(ctx, h.Project, filter); err == nil && id != nil && id.ProjectKey != "" {
+				filter = id.ProjectKey
+			}
+		}
+		return h.Operator.PoolStatus(ctx, filter)
+
+	case contracts.MethodOperatorLogs:
+		var in contracts.OperatorLogsRequest
+		if err := unmarshal(&in); err != nil {
+			return nil, err
+		}
+		return h.Operator.Logs(ctx, in)
+
+	case contracts.MethodOperatorPause:
+		var in contracts.OperatorPauseRequest
+		if err := unmarshal(&in); err != nil {
+			return nil, err
+		}
+		return h.Operator.SetPaused(ctx, in.Paused)
+
+	case contracts.MethodOperatorQuotaGet:
+		return h.Operator.GetQuotas(ctx)
+
+	case contracts.MethodOperatorQuotaSet:
+		var in contracts.OperatorQuotaRequest
+		if err := unmarshal(&in); err != nil {
+			return nil, err
+		}
+		return h.Operator.SetQuota(ctx, in.HolderPrefix, in.MaxSlots)
+
+	case contracts.MethodOperatorCachePrune:
+		var in contracts.OperatorCachePruneRequest
+		if err := unmarshal(&in); err != nil {
+			return nil, err
+		}
+		discoverProjectCacheVolumes(ctx, h)
+		return h.Operator.PruneCaches(ctx, in.Wait)
+
+	case contracts.MethodInit:
+		var in contracts.InitRequest
+		if err := unmarshal(&in); err != nil {
+			return nil, err
+		}
+		return h.Project.Init(ctx, in)
+
+	case contracts.MethodProjectCreate:
+		var in contracts.ProjectCreateRequest
+		if err := unmarshal(&in); err != nil {
+			return nil, err
+		}
+		return h.Project.Create(ctx, in)
+
+	case contracts.MethodProjectSync:
+		var in contracts.ProjectSyncRequest
+		if err := unmarshal(&in); err != nil {
+			return nil, err
+		}
+		return h.Project.Sync(ctx, in)
+
+	case contracts.MethodSetRemote:
+		var in contracts.SetRemoteRequest
+		if err := unmarshal(&in); err != nil {
+			return nil, err
+		}
+		return h.Project.SetRemote(ctx, in)
+
+	case contracts.MethodAuthUnlock:
+		var in contracts.AuthUnlockRequest
+		if err := unmarshal(&in); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(in.Project) == "" {
+			return nil, contracts.NewError(contracts.ErrInvalidArgument, "project is required for auth-unlock")
+		}
+		if strings.TrimSpace(in.Token) == "" {
+			return nil, contracts.NewError(contracts.ErrInvalidArgument, "token on stdin cannot be empty")
+		}
+		id, err := resolveProjectIdentity(ctx, h.Project, in.Project)
+		if err != nil {
+			return nil, err
+		}
+		if err := h.Auth.UnlockRAM(ctx, id.ProjectKey, in.Token); err != nil {
+			return nil, err
+		}
+		return &contracts.AuthUnlockResponse{
+			ProjectKey:   id.ProjectKey,
+			ProjectLabel: id.ProjectLabel,
+			UnlockedAt:   time.Now().UTC(),
+		}, nil
+
+	case contracts.MethodRescueList:
+		var in contracts.RescueListRequest
+		if err := unmarshal(&in); err != nil {
+			return nil, err
+		}
+		key := strings.TrimSpace(in.Project)
+		if key != "" && h.Project != nil {
+			if id, err := resolveProjectIdentity(ctx, h.Project, key); err == nil {
+				key = id.ProjectKey
+			}
+		}
+		return h.Rescue.List(ctx, key)
+
+	case contracts.MethodRescueInspect:
+		var in contracts.RescueInspectRequest
+		if err := unmarshal(&in); err != nil {
+			return nil, err
+		}
+		return h.Rescue.Inspect(ctx, in.ArchiveID)
+
+	case contracts.MethodRescueAnnotate:
+		var in contracts.RescueAnnotateRequest
+		if err := unmarshal(&in); err != nil {
+			return nil, err
+		}
+		return h.Rescue.Annotate(ctx, in)
+
+	case contracts.MethodRescuePurge:
+		var in contracts.RescuePurgeRequest
+		if err := unmarshal(&in); err != nil {
+			return nil, err
+		}
+		if err := h.Rescue.Purge(ctx, in); err != nil {
+			return nil, err
+		}
+		return map[string]any{"purged": true, "archive_id": in.ArchiveID}, nil
+
+	case contracts.MethodDoctor:
+		var in contracts.DoctorRequest
+		if err := unmarshal(&in); err != nil {
+			return nil, err
+		}
+		return runDoctorChecks(ctx, h, in), nil
+
+	default:
+		return nil, contracts.NewError(contracts.ErrInvalidArgument, fmt.Sprintf("unknown IPC method %q", req.Method))
+	}
+}
+
+func resolveProjectIdentity(ctx context.Context, pm contracts.ProjectManager, keyOrLabel string) (*contracts.ProjectIdentity, error) {
+	if lookup, ok := pm.(interface {
+		LookupByKeyOrLabel(context.Context, string) (*contracts.ProjectIdentity, error)
+	}); ok {
+		return lookup.LookupByKeyOrLabel(ctx, keyOrLabel)
+	}
+	return pm.ResolveIdentity(ctx, keyOrLabel)
+}
+
+func runDoctorChecks(ctx context.Context, h *DaemonHandlers, req contracts.DoctorRequest) *contracts.DoctorResponse {
+	resp := &contracts.DoctorResponse{OK: true}
+	add := func(name, status, msg, hint string) {
+		if status == "fail" {
+			resp.OK = false
+		}
+		resp.Checks = append(resp.Checks, contracts.DoctorCheck{
+			Name:    name,
+			Status:  status,
+			Message: msg,
+			Hint:    hint,
+		})
+	}
+
+	// 1. Docker socket / CLI connectivity
+	dockerBin := h.DockerBin
+	if dockerBin == "" {
+		dockerBin = "docker"
+	}
+	if _, err := os.Stat("/var/run/docker.sock"); err != nil {
+		add("docker_socket", "fail", "/var/run/docker.sock is not accessible", "Mount /var/run/docker.sock into the dev-engine container.")
+	} else {
+		cmd := exec.CommandContext(ctx, dockerBin, "info", "--format", "{{.ServerVersion}}")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			add("docker_daemon", "fail", fmt.Sprintf("docker info failed: %v", err), strings.TrimSpace(string(out)))
+		} else {
+			add("docker_daemon", "ok", "Docker daemon reachable ("+strings.TrimSpace(string(out))+")", "")
+		}
+	}
+
+	// 2. cgroups v2 visibility
+	if raw, err := os.ReadFile("/sys/fs/cgroup/cgroup.controllers"); err != nil {
+		add("cgroups_v2", "warn", "cgroups v2 controllers file not readable", "Ensure Linux cgroup v2 is enabled for MemoryHigh enforcement.")
+	} else if !strings.Contains(string(raw), "memory") {
+		add("cgroups_v2", "warn", "cgroups v2 memory controller not listed", "Enable memory cgroup controller in kernel boot args.")
+	} else {
+		add("cgroups_v2", "ok", "cgroups v2 memory controller available", "")
+	}
+
+	// 3. Directories
+	for _, dir := range []struct {
+		name string
+		path string
+	}{
+		{"projects_root", h.ProjectsRoot},
+		{"state_dir", h.StateDir},
+	} {
+		if dir.path == "" {
+			continue
+		}
+		info, err := os.Stat(dir.path)
+		if err != nil || !info.IsDir() {
+			add(dir.name, "fail", fmt.Sprintf("%s (%s) is missing or not a directory", dir.name, dir.path), "Mount and initialize "+dir.path)
+		} else {
+			add(dir.name, "ok", fmt.Sprintf("%s accessible (%s)", dir.name, dir.path), "")
+		}
+	}
+
+	// 4. Project-specific auth, file modes, config validator, and optional --live check
+	if strings.TrimSpace(req.Project) != "" && h.Project != nil {
+		id, err := resolveProjectIdentity(ctx, h.Project, req.Project)
+		if err != nil {
+			add("project_identity", "fail", err.Error(), "Verify the project path, sticky label, or 8-hex key.")
+			return resp
+		}
+		add("project_identity", "ok", fmt.Sprintf("%s (%s)", id.ProjectLabel, id.ProjectKey), "")
+
+		if h.Auth != nil {
+			name, email, mode, aErr := h.Auth.ValidateIdentity(ctx, id.CanonicalRoot)
+			if aErr != nil {
+				add("auth_identity", "fail", aErr.Error(), "Ensure .devcontainer/agent-devcontainer/agent.env has mode 0600 and sets GIT_USER_NAME, GIT_USER_EMAIL, and FORGE_AUTH.")
+			} else {
+				add("auth_identity", "ok", fmt.Sprintf("identity %s <%s>, FORGE_AUTH=%s", name, email, mode), "")
+			}
+		}
+
+		if h.ConfigLoader != nil && h.Validator != nil {
+			disc, dErr := h.ConfigLoader.Discover(ctx, id.CanonicalRoot, "")
+			if dErr != nil {
+				add("config_discovery", "fail", dErr.Error(), "Run dev-engine init --project "+id.CanonicalRoot)
+			} else if _, vErr := h.Validator.ValidateStatic(ctx, disc); vErr != nil {
+				add("config_validation", "fail", vErr.Error(), "Remove disallowed host mounts, privileged flags, or plaintext secrets.")
+			} else {
+				add("config_validation", "ok", "static security validation passed", "")
+			}
+		}
+
+		if req.Live && h.Auth != nil {
+			chk, lErr := h.Auth.DoctorLive(ctx, id.CanonicalRoot, id.ProjectKey)
+			if lErr != nil {
+				add("forge_live", "fail", lErr.Error(), "Unlock pin-vault or verify forge credentials.")
+			} else if chk != nil {
+				add(chk.Name, chk.Status, chk.Message, chk.Hint)
+			}
+		}
+	}
+
+	return resp
+}
+
+func discoverProjectCacheVolumes(ctx context.Context, h *DaemonHandlers) {
+	if h == nil || h.Cache == nil || h.ConfigLoader == nil {
+		return
+	}
+	seenRoots := make(map[string]struct{})
+	var roots []string
+	addRoot := func(r string) {
+		trimmed := strings.TrimSpace(r)
+		if trimmed == "" {
+			return
+		}
+		if _, ok := seenRoots[trimmed]; ok {
+			return
+		}
+		seenRoots[trimmed] = struct{}{}
+		roots = append(roots, trimmed)
+	}
+
+	if h.StateDir != "" {
+		labelsDir := filepath.Join(h.StateDir, "labels")
+		if entries, err := os.ReadDir(labelsDir); err == nil {
+			for _, ent := range entries {
+				if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".json") {
+					continue
+				}
+				raw, rErr := os.ReadFile(filepath.Join(labelsDir, ent.Name()))
+				if rErr != nil {
+					continue
+				}
+				var claim struct {
+					CanonicalRoot string `json:"canonical_root"`
+				}
+				if json.Unmarshal(raw, &claim) == nil {
+					addRoot(claim.CanonicalRoot)
+				}
+			}
+		}
+	}
+
+	if h.Operator != nil {
+		if pool, err := h.Operator.PoolStatus(ctx, ""); err == nil && pool != nil {
+			for _, sl := range pool.Slots {
+				addRoot(sl.RepoRoot)
+			}
+			for _, p := range pool.Projects {
+				addRoot(p.RepoRoot)
+			}
+		}
+	}
+
+	var configs []*contracts.DevcontainerConfig
+	for _, root := range roots {
+		disc, err := h.ConfigLoader.Discover(ctx, root, "")
+		if err != nil || disc == nil || disc.Merged == nil {
+			continue
+		}
+		configs = append(configs, disc.Merged)
+	}
+	_, _ = h.Cache.DiscoverCacheVolumes(ctx, configs)
+}

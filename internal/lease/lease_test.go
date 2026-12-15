@@ -1,0 +1,967 @@
+package lease_test
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/auth"
+	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/contracts"
+	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/lease"
+	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/project"
+)
+
+type fakeGateway struct {
+	mu           sync.Mutex
+	started      []string
+	stopped      []string
+	updatedHosts map[string][]string
+}
+
+func (f *fakeGateway) StartGateway(_ context.Context, slotID string, allowedDomains []string, forwardPorts []contracts.PortSpec) (string, string, map[string]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.started = append(f.started, slotID)
+	if f.updatedHosts == nil {
+		f.updatedHosts = map[string][]string{}
+	}
+	f.updatedHosts[slotID] = append([]string(nil), allowedDomains...)
+	m := map[string]string{}
+	for _, p := range forwardPorts {
+		m["3000"] = "127.0.0.1:42100"
+		_ = p
+	}
+	return "gw-" + slotID, "ado-net-" + slotID, m, nil
+}
+func (f *fakeGateway) UpdateAllowedHosts(_ context.Context, slotID string, allowedDomains []string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.updatedHosts == nil {
+		f.updatedHosts = map[string][]string{}
+	}
+	f.updatedHosts[slotID] = append([]string(nil), allowedDomains...)
+	return nil
+}
+func (f *fakeGateway) StopGateway(_ context.Context, slotID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.stopped = append(f.stopped, slotID)
+	return nil
+}
+func (f *fakeGateway) InspectPorts(_ context.Context, _ string, _ []contracts.PortSpec) (map[string]string, error) {
+	return map[string]string{"3000": "127.0.0.1:42101"}, nil
+}
+
+type fakeDevcontainer struct {
+	mu             sync.Mutex
+	upBlockCh      chan struct{}
+	upStartedCh    chan struct{}
+	lastExecEnv    map[string]string
+	lastExecCwd    string
+	lastExecCmd    []string
+	execDelay      time.Duration
+	downCalls      []string
+	readConfigWS   []string
+	buildWS        []string
+	upWS           []string
+	readConfigFn   func() *contracts.DevcontainerConfig
+}
+
+func (f *fakeDevcontainer) ReadConfiguration(_ context.Context, ws string, _ string) (*contracts.DevcontainerConfig, error) {
+	f.mu.Lock()
+	f.readConfigWS = append(f.readConfigWS, ws)
+	fn := f.readConfigFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(), nil
+	}
+	return &contracts.DevcontainerConfig{Name: "test"}, nil
+}
+func (f *fakeDevcontainer) Build(_ context.Context, ws string, _ string, _ bool) error {
+	f.mu.Lock()
+	f.buildWS = append(f.buildWS, ws)
+	f.mu.Unlock()
+	return nil
+}
+func (f *fakeDevcontainer) Up(ctx context.Context, slotID string, ws string, _ string) (string, error) {
+	f.mu.Lock()
+	f.upWS = append(f.upWS, ws)
+	f.mu.Unlock()
+	if f.upStartedCh != nil {
+		select {
+		case f.upStartedCh <- struct{}{}:
+		default:
+		}
+	}
+	if f.upBlockCh != nil {
+		select {
+		case <-f.upBlockCh:
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
+	return "ctr-" + slotID, nil
+}
+func (f *fakeDevcontainer) Exec(ctx context.Context, _ string, cwd string, cmd []string, env map[string]string) (int, string, string, error) {
+	f.mu.Lock()
+	f.lastExecCwd = cwd
+	f.lastExecCmd = append([]string(nil), cmd...)
+	f.lastExecEnv = map[string]string{}
+	for k, v := range env {
+		f.lastExecEnv[k] = v
+	}
+	delay := f.execDelay
+	f.mu.Unlock()
+	if delay > 0 {
+		select {
+		case <-time.After(delay):
+		case <-ctx.Done():
+			return 1, "", "", ctx.Err()
+		}
+	}
+	return 0, "ok", "", nil
+}
+func (f *fakeDevcontainer) Down(_ context.Context, slotID string, _ string, _ bool) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.downCalls = append(f.downCalls, slotID)
+	return nil
+}
+
+type fakeScheduler struct {
+	mu        sync.Mutex
+	admitCall int
+}
+
+func (s *fakeScheduler) EnsurePoolCgroup(context.Context) error { return nil }
+func (s *fakeScheduler) ValidateSlotPeak(int64) error           { return nil }
+func (s *fakeScheduler) AdmitExec(context.Context, string, int64) (func(), error) {
+	s.mu.Lock()
+	s.admitCall++
+	s.mu.Unlock()
+	return func() {}, nil
+}
+func (s *fakeScheduler) Snapshot(context.Context) (contracts.RAMTelemetryV1, int, error) {
+	return contracts.RAMTelemetryV1{}, 0, nil
+}
+
+type fakeRescue struct {
+	mu       sync.Mutex
+	archived []string
+}
+
+func (r *fakeRescue) ArchiveSlot(_ context.Context, l *contracts.LeaseRecord) (*contracts.RescueMetadata, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.archived = append(r.archived, l.SlotID)
+	return &contracts.RescueMetadata{ArchiveID: "arch-" + l.SlotID, SlotID: l.SlotID}, nil
+}
+func (r *fakeRescue) RestoreArchive(context.Context, string, string, string) (*contracts.RescueMetadata, error) {
+	return &contracts.RescueMetadata{}, nil
+}
+func (r *fakeRescue) List(context.Context, string) ([]contracts.RescueMetadata, error) {
+	return nil, nil
+}
+func (r *fakeRescue) Inspect(context.Context, string) (*contracts.RescueInspectResponse, error) {
+	return nil, contracts.NewError(contracts.ErrSlotNotFound, "not found")
+}
+func (r *fakeRescue) Annotate(context.Context, contracts.RescueAnnotateRequest) (*contracts.RescueMetadata, error) {
+	return nil, nil
+}
+func (r *fakeRescue) Purge(context.Context, contracts.RescuePurgeRequest) error { return nil }
+func (r *fakeRescue) RunSlowClean(context.Context) (int, error)                 { return 0, nil }
+
+type fakeInspector struct {
+	mu           sync.Mutex
+	existingCtrs map[string]bool
+	cpuByCtr     map[string]float64
+	labeledCtrs  []lease.LabeledContainer
+	labeledNets  []string
+	removedCtrs  []string
+	removedNets  []string
+}
+
+func (i *fakeInspector) ContainerExists(_ context.Context, id string) (bool, error) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return i.existingCtrs[id], nil
+}
+func (i *fakeInspector) ContainerCPUUsagePercent(_ context.Context, id string) (float64, error) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return i.cpuByCtr[id], nil
+}
+func (i *fakeInspector) ListLabeledResources(context.Context) ([]lease.LabeledContainer, []string, error) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return append([]lease.LabeledContainer(nil), i.labeledCtrs...), append([]string(nil), i.labeledNets...), nil
+}
+func (i *fakeInspector) RemoveContainer(_ context.Context, id string) error {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	i.removedCtrs = append(i.removedCtrs, id)
+	return nil
+}
+func (i *fakeInspector) RemoveNetwork(_ context.Context, net string) error {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	i.removedNets = append(i.removedNets, net)
+	return nil
+}
+func (i *fakeInspector) RemoveVolume(context.Context, string) error { return nil }
+
+func setupTestProject(t *testing.T, projectsRoot, stateDir string) string {
+	t.Helper()
+	pm := project.NewManager(projectsRoot, stateDir)
+	created, err := pm.Create(context.Background(), contracts.ProjectCreateRequest{Name: "demo"})
+	if err != nil {
+		t.Fatalf("project create: %v", err)
+	}
+	envPath := filepath.Join(created.RepoRoot, ".devcontainer", "agent-devcontainer", "agent.env")
+	if err := os.WriteFile(envPath, []byte("GIT_USER_NAME=Dev\nGIT_USER_EMAIL=dev@example.com\nFORGE_AUTH=token\nGH_TOKEN=ghp_SecretProjectTok123\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod(envPath, 0o600)
+	return created.RepoRoot
+}
+
+func TestLeaseLifecycleExecTokenIsolationAndLeaseCheck(t *testing.T) {
+	ctx := context.Background()
+	stateDir := t.TempDir()
+	projRoot := setupTestProject(t, t.TempDir(), stateDir)
+
+	gw := &fakeGateway{}
+	dc := &fakeDevcontainer{}
+	sched := &fakeScheduler{}
+	authMgr := auth.New(auth.Config{StateDir: stateDir, DockerExec: func(context.Context, []byte, string, ...string) (string, string, error) { return "", "", nil }})
+
+	mgr := lease.New(lease.Dependencies{
+		StateDir:     stateDir,
+		ProjectMgr:   project.NewManager(filepath.Dir(projRoot), stateDir),
+		Scheduler:    sched,
+		Gateway:      gw,
+		Devcontainer: dc,
+		Auth:         authMgr,
+	})
+
+	acq, err := mgr.Acquire(ctx, contracts.AcquireRequest{
+		Project:   projRoot,
+		Holder:    "team/chat-1",
+		SessionID: "sess-xyz",
+		SlotID:    "slot-100",
+	})
+	if err != nil {
+		t.Fatalf("Acquire failed: %v", err)
+	}
+	if acq.State != contracts.SlotStateActive || acq.LeaseToken == "" {
+		t.Fatalf("unexpected acquire response: %+v", acq)
+	}
+
+	// Lease file mode 0600 and raw token not stored on disk.
+	leaseFile := filepath.Join(stateDir, "leases", "slot-100.json")
+	info, err := os.Stat(leaseFile)
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 lease file, err=%v mode=%#o", err, info.Mode().Perm())
+	}
+	rawBytes, _ := os.ReadFile(leaseFile)
+	if stringsContain(string(rawBytes), acq.LeaseToken) {
+		t.Fatal("raw lease_token must not be persisted on disk")
+	}
+
+	// LeaseCheck valid.
+	sum := sha256.Sum256([]byte(acq.LeaseToken))
+	tokSHA := hex.EncodeToString(sum[:])
+	chk, err := mgr.LeaseCheck(ctx, contracts.LeaseCheckRequest{
+		SlotID:      "slot-100",
+		Project:     acq.ProjectKey,
+		SessionID:   "sess-xyz",
+		TokenSHA256: tokSHA,
+	})
+	if err != nil || !chk.Valid {
+		t.Fatalf("expected LeaseCheck valid, got (%+v, %v)", chk, err)
+	}
+	badChk, _ := mgr.LeaseCheck(ctx, contracts.LeaseCheckRequest{SlotID: "slot-100", SessionID: "wrong"})
+	if badChk.Valid {
+		t.Fatal("expected LeaseCheck invalid for mismatched session_id")
+	}
+
+	// Exec rejects invalid token.
+	if _, err := mgr.Exec(ctx, contracts.ExecRequest{
+		SlotID:     "slot-100",
+		LeaseToken: "wrong-token",
+		Command:    []string{"echo", "hi"},
+	}); !contracts.IsCode(err, contracts.ErrLeaseTokenInvalid) {
+		t.Fatalf("expected ErrLeaseTokenInvalid, got %v", err)
+	}
+
+	// Exec admits via Scheduler and strips forge tokens.
+	res, err := mgr.Exec(ctx, contracts.ExecRequest{
+		SlotID:     "slot-100",
+		LeaseToken: acq.LeaseToken,
+		Command:    []string{"echo", "hi"},
+		Env:        map[string]string{"FOO": "bar", "GH_TOKEN": "ghp_shouldNotPass"},
+	})
+	if err != nil || res.ExitCode != 0 {
+		t.Fatalf("Exec failed: (%+v, %v)", res, err)
+	}
+	if dc.lastExecEnv["FOO"] != "bar" || dc.lastExecEnv["GH_TOKEN"] != "" {
+		t.Fatalf("unexpected env passed to Devcontainer.Exec: %+v", dc.lastExecEnv)
+	}
+	if sched.admitCall != 2 {
+		t.Fatalf("expected 1 Scheduler.AdmitExec call, got %d", sched.admitCall)
+	}
+
+	// Park rejects Exec, then Release removes slot.
+	if _, err := mgr.Park(ctx, contracts.ParkRequest{SlotID: "slot-100", Holder: "team/chat-1", Reason: "pause"}); err != nil {
+		t.Fatalf("Park failed: %v", err)
+	}
+	if _, err := mgr.Exec(ctx, contracts.ExecRequest{
+		SlotID:     "slot-100",
+		LeaseToken: acq.LeaseToken,
+		Command:    []string{"echo"},
+	}); !contracts.IsCode(err, contracts.ErrInvalidState) {
+		t.Fatalf("expected ErrInvalidState on parked slot Exec, got %v", err)
+	}
+
+	rel, err := mgr.Release(ctx, contracts.ReleaseRequest{SlotID: "slot-100", Holder: "team/chat-1", Discard: true})
+	if err != nil || !rel.Released || rel.State != contracts.SlotStateRemoved {
+		t.Fatalf("Release failed: (%+v, %v)", rel, err)
+	}
+}
+
+func TestHierarchicalQuotasWaitQueuePausedAndCallerLifeline(t *testing.T) {
+	ctx := context.Background()
+	stateDir := t.TempDir()
+	projRoot := setupTestProject(t, t.TempDir(), stateDir)
+
+	dc := &fakeDevcontainer{}
+	mgr := lease.New(lease.Dependencies{
+		StateDir:     stateDir,
+		ProjectMgr:   project.NewManager(filepath.Dir(projRoot), stateDir),
+		Gateway:      &fakeGateway{},
+		Devcontainer: dc,
+		Auth:         auth.New(auth.Config{StateDir: stateDir, DockerExec: func(context.Context, []byte, string, ...string) (string, string, error) { return "", "", nil }}),
+	})
+
+	// Set hierarchical quota: "org" = 2, "org/team" = 1.
+	two, one, zero := 2, 1, 0
+	if err := mgr.SetQuota(ctx, "org", &two); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.SetQuota(ctx, "org/team", &one); err != nil {
+		t.Fatal(err)
+	}
+
+	acq1, err := mgr.Acquire(ctx, contracts.AcquireRequest{Project: projRoot, Holder: "org/team/chat-a"})
+	if err != nil {
+		t.Fatalf("first acquire failed: %v", err)
+	}
+
+	// Second acquire in org/team exceeds "org/team" quota=1.
+	if _, err := mgr.Acquire(ctx, contracts.AcquireRequest{Project: projRoot, Holder: "org/team/chat-b"}); !contracts.IsCode(err, contracts.ErrQuotaExceeded) {
+		t.Fatalf("expected ErrQuotaExceeded for org/team, got %v", err)
+	}
+
+	// Subtree quota=0 pauses org/paused subtree.
+	if err := mgr.SetQuota(ctx, "org/paused", &zero); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.Acquire(ctx, contracts.AcquireRequest{Project: projRoot, Holder: "org/paused/chat-1"}); !contracts.IsCode(err, contracts.ErrQuotaExceeded) {
+		t.Fatalf("expected ErrQuotaExceeded for paused subtree, got %v", err)
+	}
+
+	// --wait wakes up immediately via channel when acq1 is released.
+	waitResCh := make(chan error, 1)
+	go func() {
+		_, wErr := mgr.Acquire(ctx, contracts.AcquireRequest{
+			Project:    projRoot,
+			Holder:     "org/team/chat-b",
+			Wait:       true,
+			TimeoutSec: 5,
+		})
+		waitResCh <- wErr
+	}()
+	time.Sleep(50 * time.Millisecond)
+	if _, err := mgr.Release(ctx, contracts.ReleaseRequest{SlotID: acq1.SlotID, Holder: "org/team/chat-a", Discard: true}); err != nil {
+		t.Fatalf("release acq1: %v", err)
+	}
+	if wErr := <-waitResCh; wErr != nil {
+		t.Fatalf("expected --wait acquire to wake up and succeed, got %v", wErr)
+	}
+
+	// Global Paused rejects new Acquire.
+	if err := mgr.SetPaused(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.Acquire(ctx, contracts.AcquireRequest{Project: projRoot, Holder: "other"}); !contracts.IsCode(err, contracts.ErrPaused) {
+		t.Fatalf("expected ErrPaused, got %v", err)
+	}
+	_ = mgr.SetPaused(ctx, false)
+
+	// Caller Lifeline: cancel ctx mid-Up -> cleans up gateway/container and deletes creating reservation.
+	dc.upBlockCh = make(chan struct{})
+	dc.upStartedCh = make(chan struct{}, 1)
+	gw := &fakeGateway{}
+	lifeMgr := lease.New(lease.Dependencies{
+		StateDir:     t.TempDir(),
+		ProjectMgr:   project.NewManager(filepath.Dir(projRoot), stateDir),
+		Gateway:      gw,
+		Devcontainer: dc,
+		Auth:         auth.New(auth.Config{StateDir: stateDir, DockerExec: func(context.Context, []byte, string, ...string) (string, string, error) { return "", "", nil }}),
+	})
+	callCtx, cancel := context.WithCancel(ctx)
+	lifeErrCh := make(chan error, 1)
+	go func() {
+		_, lErr := lifeMgr.Acquire(callCtx, contracts.AcquireRequest{
+			Project: projRoot,
+			Holder:  "caller-1",
+			SlotID:  "slot-life",
+		})
+		lifeErrCh <- lErr
+	}()
+	<-dc.upStartedCh
+	cancel()
+	lErr := <-lifeErrCh
+	if !contracts.IsCode(lErr, contracts.ErrCallerCancelled) {
+		t.Fatalf("expected ErrCallerCancelled on Caller Lifeline, got %v", lErr)
+	}
+	if _, exists := lifeMgr.GetSlot("slot-life"); exists {
+		t.Fatal("expected creating reservation to be deleted after Caller Lifeline abort")
+	}
+	if len(gw.stopped) != 1 || gw.stopped[0] != "slot-life" {
+		t.Fatalf("expected gateway cleanup on Caller Lifeline abort, stopped=%v", gw.stopped)
+	}
+}
+
+func TestInlineAcquireValidationAndReconcileStartup(t *testing.T) {
+	ctx := context.Background()
+	stateDir := t.TempDir()
+	gw := &fakeGateway{}
+	dc := &fakeDevcontainer{}
+	insp := &fakeInspector{
+		existingCtrs: map[string]bool{"ctr-live": true},
+		labeledCtrs: []lease.LabeledContainer{
+			{ID: "ctr-live", SlotID: "slot-live"},
+			{ID: "ctr-orphan", SlotID: "slot-orphan"},
+		},
+		labeledNets: []string{"ado-net-slot-live", "ado-net-slot-orphan"},
+	}
+
+	mgr := lease.New(lease.Dependencies{
+		StateDir:      stateDir,
+		Gateway:       gw,
+		Devcontainer:  dc,
+		DockerInspect: insp,
+	})
+
+	// Inline JSON rejects build.* and initializeCommand.
+	if _, err := mgr.Acquire(ctx, contracts.AcquireRequest{
+		Holder:     "inline-agent",
+		InlineJSON: `{"image":"ubuntu","build":{"dockerfile":"Dockerfile"}}`,
+	}); !contracts.IsCode(err, contracts.ErrConfigValidation) {
+		t.Fatalf("expected ErrConfigValidation for inline build.*, got %v", err)
+	}
+
+	// Valid inline JSON defaults to Ephemeral=true and starts gateway.
+	acq, err := mgr.Acquire(ctx, contracts.AcquireRequest{
+		Holder:     "inline-agent",
+		SlotID:     "slot-inline",
+		InlineJSON: `{"image":"mcr.microsoft.com/devcontainers/base:ubuntu","forwardPorts":[3000]}`,
+		AllowHosts: []string{"api.example.com"},
+	})
+	if err != nil {
+		t.Fatalf("inline Acquire failed: %v", err)
+	}
+	if !acq.Ephemeral || len(gw.started) != 1 {
+		t.Fatalf("expected ephemeral=true and gateway started, got %+v", acq)
+	}
+
+	// ReconcileStartup: write stale creating, vanished active, and live active leases.
+	leasesDir := filepath.Join(stateDir, "leases")
+	writeRec := func(rec contracts.LeaseRecord) {
+		b, _ := json.Marshal(rec)
+		_ = os.WriteFile(filepath.Join(leasesDir, rec.SlotID+".json"), b, 0o600)
+	}
+	writeRec(contracts.LeaseRecord{SlotID: "slot-stale", State: contracts.SlotStateCreating, NetworkName: "ado-net-slot-stale"})
+	writeRec(contracts.LeaseRecord{SlotID: "slot-vanished", State: contracts.SlotStateActive, PrimaryContainerID: "ctr-gone", NetworkName: "ado-net-slot-vanished"})
+	writeRec(contracts.LeaseRecord{
+		SlotID:             "slot-live",
+		State:              contracts.SlotStateActive,
+		PrimaryContainerID: "ctr-live",
+		NetworkName:        "ado-net-slot-live",
+		ForwardPorts:       map[string]string{"3000": "127.0.0.1:11111"},
+	})
+
+	recMgr := lease.New(lease.Dependencies{
+		StateDir:      stateDir,
+		Gateway:       gw,
+		Devcontainer:  dc,
+		DockerInspect: insp,
+	})
+	if err := recMgr.ReconcileStartup(ctx); err != nil {
+		t.Fatalf("ReconcileStartup failed: %v", err)
+	}
+	if _, ok := recMgr.GetSlot("slot-stale"); ok {
+		t.Fatal("stale creating slot should be deleted")
+	}
+	if _, ok := recMgr.GetSlot("slot-vanished"); ok {
+		t.Fatal("vanished active slot should be removed")
+	}
+	live, ok := recMgr.GetSlot("slot-live")
+	if !ok || live.ForwardPorts["3000"] != "127.0.0.1:42101" {
+		t.Fatalf("expected live slot re-attached with refreshed ports, got (%+v, %v)", live, ok)
+	}
+	foundOrphan := false
+	for _, id := range insp.removedCtrs {
+		if id == "ctr-orphan" {
+			foundOrphan = true
+			break
+		}
+	}
+	if !foundOrphan {
+		t.Fatalf("expected orphaned container removed, got %v", insp.removedCtrs)
+	}
+}
+
+func TestFastCleanRaceSafetyAndCPUGuard(t *testing.T) {
+	ctx := context.Background()
+	stateDir := t.TempDir()
+	projRoot := setupTestProject(t, t.TempDir(), stateDir)
+
+	dc := &fakeDevcontainer{execDelay: 80 * time.Millisecond}
+	rescueMgr := &fakeRescue{}
+	insp := &fakeInspector{
+		existingCtrs: map[string]bool{"ctr-idle": true, "ctr-busy": true, "ctr-cpu": true},
+		cpuByCtr:     map[string]float64{"ctr-idle": 1.0, "ctr-busy": 0.5, "ctr-cpu": 25.0},
+	}
+
+	mgr := lease.New(lease.Dependencies{
+		StateDir:              stateDir,
+		IdleLimitSec:          1,
+		EphemeralIdleLimitSec: 1,
+		ProjectMgr:            project.NewManager(filepath.Dir(projRoot), stateDir),
+		Gateway:               &fakeGateway{},
+		Devcontainer:          dc,
+		Auth:                  auth.New(auth.Config{StateDir: stateDir, DockerExec: func(context.Context, []byte, string, ...string) (string, string, error) { return "", "", nil }}),
+		Rescue:                rescueMgr,
+		DockerInspect:         insp,
+		FastCleanInterval:     25 * time.Millisecond,
+	})
+
+	acqIdle, err := mgr.Acquire(ctx, contracts.AcquireRequest{Project: projRoot, Holder: "h1", SlotID: "idle"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	acqBusy, err := mgr.Acquire(ctx, contracts.AcquireRequest{Project: projRoot, Holder: "h2", SlotID: "busy"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	acqCPU, err := mgr.Acquire(ctx, contracts.AcquireRequest{Project: projRoot, Holder: "h3", SlotID: "cpu"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = acqIdle
+
+	// Wait past IdleLimitSec (1s).
+	time.Sleep(1100 * time.Millisecond)
+
+	// Start concurrent foreground Exec on "busy" while running FastCleanOnce.
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, _ = mgr.Exec(ctx, contracts.ExecRequest{
+			SlotID:     acqBusy.SlotID,
+			LeaseToken: acqBusy.LeaseToken,
+			Command:    []string{"sleep"},
+		})
+	}()
+	time.Sleep(15 * time.Millisecond)
+
+	evicted, err := mgr.RunFastCleanOnce(ctx)
+	if err != nil {
+		t.Fatalf("RunFastCleanOnce failed: %v", err)
+	}
+	wg.Wait()
+
+	// Only "idle" should be evicted; "busy" had active exec, "cpu" had >5% CPU.
+	if evicted != 1 {
+		t.Fatalf("expected 1 evicted slot, got %d", evicted)
+	}
+	if _, ok := mgr.GetSlot("idle"); ok {
+		t.Fatal("idle slot should have been evicted")
+	}
+	if _, ok := mgr.GetSlot(acqBusy.SlotID); !ok {
+		t.Fatal("busy slot with active exec must not be evicted")
+	}
+	if _, ok := mgr.GetSlot(acqCPU.SlotID); !ok {
+		t.Fatal("high-CPU slot must not be evicted")
+	}
+	if len(rescueMgr.archived) != 1 || rescueMgr.archived[0] != "idle" {
+		t.Fatalf("expected idle non-ephemeral slot archived, got %v", rescueMgr.archived)
+	}
+
+	// Start and cleanly stop background cleaners.
+	mgr.StartCleaners(ctx)
+	time.Sleep(40 * time.Millisecond)
+	mgr.StopCleaners()
+}
+
+func stringsContain(haystack, needle string) bool {
+	for i := 0; i+len(needle) <= len(haystack); i++ {
+		if haystack[i:i+len(needle)] == needle {
+			return true
+		}
+	}
+	return false
+}
+
+type fakeRescueWithArchive struct {
+	fakeRescue
+	failRestore bool
+}
+
+func (r *fakeRescueWithArchive) Inspect(_ context.Context, id string) (*contracts.RescueInspectResponse, error) {
+	if id == "arch-restore-ok" || id == "arch-restore-fail" {
+		return &contracts.RescueInspectResponse{
+			Metadata: contracts.RescueMetadata{
+				ArchiveID: id,
+				SlotID:    "old-slot",
+			},
+		}, nil
+	}
+	return nil, contracts.NewError(contracts.ErrSlotNotFound, "not found")
+}
+
+func (r *fakeRescueWithArchive) RestoreArchive(_ context.Context, id string, _ string, _ string) (*contracts.RescueMetadata, error) {
+	if r.failRestore || id == "arch-restore-fail" {
+		return nil, contracts.NewError(contracts.ErrArchiveInvalid, "corrupt rescue archive")
+	}
+	return &contracts.RescueMetadata{ArchiveID: id}, nil
+}
+
+func TestResumeAndOperatorTelemetry(t *testing.T) {
+	ctx := context.Background()
+	stateDir := t.TempDir()
+	projRoot := setupTestProject(t, t.TempDir(), stateDir)
+
+	dc := &fakeDevcontainer{}
+	rm := &fakeRescueWithArchive{}
+	mgr := lease.New(lease.Dependencies{
+		StateDir:     stateDir,
+		ProjectMgr:   project.NewManager(filepath.Dir(projRoot), stateDir),
+		Gateway:      &fakeGateway{},
+		Devcontainer: dc,
+		Auth:         auth.New(auth.Config{StateDir: stateDir, DockerExec: func(context.Context, []byte, string, ...string) (string, string, error) { return "", "", nil }}),
+		Rescue:       rm,
+	})
+
+	// 1. Acquire and Park slot, then Resume by slot ID.
+	acq, err := mgr.Acquire(ctx, contracts.AcquireRequest{
+		Project: projRoot,
+		Holder:  "h1",
+		SlotID:  "slot-p",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.Park(ctx, contracts.ParkRequest{SlotID: "slot-p", Holder: "h1", Reason: "idle"}); err != nil {
+		t.Fatal(err)
+	}
+	resumed, err := mgr.Resume(ctx, contracts.ResumeRequest{Target: "slot-p", Holder: "h1", SessionID: "s2"})
+	if err != nil || resumed.State != contracts.SlotStateActive || resumed.RestoredFrom != "slot:slot-p" {
+		t.Fatalf("Resume parked slot failed: (%+v, %v)", resumed, err)
+	}
+
+	// TouchActivity updates timestamp.
+	before, _ := mgr.GetSlot("slot-p")
+	time.Sleep(10 * time.Millisecond)
+	mgr.TouchActivity("slot-p")
+	after, _ := mgr.GetSlot("slot-p")
+	if !after.LastActivityAt.After(before.LastActivityAt) {
+		t.Fatal("expected TouchActivity to advance LastActivityAt")
+	}
+
+	// Status & ListProjects.
+	slots, qDepth, err := mgr.Status(ctx, "")
+	if err != nil || len(slots) != 1 || qDepth != 0 {
+		t.Fatalf("Status unexpected: len=%d q=%d err=%v", len(slots), qDepth, err)
+	}
+	projs, err := mgr.ListProjects(ctx)
+	if err != nil || len(projs) != 1 || projs[0].ActiveSlots != 1 {
+		t.Fatalf("ListProjects unexpected: %+v err=%v", projs, err)
+	}
+
+	// 2. Resume from rescue archive succeeds.
+	resArch, err := mgr.Resume(ctx, contracts.ResumeRequest{
+		Target:  "arch-restore-ok",
+		Project: projRoot,
+		Holder:  "h2",
+	})
+	if err != nil || resArch.RestoredFrom != "archive:arch-restore-ok" {
+		t.Fatalf("Resume archive failed: (%+v, %v)", resArch, err)
+	}
+
+	// 3. Resume from failing rescue archive cleans up the newly acquired slot!
+	if _, err := mgr.Resume(ctx, contracts.ResumeRequest{
+		Target:  "arch-restore-fail",
+		Project: projRoot,
+		Holder:  "h3",
+	}); !contracts.IsCode(err, contracts.ErrArchiveInvalid) {
+		t.Fatalf("expected ErrArchiveInvalid on failed archive restore, got %v", err)
+	}
+	slotsAfter, _, _ := mgr.Status(ctx, "")
+	if len(slotsAfter) != 2 {
+		t.Fatalf("expected failed archive restore to clean up temporary slot (want 2 slots, got %d)", len(slotsAfter))
+	}
+	_ = acq
+}
+
+func TestWorkspaceFolderPassedToDevcontainerCLI(t *testing.T) {
+	ctx := context.Background()
+	stateDir := t.TempDir()
+	projRoot := setupTestProject(t, t.TempDir(), stateDir)
+
+	dc := &fakeDevcontainer{}
+	mgr := lease.New(lease.Dependencies{
+		StateDir:     stateDir,
+		ProjectMgr:   project.NewManager(filepath.Dir(projRoot), stateDir),
+		Gateway:      &fakeGateway{},
+		Devcontainer: dc,
+		Auth:         auth.New(auth.Config{StateDir: stateDir, DockerExec: func(context.Context, []byte, string, ...string) (string, string, error) { return "", "", nil }}),
+	})
+
+	// 1. Project Acquire with Refresh=true -> ReadConfiguration, Build, Up receive plan.SlotDir.
+	_, err := mgr.Acquire(ctx, contracts.AcquireRequest{
+		Project: projRoot,
+		Holder:  "wf-test",
+		SlotID:  "slot-wf1",
+		Refresh: true,
+	})
+	if err != nil {
+		t.Fatalf("Acquire project failed: %v", err)
+	}
+	wantSlotDir := filepath.Join(stateDir, "generated", "slot-wf1")
+	if len(dc.readConfigWS) != 1 || dc.readConfigWS[0] != wantSlotDir {
+		t.Fatalf("ReadConfiguration ws = %v, want [%s]", dc.readConfigWS, wantSlotDir)
+	}
+	if len(dc.buildWS) != 1 || dc.buildWS[0] != wantSlotDir {
+		t.Fatalf("Build ws = %v, want [%s]", dc.buildWS, wantSlotDir)
+	}
+	if len(dc.upWS) != 1 || dc.upWS[0] != wantSlotDir {
+		t.Fatalf("Up ws = %v, want [%s]", dc.upWS, wantSlotDir)
+	}
+	// Generated devcontainer.json must still keep container workspaceFolder=/workspaces/demo.
+	genRaw, err := os.ReadFile(filepath.Join(wantSlotDir, "devcontainer.json"))
+	if err != nil {
+		t.Fatalf("read generated devcontainer.json: %v", err)
+	}
+	var genMap map[string]any
+	if err := json.Unmarshal(genRaw, &genMap); err != nil {
+		t.Fatalf("parse generated devcontainer.json: %v", err)
+	}
+	if genMap["workspaceFolder"] != "/workspaces/demo" {
+		t.Fatalf("generated devcontainer.json workspaceFolder = %v, want /workspaces/demo", genMap["workspaceFolder"])
+	}
+
+	// 2. Inline JSON Acquire -> ReadConfiguration and Up receive plan.SlotDir (never /workspaces/...).
+	_, err = mgr.Acquire(ctx, contracts.AcquireRequest{
+		Holder:     "wf-inline",
+		SlotID:     "slot-wf2",
+		InlineJSON: `{"image":"mcr.microsoft.com/devcontainers/base:ubuntu"}`,
+	})
+	if err != nil {
+		t.Fatalf("Acquire inline failed: %v", err)
+	}
+	wantInlineDir := filepath.Join(stateDir, "generated", "slot-wf2")
+	if dc.readConfigWS[1] != wantInlineDir || dc.upWS[1] != wantInlineDir {
+		t.Fatalf("inline Acquire ws mismatch: readConfig=%v up=%v, want %s", dc.readConfigWS[1], dc.upWS[1], wantInlineDir)
+	}
+
+	// 3. Fallback when plan == nil (StateDir == "") -> uses repoRoot, never /workspaces/...
+	dcNoState := &fakeDevcontainer{}
+	mgrNoState := lease.New(lease.Dependencies{
+		Gateway:      &fakeGateway{},
+		Devcontainer: dcNoState,
+	})
+	_, err = mgrNoState.Acquire(ctx, contracts.AcquireRequest{
+		Project: projRoot,
+		Holder:  "wf-nostate",
+		SlotID:  "slot-wf3",
+	})
+	if err != nil {
+		t.Fatalf("Acquire without StateDir failed: %v", err)
+	}
+	canonRoot, _ := filepath.EvalSymlinks(projRoot)
+	if len(dcNoState.upWS) != 1 || dcNoState.upWS[0] != canonRoot {
+		t.Fatalf("expected fallback to repoRoot %q, got %v", canonRoot, dcNoState.upWS)
+	}
+
+	// 4. Resume branch checkout -> Exec receives empty cwd (never /workspaces/...) and uses git -C.
+	_, err = mgr.Resume(ctx, contracts.ResumeRequest{
+		Target:  "feat/branch-1",
+		Project: projRoot,
+		Holder:  "wf-branch",
+	})
+	if err != nil {
+		t.Fatalf("Resume branch failed: %v", err)
+	}
+	if dc.lastExecCwd != "" {
+		t.Fatalf("Resume branch Exec cwd must be empty (not /workspaces/...), got %q", dc.lastExecCwd)
+	}
+	if len(dc.lastExecCmd) < 4 || dc.lastExecCmd[0] != "git" || dc.lastExecCmd[1] != "-C" {
+		t.Fatalf("expected git -C <repoPath> checkout ..., got %v", dc.lastExecCmd)
+	}
+}
+
+type fakeGitOpsLocalBranch struct{}
+
+func (f *fakeGitOpsLocalBranch) SetupSlotRepos(context.Context, string, string, []contracts.AdditionalRepoSpec, string) ([]contracts.RepoStatus, error) {
+	return []contracts.RepoStatus{{
+		Name:      "demo",
+		Path:      "/workspaces/demo",
+		Mode:      contracts.RepoModeRW,
+		Branch:    "feat/local-only",
+		HasRemote: false,
+		Delivered: false,
+	}}, nil
+}
+func (f *fakeGitOpsLocalBranch) InspectSlotRepos(_ context.Context, _ string, repos []contracts.RepoStatus, _ string) ([]contracts.RepoStatus, error) {
+	return repos, nil
+}
+func (f *fakeGitOpsLocalBranch) ResetWarmSlot(context.Context, string, []contracts.RepoStatus) error {
+	return nil
+}
+func (f *fakeGitOpsLocalBranch) VerifyDelivered(context.Context, string, []contracts.RepoStatus, string) (bool, []contracts.RepoStatus, error) {
+	return false, nil, nil
+}
+
+func TestGate2LeaseFixes_CgroupSchedulerLeaseCheckAndPureLocalArchive(t *testing.T) {
+	ctx := context.Background()
+	stateDir := t.TempDir()
+	projectsRoot := t.TempDir()
+	projRoot := setupTestProject(t, projectsRoot, stateDir)
+
+	sched := &fakeScheduler{}
+	rescueMgr := &fakeRescue{}
+	pm := project.NewManager(projectsRoot, stateDir)
+
+	mgr := lease.New(lease.Dependencies{
+		StateDir:     stateDir,
+		IdleLimitSec: 1,
+		CgroupParent: "/agent-devcontainer",
+		ProjectMgr:   pm,
+		Scheduler:    sched,
+		Gateway:      &fakeGateway{},
+		Devcontainer: &fakeDevcontainer{},
+		Auth:         auth.New(auth.Config{StateDir: stateDir, DockerExec: func(context.Context, []byte, string, ...string) (string, string, error) { return "", "", nil }}),
+		GitOps:       &fakeGitOpsLocalBranch{},
+		Rescue:       rescueMgr,
+	})
+
+	_, err := mgr.Acquire(ctx, contracts.AcquireRequest{
+		Project:   projRoot,
+		Holder:    "g2-holder",
+		SessionID: "sess-g2",
+		SlotID:    "slot-g2",
+	})
+	if err != nil {
+		t.Fatalf("Acquire failed: %v", err)
+	}
+	// Scheduler.AdmitExec was called once during Acquire (Up).
+	if sched.admitCall != 1 {
+		t.Fatalf("expected Scheduler.AdmitExec called during Acquire, got %d", sched.admitCall)
+	}
+
+	// Generated devcontainer.json includes --cgroup-parent=/agent-devcontainer from Dependencies.CgroupParent.
+	genBytes, err := os.ReadFile(filepath.Join(stateDir, "generated", "slot-g2", "devcontainer.json"))
+	if err != nil {
+		t.Fatalf("read generated devcontainer.json: %v", err)
+	}
+	if !stringsContain(string(genBytes), "--cgroup-parent=/agent-devcontainer") {
+		t.Fatalf("expected --cgroup-parent=/agent-devcontainer in generated devcontainer.json: %s", string(genBytes))
+	}
+
+	// LeaseCheck resolves project label ("demo") via ProjectMgr.LookupByKeyOrLabel.
+	chk, err := mgr.LeaseCheck(ctx, contracts.LeaseCheckRequest{
+		SlotID:    "slot-g2",
+		Project:   "demo",
+		SessionID: "sess-g2",
+	})
+	if err != nil || !chk.Valid {
+		t.Fatalf("expected LeaseCheck with project label 'demo' to succeed, got (%+v, %v)", chk, err)
+	}
+
+	// FastClean archives pure-local repo on non-main branch even when Ahead==0 and Dirty==false.
+	time.Sleep(1100 * time.Millisecond)
+	evicted, err := mgr.RunFastCleanOnce(ctx)
+	if err != nil || evicted != 1 {
+		t.Fatalf("expected 1 evicted slot, got evicted=%d err=%v", evicted, err)
+	}
+	if len(rescueMgr.archived) != 1 || rescueMgr.archived[0] != "slot-g2" {
+		t.Fatalf("expected pure-local branch slot archived on FastClean, got %v", rescueMgr.archived)
+	}
+}
+
+func TestPostReadAllowsEngineNetworkAndRejectsForeignNetwork(t *testing.T) {
+	ctx := context.Background()
+	stateDir := t.TempDir()
+	projectsRoot := t.TempDir()
+	projRoot := setupTestProject(t, projectsRoot, stateDir)
+	pm := project.NewManager(projectsRoot, stateDir)
+
+	dcOK := &fakeDevcontainer{
+		readConfigFn: func() *contracts.DevcontainerConfig {
+			return &contracts.DevcontainerConfig{
+				Name:    "test",
+				RunArgs: []string{"--network=ado-net-slot-ok", "--network-alias=slot-slot-ok"},
+			}
+		},
+	}
+	mgr := lease.New(lease.Dependencies{
+		StateDir:     stateDir,
+		ProjectMgr:   pm,
+		Gateway:      &fakeGateway{},
+		Devcontainer: dcOK,
+		Auth:         auth.New(auth.Config{StateDir: stateDir, DockerExec: func(context.Context, []byte, string, ...string) (string, string, error) { return "", "", nil }}),
+	})
+	acq, err := mgr.Acquire(ctx, contracts.AcquireRequest{
+		Project: projRoot,
+		Holder:  "postread-ok",
+		SlotID:  "slot-ok",
+	})
+	if err != nil || acq.State != contracts.SlotStateActive {
+		t.Fatalf("expected Acquire with engine-injected network to succeed, got (%+v, %v)", acq, err)
+	}
+
+	for _, badFlag := range []string{"--network=bridge", "--network=host"} {
+		dcBad := &fakeDevcontainer{
+			readConfigFn: func() *contracts.DevcontainerConfig {
+				return &contracts.DevcontainerConfig{
+					Name:    "test",
+					RunArgs: []string{"--network=ado-net-slot-bad", badFlag},
+				}
+			},
+		}
+		badMgr := lease.New(lease.Dependencies{
+			StateDir:     stateDir,
+			ProjectMgr:   pm,
+			Gateway:      &fakeGateway{},
+			Devcontainer: dcBad,
+			Auth:         auth.New(auth.Config{StateDir: stateDir, DockerExec: func(context.Context, []byte, string, ...string) (string, string, error) { return "", "", nil }}),
+		})
+		if _, err := badMgr.Acquire(ctx, contracts.AcquireRequest{
+			Project: projRoot,
+			Holder:  "postread-bad",
+			SlotID:  "slot-bad",
+		}); !contracts.IsCode(err, contracts.ErrConfigValidation) {
+			t.Fatalf("expected ERR_CONFIG_VALIDATION for %s, got %v", badFlag, err)
+		}
+	}
+}

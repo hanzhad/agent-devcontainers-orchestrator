@@ -1,0 +1,53 @@
+# agent-devcontainers-orchestrator
+
+## What It Is
+
+`agent-devcontainers-orchestrator` is a Self-Hosted container pool orchestrator and security sandbox for parallel AI-agent development.
+You run one `dev-engine` container on your laptop, WSL host, or VPS to isolate concurrent coding tasks.
+
+## Why the Dev Containers Standard
+
+The engine builds on the open Dev Containers specification (`devcontainer.json` and `@devcontainers/cli`).
+It also supports the standard multi-repository schema under `customizations.codespaces.repositories` and official Dev Container Features.
+Teams keep standard project configs without custom image builders or proprietary container formats.
+
+## Why an Orchestrator Over Stock `@devcontainers/cli`
+
+Stock `@devcontainers/cli` launches one container per local folder and trusts the configuration with full host access.
+`agent-devcontainers-orchestrator` adds production isolation and pool management on top of `@devcontainers/cli`:
+
+- **Parallel slot pool:** Runs multiple isolated workspace volumes (`creating`, `active`, `parked`, `releasing`, `evicting`, `failed`, `removed`) from one repository.
+- **Three-layer RAM scheduler:** Allows idle overcommit, queues heavy `slot_exec` and `build` bursts by live cgroups v2 RAM, and enforces `MemoryHigh`.
+- **Shared package caches:** Mounts named `type=volume` caches across projects and prunes stale files asynchronously via helper-container LRU.
+- **Zero-trust network sandbox:** Locks every slot into an `internal: true` network behind an SSRF-safe allowlist gateway and `127.0.0.1` ephemeral port proxy.
+- **Pre-CLI security validator:** Blocks host bind mounts, `initializeCommand`, `privileged: true`, host namespaces, and plaintext secrets before `@devcontainers/cli` runs.
+- **Scoped Git auth and signing:** Isolates `pin-vault` RAM tokens, `agent.env`, or GitHub App keys from `slot_exec` and provisions per-project SSH signing keys.
+- **Built-in `stdio` MCP server:** Exposes self-documenting `--ro` and `--rw` tools (`agent-mcp`) over `docker exec -i` or `ssh -T` with zero open TCP ports, keeping `lease_token` inside `stdio` session memory rather than LLM schemas.
+- **Portable project references:** Accepts `owner/repo` identifiers, client host paths, sticky labels, 8-hex project keys, or `PROJECTS_ROOT` paths across CLI and `agent-mcp`.
+- **Neutral `v1` Operator JSON API:** Exposes `dev-engine operator` commands (`status`, `fs`, `acquire`, `resume`, `park`, `release`, `exec`, `pool`, `logs`, `pause`, `quota`, `cache`, `rescue`) for external workspace adapters and dashboards.
+
+## Four Start Scenarios
+
+1. **Existing repository (`init`):** Generates `.devcontainer/agent-devcontainer/` templates without modifying team files in `.devcontainer/`.
+2. **Empty project (`project_create`):** Creates a new `git init -b main` repository under `PROJECTS_ROOT` and acquires a live slot immediately.
+3. **Skeleton import (`project_sync`):** Uploads a local file map or archive, strips `.env`, `*.pem`, `*.key`, and `.git/`, and initializes the repository.
+4. **Folderless sandbox (inline `acquire`):** Launches an ephemeral `internal: true` slot from raw `devcontainer.json` text without touching `PROJECTS_ROOT`.
+
+## `stdio` MCP Topologies (Zero Open Ports)
+
+Neither `dev-engine` nor worker slots run `sshd` or listen on public TCP ports.
+Configure your MCP client to spawn `agent-mcp` over `stdio`:
+
+| Host Environment | MCP Command |
+| :--- | :--- |
+| macOS + Docker | `docker exec -i dev-engine agent-mcp` |
+| Linux + Docker | `docker exec -i dev-engine agent-mcp` |
+| Windows + Docker Desktop | `docker exec -i dev-engine agent-mcp` |
+| Windows + WSL Docker | `wsl.exe -e docker exec -i dev-engine agent-mcp` |
+| Remote VPS | `ssh -T user@<vps-ip> docker exec -i dev-engine agent-mcp` |
+
+Use `--ro` for read-only inspection or `--holder-prefix <name>` to restrict slot ownership per client.
+
+## Architecture and Contracts
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for module boundaries, concurrency design, security invariants, and the `v1` JSON API.

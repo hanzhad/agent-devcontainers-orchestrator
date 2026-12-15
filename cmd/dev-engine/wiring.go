@@ -1,0 +1,242 @@
+package main
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/auth"
+	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/cache"
+	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/config"
+	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/contracts"
+	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/devcontainer"
+	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/gateway"
+	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/gitops"
+	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/lease"
+	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/operator"
+	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/project"
+	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/rescue"
+	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/scheduler"
+	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/slotfs"
+	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/validator"
+)
+
+type leaseStoreAdapter struct {
+	mgr *lease.Manager
+}
+
+func (a leaseStoreAdapter) ListLeases(ctx context.Context) ([]contracts.LeaseRecord, error) {
+	slots, _, err := a.mgr.Status(ctx, "")
+	if err != nil {
+		return nil, err
+	}
+	out := make([]contracts.LeaseRecord, 0, len(slots))
+	for _, s := range slots {
+		if rec, ok := a.mgr.GetSlot(s.SlotID); ok && rec != nil {
+			out = append(out, *rec)
+		}
+	}
+	return out, nil
+}
+
+func (a leaseStoreAdapter) GetLease(_ context.Context, slotID string) (*contracts.LeaseRecord, error) {
+	rec, ok := a.mgr.GetSlot(slotID)
+	if !ok || rec == nil {
+		return nil, contracts.NewError(contracts.ErrSlotNotFound, "slot not found: "+slotID)
+	}
+	return rec, nil
+}
+
+func (a leaseStoreAdapter) IsPaused() bool {
+	return a.mgr.Paused()
+}
+
+func (a leaseStoreAdapter) SetPaused(paused bool) error {
+	return a.mgr.SetPaused(context.Background(), paused)
+}
+
+func (a leaseStoreAdapter) GetQuotas() map[string]int {
+	return a.mgr.GetQuotas(context.Background())
+}
+
+func (a leaseStoreAdapter) SetQuota(holderPrefix string, maxSlots *int) (map[string]int, error) {
+	if err := a.mgr.SetQuota(context.Background(), holderPrefix, maxSlots); err != nil {
+		return nil, err
+	}
+	return a.mgr.GetQuotas(context.Background()), nil
+}
+
+func (a leaseStoreAdapter) CleanersStatus() contracts.CleanersTelemetryV1 {
+	return a.mgr.CleanerTelemetry()
+}
+
+func loadDaemonRuntimeConfig() daemonRuntimeConfig {
+	cfg := daemonRuntimeConfig{
+		ProjectsRoot:          envOrDefault("PROJECTS_ROOT", "/projects"),
+		StateDir:              envOrDefault("STATE_DIR", "/state"),
+		SocketPath:            envOrDefault("ENGINE_SOCKET", operator.DefaultSocketPath),
+		EngineImage:           envOrDefault("ENGINE_IMAGE", "dev-engine:local"),
+		DockerBin:             envOrDefault("DOCKER_BIN", "docker"),
+		ExternalNet:           envOrDefault("GATEWAY_EXTERNAL_NET", "bridge"),
+		CgroupParent:          strings.TrimSpace(os.Getenv("POOL_CGROUP_PARENT")),
+		CacheMaxGB:            envFloatOrDefault("CACHE_MAX_GB", 10),
+		BuildKitMaxGB:         envFloatOrDefault("BUILDKIT_MAX_GB", 20),
+		IdleLimitSec:          envInt64OrDefault("IDLE_LIMIT_SEC", 7200),
+		EphemeralIdleLimitSec: envInt64OrDefault("EPHEMERAL_IDLE_LIMIT_SEC", 900),
+	}
+	if rawLim := strings.TrimSpace(os.Getenv("POOL_RAM_LIMIT")); rawLim != "" {
+		if b, err := config.ParseMemoryBytes(rawLim); err == nil && b > 0 {
+			cfg.PoolRAMLimitBytes = b
+		}
+	}
+	return cfg
+}
+
+func buildDaemonHandlers(cfg daemonRuntimeConfig) (*DaemonHandlers, error) {
+	cfgLoader := config.NewLoader()
+	cfgVal := validator.NewValidator()
+	projMgr := project.NewManager(cfg.ProjectsRoot, cfg.StateDir)
+
+	ramSched := scheduler.New(scheduler.Config{
+		PoolLimitBytes: cfg.PoolRAMLimitBytes,
+	})
+	if err := ramSched.EnsurePoolCgroup(context.Background()); err != nil {
+		_, _ = os.Stderr.WriteString("daemon warning: EnsurePoolCgroup: " + err.Error() + "\n")
+	}
+	cgroupParent := cfg.CgroupParent
+	if cgroupParent == "" {
+		if info, err := os.Stat("/sys/fs/cgroup/agent-devcontainer"); err == nil && info.IsDir() {
+			cgroupParent = "/agent-devcontainer"
+		}
+	}
+	cacheMgr := cache.New(cache.Config{
+		CacheMaxGB:    cfg.CacheMaxGB,
+		BuildKitMaxGB: cfg.BuildKitMaxGB,
+		EngineImage:   cfg.EngineImage,
+		DockerBin:     cfg.DockerBin,
+	})
+	gwMgr := gateway.New(gateway.Config{
+		EngineImage: cfg.EngineImage,
+		DockerBin:   cfg.DockerBin,
+		ExternalNet: cfg.ExternalNet,
+		StateDir:    cfg.StateDir,
+	})
+	dcRunner := devcontainer.New(devcontainer.Config{
+		DockerBin:    cfg.DockerBin,
+		CgroupParent: cgroupParent,
+	})
+	authMgr := auth.New(auth.Config{
+		StateDir: cfg.StateDir,
+	})
+	gitMgr := gitops.New(gitops.Config{
+		EngineImage: cfg.EngineImage,
+	})
+	rescueMgr := rescue.New(rescue.Config{
+		StateDir:    cfg.StateDir,
+		EngineImage: cfg.EngineImage,
+		Auth:        authMgr,
+		GitOps:      gitMgr,
+	})
+	leaseMgr := lease.New(lease.Dependencies{
+		StateDir:              cfg.StateDir,
+		CgroupParent:          cgroupParent,
+		IdleLimitSec:          cfg.IdleLimitSec,
+		EphemeralIdleLimitSec: cfg.EphemeralIdleLimitSec,
+		ConfigLoader:          cfgLoader,
+		Validator:             cfgVal,
+		ProjectMgr:            projMgr,
+		Scheduler:             ramSched,
+		CachePruner:           cacheMgr,
+		Gateway:               gwMgr,
+		Devcontainer:          dcRunner,
+		Auth:                  authMgr,
+		GitOps:                gitMgr,
+		Rescue:                rescueMgr,
+	})
+
+	slotFSMgr := slotfs.New(slotfs.Config{
+		EngineImage:     cfg.EngineImage,
+		DockerBin:       cfg.DockerBin,
+		ProjectsRoot:    cfg.ProjectsRoot,
+		ProjectResolver: projMgr,
+		LeaseLookup:     leaseMgr.GetSlot,
+		TouchActivity:   leaseMgr.TouchActivity,
+	})
+
+	opSvc := operator.New(operator.Dependencies{
+		StateDir:              cfg.StateDir,
+		DockerBin:             cfg.DockerBin,
+		Lease:                 leaseStoreAdapter{mgr: leaseMgr},
+		RAM:                   ramSched,
+		Cache:                 cacheMgr,
+		Rescue:                rescueMgr,
+		Auth:                  authMgr,
+		ContainerRAM:          dcContainerRAMReader{dc: dcRunner},
+		IdleLimitSec:          cfg.IdleLimitSec,
+		EphemeralIdleLimitSec: cfg.EphemeralIdleLimitSec,
+	})
+
+	return &DaemonHandlers{
+		Lease:        leaseMgr,
+		Operator:     opSvc,
+		SlotFS:       slotFSMgr,
+		Project:      projMgr,
+		Auth:         authMgr,
+		Rescue:       rescueMgr,
+		Cache:        cacheMgr,
+		RAM:          ramSched,
+		ConfigLoader: cfgLoader,
+		Validator:    cfgVal,
+		ProjectsRoot: cfg.ProjectsRoot,
+		StateDir:     cfg.StateDir,
+		DockerBin:    cfg.DockerBin,
+	}, nil
+}
+
+func envOrDefault(key, def string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return def
+}
+
+func envFloatOrDefault(key string, def float64) float64 {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		if parsed, err := strconv.ParseFloat(v, 64); err == nil && parsed > 0 {
+			return parsed
+		}
+	}
+	return def
+}
+
+func envInt64OrDefault(key string, def int64) int64 {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		if parsed, err := strconv.ParseInt(v, 10, 64); err == nil && parsed > 0 {
+			return parsed
+		}
+	}
+	return def
+}
+
+type dcContainerRAMReader struct {
+	dc *devcontainer.Runner
+}
+
+func (r dcContainerRAMReader) ReadContainerMemoryBytes(ctx context.Context, containerID string, cgroupPath string) int64 {
+	if strings.TrimSpace(cgroupPath) != "" {
+		p := filepath.Join("/sys/fs/cgroup", strings.TrimPrefix(cgroupPath, "/"), "memory.current")
+		if raw, err := os.ReadFile(p); err == nil {
+			if v, pErr := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64); pErr == nil && v >= 0 {
+				return v
+			}
+		}
+	}
+	if r.dc != nil && strings.TrimSpace(containerID) != "" {
+		if _, mem, err := r.dc.StatsCPUAndMem(ctx, containerID); err == nil && mem >= 0 {
+			return mem
+		}
+	}
+	return 0
+}

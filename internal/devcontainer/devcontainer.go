@@ -1,0 +1,723 @@
+package devcontainer
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/contracts"
+)
+
+const (
+	defaultDevcontainerBin = "devcontainer"
+	defaultDockerBin       = "docker"
+	slotLabelKey           = "agent-devcontainer.slot"
+	primaryLabelKey        = "agent-devcontainer.primary"
+	defaultSlotMemoryBytes = int64(2) * 1024 * 1024 * 1024
+)
+
+// CommandRunner executes @devcontainers/cli and Docker CLI commands.
+type CommandRunner interface {
+	Run(ctx context.Context, cwd string, env map[string]string, name string, args ...string) (exitCode int, stdout string, stderr string, err error)
+}
+
+// Config configures the @devcontainers/cli and Docker CLI Runner.
+type Config struct {
+	DevcontainerBin string
+	DockerBin       string
+	CgroupParent    string
+	Runner          CommandRunner
+}
+
+// Runner implements contracts.DevcontainerRunner plus container log, stats,
+// label discovery, and cleanup helpers.
+type Runner struct {
+	cfg Config
+}
+
+var _ contracts.DevcontainerRunner = (*Runner)(nil)
+
+// CgroupParent returns the configured pool cgroup parent slice/path.
+func (r *Runner) CgroupParent() string {
+	return r.cfg.CgroupParent
+}
+
+// New constructs a devcontainer Runner.
+func New(cfg Config) *Runner {
+	if cfg.DevcontainerBin == "" {
+		cfg.DevcontainerBin = defaultDevcontainerBin
+	}
+	if cfg.DockerBin == "" {
+		cfg.DockerBin = defaultDockerBin
+	}
+	if cfg.Runner == nil {
+		cfg.Runner = processGroupRunner{}
+	}
+	return &Runner{cfg: cfg}
+}
+
+// ReadConfiguration invokes `devcontainer read-configuration` and decodes the resolved config.
+func (r *Runner) ReadConfiguration(ctx context.Context, workspaceFolder string, configPath string) (*contracts.DevcontainerConfig, error) {
+	if strings.TrimSpace(workspaceFolder) == "" && strings.TrimSpace(configPath) == "" {
+		return nil, contracts.NewError(contracts.ErrInvalidArgument, "workspaceFolder or configPath is required")
+	}
+
+	args := []string{"read-configuration"}
+	if workspaceFolder != "" {
+		args = append(args, "--workspace-folder", workspaceFolder)
+	}
+	if configPath != "" {
+		args = append(args, "--config", configPath)
+	}
+
+	_, stdout, stderr, err := r.cfg.Runner.Run(ctx, "", nil, r.cfg.DevcontainerBin, args...)
+	if err != nil {
+		return nil, wrapRunnerErr("devcontainer read-configuration", stderr, err)
+	}
+
+	cfg, parseErr := parseReadConfigurationOutput(stdout)
+	if parseErr != nil {
+		return nil, parseErr
+	}
+	return cfg, nil
+}
+
+// Build invokes `devcontainer build` for a workspace configuration.
+func (r *Runner) Build(ctx context.Context, workspaceFolder string, configPath string, noCache bool) error {
+	if strings.TrimSpace(workspaceFolder) == "" && strings.TrimSpace(configPath) == "" {
+		return contracts.NewError(contracts.ErrInvalidArgument, "workspaceFolder or configPath is required")
+	}
+
+	args := []string{"build"}
+	if workspaceFolder != "" {
+		args = append(args, "--workspace-folder", workspaceFolder)
+	}
+	if configPath != "" {
+		args = append(args, "--config", configPath)
+	}
+	if noCache {
+		args = append(args, "--no-cache")
+	}
+
+	_, _, stderr, err := r.cfg.Runner.Run(ctx, "", nil, r.cfg.DevcontainerBin, args...)
+	if err != nil {
+		return wrapRunnerErr("devcontainer build", stderr, err)
+	}
+	return nil
+}
+
+// Up invokes `devcontainer up` labeled with agent-devcontainer.primary=<slotID>
+// and returns the primary container ID.
+func (r *Runner) Up(ctx context.Context, slotID string, workspaceFolder string, configPath string) (string, error) {
+	if strings.TrimSpace(slotID) == "" {
+		return "", contracts.NewError(contracts.ErrInvalidArgument, "slotID is required")
+	}
+	if strings.TrimSpace(workspaceFolder) == "" && strings.TrimSpace(configPath) == "" {
+		return "", contracts.NewError(contracts.ErrInvalidArgument, "workspaceFolder or configPath is required")
+	}
+
+	args := []string{"up"}
+	if workspaceFolder != "" {
+		args = append(args, "--workspace-folder", workspaceFolder)
+	}
+	if configPath != "" {
+		args = append(args, "--config", configPath)
+	}
+	args = append(args, "--id-label", primaryLabelKey+"="+slotID)
+
+	_, stdout, stderr, err := r.cfg.Runner.Run(ctx, "", nil, r.cfg.DevcontainerBin, args...)
+	if err != nil {
+		return "", wrapRunnerErr("devcontainer up", stderr, err)
+	}
+
+	cid, parseErr := parseUpOutput(stdout)
+	if parseErr != nil {
+		return "", parseErr
+	}
+	if cid == "" {
+		// Fallback: query Docker directly by slot label.
+		_, psOut, _, psErr := r.cfg.Runner.Run(ctx, "", nil, r.cfg.DockerBin,
+			"ps", "-q", "--filter", "label="+primaryLabelKey+"="+slotID)
+		if psErr == nil {
+			for _, line := range strings.Split(psOut, "\n") {
+				if id := strings.TrimSpace(line); id != "" {
+					cid = id
+					break
+				}
+			}
+		}
+	}
+	if cid == "" {
+		return "", contracts.NewError(contracts.ErrInternal, fmt.Sprintf("devcontainer up did not return a containerId for slot %q", slotID))
+	}
+	return cid, nil
+}
+
+// Exec runs a command inside an active slot via `devcontainer exec --id-label agent-devcontainer.primary=<slotID>`.
+func (r *Runner) Exec(ctx context.Context, slotID string, cwd string, command []string, env map[string]string) (int, string, string, error) {
+	if strings.TrimSpace(slotID) == "" {
+		return -1, "", "", contracts.NewError(contracts.ErrInvalidArgument, "slotID is required")
+	}
+	if len(command) == 0 {
+		return -1, "", "", contracts.NewError(contracts.ErrInvalidArgument, "command is required")
+	}
+
+	args := []string{"exec", "--id-label", primaryLabelKey + "=" + slotID}
+	if len(env) > 0 {
+		keys := make([]string, 0, len(env))
+		for k := range env {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			args = append(args, "--remote-env", k+"="+env[k])
+		}
+	}
+	cmdToRun := command
+	if trimmedCwd := strings.TrimSpace(cwd); trimmedCwd != "" {
+		shellCmd := fmt.Sprintf("cd %s && exec \"$@\"", shellQuote(trimmedCwd))
+		cmdToRun = append([]string{"sh", "-c", shellCmd, "_"}, command...)
+	}
+	args = append(args, "--")
+	args = append(args, cmdToRun...)
+
+	exitCode, stdout, stderr, err := r.cfg.Runner.Run(ctx, "", nil, r.cfg.DevcontainerBin, args...)
+	if ctx.Err() != nil {
+		return exitCode, stdout, stderr, wrapRunnerErr("devcontainer exec", stderr, err)
+	}
+	if err != nil && exitCode < 0 {
+		return exitCode, stdout, stderr, wrapRunnerErr("devcontainer exec", stderr, err)
+	}
+	return exitCode, stdout, stderr, nil
+}
+
+// Down stops and removes all containers for slotID, and optionally removes slot volumes.
+func (r *Runner) Down(ctx context.Context, slotID string, configPath string, removeVolumes bool) error {
+	if strings.TrimSpace(slotID) == "" {
+		return contracts.NewError(contracts.ErrInvalidArgument, "slotID is required")
+	}
+
+	if err := r.removeLabeledContainers(ctx, slotID); err != nil {
+		return err
+	}
+	if removeVolumes {
+		if err := r.removeLabeledVolumes(ctx, slotID, nil); err != nil {
+			return err
+		}
+	}
+	if err := r.removeLabeledNetworks(ctx, slotID); err != nil {
+		return err
+	}
+	return nil
+}
+
+// Logs fetches container logs for a slot (optionally scoped to a Compose service).
+func (r *Runner) Logs(ctx context.Context, slotID string, service string, tail int) (string, error) {
+	if strings.TrimSpace(slotID) == "" {
+		return "", contracts.NewError(contracts.ErrInvalidArgument, "slotID is required")
+	}
+
+	var cids []string
+	if strings.TrimSpace(service) != "" {
+		psArgs := []string{
+			"ps", "-aq",
+			"--filter", "label=" + slotLabelKey + "=" + slotID,
+			"--filter", "label=com.docker.compose.service=" + service,
+		}
+		_, psOut, stderr, err := r.cfg.Runner.Run(ctx, "", nil, r.cfg.DockerBin, psArgs...)
+		if err != nil {
+			return "", wrapRunnerErr("docker ps", stderr, err)
+		}
+		cids = splitNonEmptyLines(psOut)
+	} else {
+		_, primOut, primStderr, primErr := r.cfg.Runner.Run(ctx, "", nil, r.cfg.DockerBin,
+			"ps", "-aq", "--filter", "label="+primaryLabelKey+"="+slotID)
+		if primErr != nil {
+			return "", wrapRunnerErr("docker ps", primStderr, primErr)
+		}
+		cids = splitNonEmptyLines(primOut)
+		if len(cids) == 0 {
+			_, fbOut, fbStderr, fbErr := r.cfg.Runner.Run(ctx, "", nil, r.cfg.DockerBin,
+				"ps", "-a", "--filter", "label="+slotLabelKey+"="+slotID, "--format", `{{.ID}}|{{.Label "agent-devcontainer.role"}}`)
+			if fbErr != nil {
+				return "", wrapRunnerErr("docker ps", fbStderr, fbErr)
+			}
+			for _, line := range splitNonEmptyLines(fbOut) {
+				id, role, hasSep := strings.Cut(line, "|")
+				id = strings.TrimSpace(id)
+				if id == "" {
+					continue
+				}
+				if hasSep && strings.EqualFold(strings.TrimSpace(role), "gateway") {
+					continue
+				}
+				cids = append(cids, id)
+			}
+		}
+	}
+	if len(cids) == 0 {
+		return "", contracts.NewError(contracts.ErrSlotNotFound, fmt.Sprintf("no containers found for slot %q", slotID))
+	}
+
+	logArgs := []string{"logs"}
+	if tail > 0 {
+		logArgs = append(logArgs, "--tail", strconv.Itoa(tail))
+	}
+	logArgs = append(logArgs, cids[0])
+
+	_, logOut, logStderr, logErr := r.cfg.Runner.Run(ctx, "", nil, r.cfg.DockerBin, logArgs...)
+	if logErr != nil {
+		return "", wrapRunnerErr("docker logs", logStderr, logErr)
+	}
+	if logOut == "" {
+		return logStderr, nil
+	}
+	if logStderr != "" {
+		return logOut + "\n" + logStderr, nil
+	}
+	return logOut, nil
+}
+
+// StatsCPUAndMem queries `docker stats --no-stream` for containerID and parses CPU% and memory bytes.
+func (r *Runner) StatsCPUAndMem(ctx context.Context, containerID string) (float64, int64, error) {
+	if strings.TrimSpace(containerID) == "" {
+		return 0, 0, contracts.NewError(contracts.ErrInvalidArgument, "containerID is required")
+	}
+
+	_, stdout, stderr, err := r.cfg.Runner.Run(ctx, "", nil, r.cfg.DockerBin,
+		"stats", "--no-stream", "--format", "{{.CPUPerc}}|{{.MemUsage}}", containerID)
+	if err != nil {
+		return 0, 0, wrapRunnerErr("docker stats", stderr, err)
+	}
+
+	line := strings.TrimSpace(stdout)
+	if idx := strings.IndexByte(line, '\n'); idx >= 0 {
+		line = strings.TrimSpace(line[:idx])
+	}
+	parts := strings.SplitN(line, "|", 2)
+	if len(parts) != 2 {
+		return 0, 0, contracts.NewError(contracts.ErrInternal, fmt.Sprintf("unexpected docker stats output %q", line))
+	}
+
+	cpuStr := strings.TrimSuffix(strings.TrimSpace(parts[0]), "%")
+	cpuPct, err := strconv.ParseFloat(cpuStr, 64)
+	if err != nil {
+		return 0, 0, contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("parse CPU percent %q", parts[0]), err)
+	}
+
+	memPart := strings.TrimSpace(strings.SplitN(parts[1], "/", 2)[0])
+	memBytes, err := parseByteSize(memPart)
+	if err != nil {
+		return 0, 0, contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("parse memory usage %q", parts[1]), err)
+	}
+	return cpuPct, memBytes, nil
+}
+
+// CleanupSlotContainersAndVolumes removes all slot containers, networks, workspaceVolume,
+// dataVolumes, and any volumes labeled agent-devcontainer.slot=<slotID>.
+func (r *Runner) CleanupSlotContainersAndVolumes(ctx context.Context, slotID string, workspaceVolume string, dataVolumes []string) error {
+	if strings.TrimSpace(slotID) == "" {
+		return contracts.NewError(contracts.ErrInvalidArgument, "slotID is required")
+	}
+
+	if err := r.removeLabeledContainers(ctx, slotID); err != nil {
+		return err
+	}
+	if err := r.removeLabeledNetworks(ctx, slotID); err != nil {
+		return err
+	}
+	extra := make([]string, 0, 1+len(dataVolumes))
+	if strings.TrimSpace(workspaceVolume) != "" {
+		extra = append(extra, workspaceVolume)
+	}
+	for _, dv := range dataVolumes {
+		if strings.TrimSpace(dv) != "" {
+			extra = append(extra, dv)
+		}
+	}
+	return r.removeLabeledVolumes(ctx, slotID, extra)
+}
+
+// ListLabeledSlots returns a sorted, deduplicated list of slot IDs discovered via Docker labels.
+func (r *Runner) ListLabeledSlots(ctx context.Context) ([]string, error) {
+	_, stdout, stderr, err := r.cfg.Runner.Run(ctx, "", nil, r.cfg.DockerBin,
+		"ps", "-a", "--filter", "label="+slotLabelKey, "--format", `{{.Label "agent-devcontainer.slot"}}`)
+	if err != nil {
+		return nil, wrapRunnerErr("docker ps", stderr, err)
+	}
+
+	seen := make(map[string]struct{})
+	var slots []string
+	for _, line := range strings.Split(stdout, "\n") {
+		id := strings.TrimSpace(line)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		slots = append(slots, id)
+	}
+	sort.Strings(slots)
+	return slots, nil
+}
+
+func (r *Runner) removeLabeledContainers(ctx context.Context, slotID string) error {
+	_, psOut, stderr, err := r.cfg.Runner.Run(ctx, "", nil, r.cfg.DockerBin,
+		"ps", "-aq", "--filter", "label="+slotLabelKey+"="+slotID)
+	if err != nil {
+		return wrapRunnerErr("docker ps", stderr, err)
+	}
+	ids := splitNonEmptyLines(psOut)
+	if len(ids) == 0 {
+		return nil
+	}
+	rmArgs := append([]string{"rm", "-f"}, ids...)
+	_, _, rmStderr, rmErr := r.cfg.Runner.Run(ctx, "", nil, r.cfg.DockerBin, rmArgs...)
+	if rmErr != nil && !isNotFound(rmStderr) {
+		return wrapRunnerErr("docker rm", rmStderr, rmErr)
+	}
+	return nil
+}
+
+func (r *Runner) removeLabeledVolumes(ctx context.Context, slotID string, explicit []string) error {
+	seen := make(map[string]struct{})
+	var vols []string
+	for _, v := range explicit {
+		v = strings.TrimSpace(v)
+		if v != "" {
+			if _, ok := seen[v]; !ok {
+				seen[v] = struct{}{}
+				vols = append(vols, v)
+			}
+		}
+	}
+
+	_, lsOut, _, lsErr := r.cfg.Runner.Run(ctx, "", nil, r.cfg.DockerBin,
+		"volume", "ls", "-q", "--filter", "label="+slotLabelKey+"="+slotID)
+	if lsErr == nil {
+		for _, v := range splitNonEmptyLines(lsOut) {
+			if _, ok := seen[v]; !ok {
+				seen[v] = struct{}{}
+				vols = append(vols, v)
+			}
+		}
+	}
+
+	if len(vols) == 0 {
+		return nil
+	}
+	rmArgs := append([]string{"volume", "rm", "-f"}, vols...)
+	_, _, rmStderr, rmErr := r.cfg.Runner.Run(ctx, "", nil, r.cfg.DockerBin, rmArgs...)
+	if rmErr != nil && !isNotFound(rmStderr) {
+		return wrapRunnerErr("docker volume rm", rmStderr, rmErr)
+	}
+	return nil
+}
+
+func (r *Runner) removeLabeledNetworks(ctx context.Context, slotID string) error {
+	_, lsOut, _, lsErr := r.cfg.Runner.Run(ctx, "", nil, r.cfg.DockerBin,
+		"network", "ls", "-q", "--filter", "label="+slotLabelKey+"="+slotID)
+	if lsErr != nil {
+		return nil
+	}
+	for _, nid := range splitNonEmptyLines(lsOut) {
+		_, _, rmStderr, rmErr := r.cfg.Runner.Run(ctx, "", nil, r.cfg.DockerBin, "network", "rm", nid)
+		if rmErr != nil && !isNotFound(rmStderr) {
+			return wrapRunnerErr("docker network rm", rmStderr, rmErr)
+		}
+	}
+	return nil
+}
+
+func parseReadConfigurationOutput(stdout string) (*contracts.DevcontainerConfig, error) {
+	jsonStr := extractJSONObject(stdout)
+	if jsonStr == "" {
+		return nil, contracts.NewError(contracts.ErrInternal, "devcontainer read-configuration produced no JSON output")
+	}
+
+	var envelope map[string]any
+	if err := json.Unmarshal([]byte(jsonStr), &envelope); err != nil {
+		return nil, contracts.WrapError(contracts.ErrInternal, "parse read-configuration JSON", err)
+	}
+
+	cfgRaw := envelope
+	if inner, ok := envelope["configuration"].(map[string]any); ok {
+		cfgRaw = inner
+	}
+
+	b, err := json.Marshal(cfgRaw)
+	if err != nil {
+		return nil, contracts.WrapError(contracts.ErrInternal, "re-marshal configuration block", err)
+	}
+
+	var cfg contracts.DevcontainerConfig
+	// Handle flexible fields (mounts/forwardPorts/dockerComposeFile) safely.
+	type rawOverlay struct {
+		DockerComposeFile any   `json:"dockerComposeFile,omitempty"`
+		Mounts            []any `json:"mounts,omitempty"`
+		ForwardPorts      []any `json:"forwardPorts,omitempty"`
+	}
+	var flex rawOverlay
+	_ = json.Unmarshal(b, &flex)
+
+	// Clear flexible fields before strict struct unmarshal so string/object mounts don't fail.
+	cleanMap := make(map[string]any, len(cfgRaw))
+	for k, v := range cfgRaw {
+		if k == "mounts" || k == "forwardPorts" || k == "dockerComposeFile" {
+			continue
+		}
+		cleanMap[k] = v
+	}
+	cleanBytes, _ := json.Marshal(cleanMap)
+	if err := json.Unmarshal(cleanBytes, &cfg); err != nil {
+		return nil, contracts.WrapError(contracts.ErrInternal, "decode DevcontainerConfig", err)
+	}
+	cfg.Raw = cfgRaw
+
+	switch dcf := flex.DockerComposeFile.(type) {
+	case string:
+		if dcf != "" {
+			cfg.DockerComposeFile = []string{dcf}
+		}
+	case []any:
+		for _, item := range dcf {
+			if s, ok := item.(string); ok && s != "" {
+				cfg.DockerComposeFile = append(cfg.DockerComposeFile, s)
+			}
+		}
+	}
+
+	for _, m := range flex.Mounts {
+		cfg.Mounts = append(cfg.Mounts, parseMountSpec(m))
+	}
+	for _, p := range flex.ForwardPorts {
+		if ps, ok := parsePortSpec(p); ok {
+			cfg.ForwardPorts = append(cfg.ForwardPorts, ps)
+		}
+	}
+
+	if cfg.HostRequirements == nil {
+		cfg.HostRequirements = &contracts.HostRequirements{MemoryBytes: defaultSlotMemoryBytes}
+	} else if cfg.HostRequirements.MemoryBytes <= 0 {
+		if cfg.HostRequirements.Memory != "" {
+			if bytesVal, err := parseByteSize(cfg.HostRequirements.Memory); err == nil {
+				cfg.HostRequirements.MemoryBytes = bytesVal
+			}
+		}
+		if cfg.HostRequirements.MemoryBytes <= 0 {
+			cfg.HostRequirements.MemoryBytes = defaultSlotMemoryBytes
+		}
+	}
+
+	return &cfg, nil
+}
+
+func parseUpOutput(stdout string) (string, error) {
+	jsonStr := extractJSONObject(stdout)
+	if jsonStr == "" {
+		return "", nil
+	}
+	var res struct {
+		Outcome     string `json:"outcome"`
+		ContainerID string `json:"containerId"`
+		Message     string `json:"message"`
+		Description string `json:"description"`
+	}
+	if err := json.Unmarshal([]byte(jsonStr), &res); err != nil {
+		return "", nil
+	}
+	if strings.EqualFold(res.Outcome, "error") {
+		msg := res.Message
+		if msg == "" {
+			msg = res.Description
+		}
+		if msg == "" {
+			msg = "devcontainer up reported error outcome"
+		}
+		return "", contracts.NewError(contracts.ErrInternal, msg)
+	}
+	return strings.TrimSpace(res.ContainerID), nil
+}
+
+func extractJSONObject(s string) string {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.HasPrefix(trimmed, "{") && json.Valid([]byte(trimmed)) {
+		return trimmed
+	}
+	lines := strings.Split(trimmed, "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if strings.HasPrefix(line, "{") && json.Valid([]byte(line)) {
+			return line
+		}
+	}
+	return ""
+}
+
+func parseMountSpec(v any) contracts.MountSpec {
+	switch tv := v.(type) {
+	case string:
+		ms := contracts.MountSpec{Raw: tv}
+		for _, part := range strings.Split(tv, ",") {
+			kv := strings.SplitN(strings.TrimSpace(part), "=", 2)
+			if len(kv) == 1 {
+				if kv[0] == "readonly" || kv[0] == "ro" {
+					ms.ReadOnly = true
+				}
+				continue
+			}
+			k := strings.ToLower(strings.TrimSpace(kv[0]))
+			val := strings.TrimSpace(kv[1])
+			switch k {
+			case "type":
+				ms.Type = strings.ToLower(val)
+			case "source", "src":
+				ms.Source = val
+			case "target", "dst", "destination":
+				ms.Target = val
+			case "readonly", "ro":
+				ms.ReadOnly = val == "true" || val == "1"
+			}
+		}
+		return ms
+	case map[string]any:
+		ms := contracts.MountSpec{IsObject: true}
+		if t, ok := tv["type"].(string); ok {
+			ms.Type = strings.ToLower(t)
+		}
+		if s, ok := tv["source"].(string); ok {
+			ms.Source = s
+		}
+		if t, ok := tv["target"].(string); ok {
+			ms.Target = t
+		}
+		if ro, ok := tv["readOnly"].(bool); ok {
+			ms.ReadOnly = ro
+		}
+		return ms
+	default:
+		return contracts.MountSpec{}
+	}
+}
+
+func parsePortSpec(v any) (contracts.PortSpec, bool) {
+	switch tv := v.(type) {
+	case float64:
+		if tv > 0 && tv <= 65535 {
+			return contracts.PortSpec{Port: int(tv), Raw: v}, true
+		}
+	case int:
+		if tv > 0 && tv <= 65535 {
+			return contracts.PortSpec{Port: tv, Raw: v}, true
+		}
+	case string:
+		s := strings.TrimSpace(tv)
+		if idx := strings.LastIndex(s, ":"); idx >= 0 {
+			s = s[idx+1:]
+		}
+		if n, err := strconv.Atoi(s); err == nil && n > 0 && n <= 65535 {
+			return contracts.PortSpec{Port: n, Raw: v}, true
+		}
+	}
+	return contracts.PortSpec{}, false
+}
+
+func parseByteSize(spec string) (int64, error) {
+	s := strings.TrimSpace(strings.ToLower(spec))
+	if s == "" {
+		return 0, fmt.Errorf("empty size")
+	}
+	units := []struct {
+		suffix string
+		mult   float64
+	}{
+		{"tib", 1024 * 1024 * 1024 * 1024},
+		{"gib", 1024 * 1024 * 1024},
+		{"mib", 1024 * 1024},
+		{"kib", 1024},
+		{"tb", 1024 * 1024 * 1024 * 1024},
+		{"gb", 1024 * 1024 * 1024},
+		{"mb", 1024 * 1024},
+		{"kb", 1024},
+		{"t", 1024 * 1024 * 1024 * 1024},
+		{"g", 1024 * 1024 * 1024},
+		{"m", 1024 * 1024},
+		{"k", 1024},
+		{"b", 1},
+	}
+	for _, u := range units {
+		if strings.HasSuffix(s, u.suffix) {
+			numStr := strings.TrimSpace(strings.TrimSuffix(s, u.suffix))
+			val, err := strconv.ParseFloat(numStr, 64)
+			if err != nil || val < 0 {
+				return 0, fmt.Errorf("invalid byte size %q", spec)
+			}
+			return int64(val * u.mult), nil
+		}
+	}
+	val, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || val < 0 {
+		return 0, fmt.Errorf("invalid byte size %q", spec)
+	}
+	return val, nil
+}
+
+func mergeEnv(base []string, overrides map[string]string) []string {
+	out := make([]string, 0, len(base)+len(overrides))
+	for _, kv := range base {
+		k, _, _ := strings.Cut(kv, "=")
+		if _, overridden := overrides[k]; !overridden {
+			out = append(out, kv)
+		}
+	}
+	keys := make([]string, 0, len(overrides))
+	for k := range overrides {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		out = append(out, k+"="+overrides[k])
+	}
+	return out
+}
+
+func splitNonEmptyLines(s string) []string {
+	var out []string
+	for _, line := range strings.Split(s, "\n") {
+		if t := strings.TrimSpace(line); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func isNotFound(stderr string) bool {
+	lo := strings.ToLower(stderr)
+	return strings.Contains(lo, "no such container") ||
+		strings.Contains(lo, "no such volume") ||
+		strings.Contains(lo, "no such network") ||
+		strings.Contains(lo, "not found")
+}
+
+func wrapRunnerErr(op, stderr string, err error) error {
+	if _, ok := contracts.AsEngineError(err); ok {
+		return err
+	}
+	msg := strings.TrimSpace(stderr)
+	if msg == "" {
+		return contracts.WrapError(contracts.ErrInternal, op+" failed", err)
+	}
+	return contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("%s failed: %s", op, msg), err)
+}
+
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}

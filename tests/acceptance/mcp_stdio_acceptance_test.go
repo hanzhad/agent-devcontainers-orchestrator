@@ -1,0 +1,461 @@
+package acceptance
+
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/contracts"
+)
+
+type mcpClientProc struct {
+	cmd    *exec.Cmd
+	stdin  io.WriteCloser
+	reader *bufio.Reader
+}
+
+func startAgentMCPProc(t *testing.T, agentMCPBin string, sockPath string, args ...string) *mcpClientProc {
+	t.Helper()
+	fullArgs := append([]string{"--socket", sockPath}, args...)
+	cmd := exec.Command(agentMCPBin, fullArgs...)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatalf("stdin pipe: %v", err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatalf("stdout pipe: %v", err)
+	}
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start agent-mcp: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = stdin.Close()
+		done := make(chan error, 1)
+		go func() { done <- cmd.Wait() }()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			_ = cmd.Process.Kill()
+			<-done
+		}
+	})
+	return &mcpClientProc{
+		cmd:    cmd,
+		stdin:  stdin,
+		reader: bufio.NewReader(stdout),
+	}
+}
+
+func (p *mcpClientProc) rpc(t *testing.T, id int, method string, params any) map[string]any {
+	t.Helper()
+	req := map[string]any{
+		"jsonrpc": "2.0",
+		"id":      id,
+		"method":  method,
+		"params":  params,
+	}
+	b, err := json.Marshal(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.stdin.Write(append(b, '\n')); err != nil {
+		t.Fatalf("write jsonrpc: %v", err)
+	}
+	type readRes struct {
+		line string
+		err  error
+	}
+	ch := make(chan readRes, 1)
+	go func() {
+		l, e := p.reader.ReadString('\n')
+		ch <- readRes{line: l, err: e}
+	}()
+	var line string
+	select {
+	case r := <-ch:
+		if r.err != nil {
+			t.Fatalf("read jsonrpc response: %v", r.err)
+		}
+		line = r.line
+	case <-time.After(60 * time.Second):
+		t.Fatalf("timed out waiting 60s for jsonrpc response to %s", method)
+	}
+	var resp map[string]any
+	if err := json.Unmarshal([]byte(line), &resp); err != nil {
+		t.Fatalf("unmarshal jsonrpc response %q: %v", line, err)
+	}
+	return resp
+}
+
+func (p *mcpClientProc) callTool(t *testing.T, id int, name string, args map[string]any) (text string, isError bool) {
+	t.Helper()
+	resp := p.rpc(t, id, "tools/call", map[string]any{
+		"name":      name,
+		"arguments": args,
+	})
+	if errObj, hasErr := resp["error"]; hasErr && errObj != nil {
+		t.Fatalf("unexpected JSON-RPC protocol error for tool %s: %v", name, errObj)
+	}
+	resMap, ok := resp["result"].(map[string]any)
+	if !ok {
+		t.Fatalf("missing result map for %s: %+v", name, resp)
+	}
+	isErr, _ := resMap["isError"].(bool)
+	content, _ := resMap["content"].([]any)
+	if len(content) > 0 {
+		if item, ok := content[0].(map[string]any); ok {
+			text, _ = item["text"].(string)
+		}
+	}
+	return text, isErr
+}
+
+func setupShims(t *testing.T, devEngineBin, volsDir string) string {
+	t.Helper()
+	shimDir := t.TempDir()
+
+	// Fake docker shim: executes real dev-engine slotfs-helper for slotfs operations and
+	// stubs network/gateway/ps calls so real daemon + agent-mcp run cleanly without docker.sock.
+	dockerShim := fmt.Sprintf(`#!/usr/bin/env python3
+import json, os, subprocess, sys
+
+args = sys.argv[1:]
+vols_dir = %q
+dev_engine = %q
+
+if not args:
+    sys.exit(0)
+
+cmd = args[0]
+if cmd == "network":
+    sys.exit(0)
+if cmd == "port":
+    print("3000/tcp -> 127.0.0.1:42001")
+    sys.exit(0)
+if cmd == "ps":
+    sys.exit(0)
+if cmd == "kill" or cmd == "rm":
+    sys.exit(0)
+if cmd == "run":
+    if "-d" in args:
+        print("gw-shim-container")
+        sys.exit(0)
+    mount_spec = ""
+    for i, a in enumerate(args):
+        if a == "-v" and i + 1 < len(args):
+            mount_spec = args[i + 1]
+    if "slotfs-helper" in args:
+        src = mount_spec.split(":", 1)[0]
+        mapped = src if os.path.isabs(src) else os.path.join(vols_dir, src)
+        os.makedirs(mapped, exist_ok=True)
+        raw = sys.stdin.read()
+        data = json.loads(raw)
+        data["root"] = mapped
+        p = subprocess.run([dev_engine, "slotfs-helper", "--root", mapped],
+                           input=json.dumps(data), text=True, capture_output=True)
+        sys.stdout.write(p.stdout)
+        sys.stderr.write(p.stderr)
+        sys.exit(p.returncode)
+    sys.exit(0)
+sys.exit(0)
+`, volsDir, devEngineBin)
+
+	devcontainerShim := `#!/usr/bin/env python3
+import json, sys
+
+args = sys.argv[1:]
+if not args:
+    sys.exit(0)
+sub = args[0]
+if sub == "read-configuration":
+    print(json.dumps({"configuration": {"image": "node:24.11-alpine3.22"}}))
+    sys.exit(0)
+if sub == "up":
+    print(json.dumps({"outcome": "success", "containerId": "ctr-shim-1"}))
+    sys.exit(0)
+if sub == "exec":
+    if "--" in args:
+        idx = args.index("--")
+        cmd = args[idx + 1:]
+        print("exec:" + " ".join(cmd))
+    sys.exit(0)
+sys.exit(0)
+`
+
+	dockerPath := filepath.Join(shimDir, "docker")
+	dcPath := filepath.Join(shimDir, "devcontainer")
+	if err := os.WriteFile(dockerPath, []byte(dockerShim), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dcPath, []byte(devcontainerShim), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return shimDir
+}
+
+func TestAgentMCP_StdioPipes_RO_RW_HolderPrefix_Main_CAS(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("stdio Unix socket acceptance test runs inside Linux container")
+	}
+
+	root := repoRootDir(t)
+	devEngineBin, agentMCPBin := buildBinaries(t, root)
+
+	base := t.TempDir()
+	projectsRoot := filepath.Join(base, "projects")
+	stateDir := filepath.Join(base, "state")
+	volsDir := filepath.Join(base, "vols")
+	sockPath := filepath.Join(base, "run", "engine.sock")
+	for _, d := range []string{projectsRoot, stateDir, volsDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	shimDir := setupShims(t, devEngineBin, volsDir)
+	extraEnv := []string{
+		"PATH=" + shimDir + ":" + os.Getenv("PATH"),
+		"DOCKER_BIN=" + filepath.Join(shimDir, "docker"),
+	}
+	startDaemonProcess(t, devEngineBin, projectsRoot, stateDir, sockPath, extraEnv)
+
+	// Create a project in PROJECTS_ROOT for @main read-only inspection
+	projDir := filepath.Join(projectsRoot, "demo-proj")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, cmdArgs := range [][]string{
+		{"git", "-C", projDir, "init", "-b", "main"},
+		{"git", "-C", projDir, "config", "user.name", "Tester"},
+		{"git", "-C", projDir, "config", "user.email", "tester@example.com"},
+		{"git", "-C", projDir, "remote", "add", "origin", "https://github.com/acme-org/demo-proj.git"},
+	} {
+		if out, err := exec.Command(cmdArgs[0], cmdArgs[1:]...).CombinedOutput(); err != nil {
+			t.Fatalf("%v failed: %v\n%s", cmdArgs, err, string(out))
+		}
+	}
+	if err := os.WriteFile(filepath.Join(projDir, "hello.txt"), []byte("line1\nneedle_here\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "-C", projDir, "add", "-A").CombinedOutput(); err != nil {
+		t.Fatalf("git add: %v\n%s", err, string(out))
+	}
+	if out, err := exec.Command("git", "-C", projDir, "commit", "-m", "init").CombinedOutput(); err != nil {
+		t.Fatalf("git commit: %v\n%s", err, string(out))
+	}
+
+	// 1. --ro agent-mcp over real stdio pipes
+	roProc := startAgentMCPProc(t, agentMCPBin, sockPath, "--ro")
+	initResp := roProc.rpc(t, 1, "initialize", map[string]any{})
+	if initResp["error"] != nil {
+		t.Fatalf("initialize failed: %v", initResp["error"])
+	}
+	listResp := roProc.rpc(t, 2, "tools/list", map[string]any{})
+	resMap := listResp["result"].(map[string]any)
+	tools := resMap["tools"].([]any)
+	if len(tools) != 6 {
+		t.Fatalf("expected 6 tools in --ro mode, got %d", len(tools))
+	}
+	// Mutating tool rejected in --ro
+	txt, isErr := roProc.callTool(t, 3, "slot_write", map[string]any{"target": "@main", "path": "hello.txt", "content": "x"})
+	if !isErr || !strings.Contains(txt, "disabled in --ro mode") {
+		t.Fatalf("expected --ro error for slot_write, got isErr=%v text=%q", isErr, txt)
+	}
+	// @main read/grep/glob/diff without lease (via label, owner/repo, and client path)
+	for idx, projRef := range []string{"demo-proj", "acme-org/demo-proj", `C:\Users\dev\IdeaProjects\demo-proj`} {
+		txt, isErr = roProc.callTool(t, 40+idx, "slot_read", map[string]any{"target": "@main", "project": projRef, "path": "hello.txt"})
+		if isErr {
+			t.Fatalf("@main slot_read (%q) failed: %s", projRef, txt)
+		}
+		var readResp contracts.SlotFSResponse
+		if err := json.Unmarshal([]byte(txt), &readResp); err != nil || !strings.Contains(readResp.Content, "needle_here") {
+			t.Fatalf("unexpected @main slot_read (%q) response: %s (err=%v)", projRef, txt, err)
+		}
+	}
+	txt, isErr = roProc.callTool(t, 5, "slot_grep", map[string]any{"target": "@main", "project": "demo-proj", "pattern": "needle_here"})
+	if isErr || !strings.Contains(txt, "hello.txt:2:needle_here") {
+		t.Fatalf("@main slot_grep failed: isErr=%v txt=%s", isErr, txt)
+	}
+	txt, isErr = roProc.callTool(t, 6, "slot_glob", map[string]any{"target": "@main", "project": "demo-proj", "pattern": "*.txt"})
+	if isErr || !strings.Contains(txt, "hello.txt") {
+		t.Fatalf("@main slot_glob failed: isErr=%v txt=%s", isErr, txt)
+	}
+	txt, isErr = roProc.callTool(t, 7, "slot_diff", map[string]any{"target": "@main", "project": "demo-proj"})
+	if isErr {
+		t.Fatalf("@main slot_diff failed: %s", txt)
+	}
+
+	// 2. --rw agent-mcp with --holder-prefix alice
+	aliceProc := startAgentMCPProc(t, agentMCPBin, sockPath, "--rw", "--holder-prefix", "alice")
+	_ = aliceProc.rpc(t, 1, "initialize", map[string]any{})
+	rwList := aliceProc.rpc(t, 2, "tools/list", map[string]any{})
+	rwTools := rwList["result"].(map[string]any)["tools"].([]any)
+	if len(rwTools) < 20 {
+		t.Fatalf("expected full --rw toolset, got %d tools", len(rwTools))
+	}
+
+	// Verify slot_exec InputSchema omits lease_token
+	for _, rawTool := range rwTools {
+		tm := rawTool.(map[string]any)
+		if tm["name"] == "slot_exec" {
+			schema := tm["inputSchema"].(map[string]any)
+			props := schema["properties"].(map[string]any)
+			if _, hasTok := props["lease_token"]; hasTok {
+				t.Fatalf("slot_exec InputSchema must omit lease_token, got properties=%+v", props)
+			}
+			if reqList, ok := schema["required"].([]any); ok {
+				for _, r := range reqList {
+					if r == "lease_token" {
+						t.Fatalf("slot_exec required fields must omit lease_token: %+v", reqList)
+					}
+				}
+			}
+		}
+	}
+
+	// Acquire an inline slot -> holder becomes "alice/chat-1"; lease_token MUST be stripped from MCP response
+	txt, isErr = aliceProc.callTool(t, 3, "acquire", map[string]any{
+		"holder":      "chat-1",
+		"inline_json": `{"image":"node:24.11-alpine3.22"}`,
+	})
+	if isErr {
+		t.Fatalf("alice acquire failed: %s", txt)
+	}
+	if strings.Contains(txt, "lease_token") {
+		t.Fatalf("acquire MCP response must strip lease_token, got: %s", txt)
+	}
+	var acq contracts.AcquireResponse
+	if err := json.Unmarshal([]byte(txt), &acq); err != nil {
+		t.Fatalf("decode acquire response: %v\n%s", err, txt)
+	}
+	if acq.Holder != "alice/chat-1" || acq.SlotID == "" || acq.LeaseToken != "" {
+		t.Fatalf("unexpected acquire response (expected non-empty SlotID and empty LeaseToken): %+v", acq)
+	}
+
+	// slot_exec without lease_token succeeds using session-held token
+	txt, isErr = aliceProc.callTool(t, 31, "slot_exec", map[string]any{
+		"slot_id": acq.SlotID,
+		"command": []string{"echo", "session-token-ok"},
+	})
+	if isErr || !strings.Contains(txt, "session-token-ok") {
+		t.Fatalf("alice slot_exec without lease_token failed: isErr=%v txt=%s", isErr, txt)
+	}
+
+	// Separate stdio session with same holder prefix lacks session lease_token -> ERR_LEASE_TOKEN_INVALID
+	aliceOtherProc := startAgentMCPProc(t, agentMCPBin, sockPath, "--rw", "--holder-prefix", "alice")
+	_ = aliceOtherProc.rpc(t, 1, "initialize", map[string]any{})
+	txt, isErr = aliceOtherProc.callTool(t, 2, "slot_exec", map[string]any{
+		"slot_id": acq.SlotID,
+		"command": []string{"echo", "should-fail"},
+	})
+	if !isErr || !strings.Contains(txt, string(contracts.ErrLeaseTokenInvalid)) {
+		t.Fatalf("expected ERR_LEASE_TOKEN_INVALID in separate stdio session, got isErr=%v txt=%s", isErr, txt)
+	}
+
+	// slot_write + slot_read + slot_edit CAS round-trip
+	txt, isErr = aliceProc.callTool(t, 4, "slot_write", map[string]any{
+		"target":  acq.SlotID,
+		"path":    "app/config.json",
+		"content": "{\"mode\":\"dev\"}\n",
+	})
+	if isErr {
+		t.Fatalf("slot_write failed: %s", txt)
+	}
+	txt, isErr = aliceProc.callTool(t, 5, "slot_read", map[string]any{
+		"target": acq.SlotID,
+		"path":   "app/config.json",
+	})
+	if isErr {
+		t.Fatalf("slot_read failed: %s", txt)
+	}
+	var slotRead contracts.SlotFSResponse
+	_ = json.Unmarshal([]byte(txt), &slotRead)
+	if slotRead.SHA256 == "" {
+		t.Fatalf("expected non-empty sha256 from slot_read")
+	}
+
+	// CAS edit with stale sha256 fails with ERR_CAS_MISMATCH
+	txt, isErr = aliceProc.callTool(t, 6, "slot_edit", map[string]any{
+		"target":          acq.SlotID,
+		"path":            "app/config.json",
+		"expected_sha256": strings.Repeat("0", 64),
+		"old_text":        `"dev"`,
+		"new_text":        `"prod"`,
+	})
+	if !isErr || !strings.Contains(txt, string(contracts.ErrCASMismatch)) {
+		t.Fatalf("expected ERR_CAS_MISMATCH on stale hash, got isErr=%v txt=%s", isErr, txt)
+	}
+
+	// CAS edit with current sha256 succeeds
+	txt, isErr = aliceProc.callTool(t, 7, "slot_edit", map[string]any{
+		"target":          acq.SlotID,
+		"path":            "app/config.json",
+		"expected_sha256": slotRead.SHA256,
+		"old_text":        `"dev"`,
+		"new_text":        `"prod"`,
+	})
+	if isErr {
+		t.Fatalf("CAS slot_edit failed: %s", txt)
+	}
+
+	// 3. Second --rw agent-mcp with --holder-prefix bob cannot exec/park/release/resume alice's slot
+	bobProc := startAgentMCPProc(t, agentMCPBin, sockPath, "--rw", "--holder-prefix", "bob")
+	_ = bobProc.rpc(t, 1, "initialize", map[string]any{})
+
+	for idx, call := range []struct {
+		tool string
+		args map[string]any
+	}{
+		{"slot_exec", map[string]any{"slot_id": acq.SlotID, "command": []string{"echo", "hi"}}},
+		{"park", map[string]any{"slot_id": acq.SlotID, "holder": "chat-1"}},
+		{"release", map[string]any{"slot_id": acq.SlotID, "holder": "chat-1", "discard": true}},
+		{"resume", map[string]any{"target": acq.SlotID, "holder": "chat-1"}},
+	} {
+		errTxt, denied := bobProc.callTool(t, idx+10, call.tool, call.args)
+		if !denied || !strings.Contains(errTxt, string(contracts.ErrHolderForbidden)) {
+			t.Fatalf("bob %s on alice slot should fail with ERR_HOLDER_FORBIDDEN, got denied=%v txt=%s", call.tool, denied, errTxt)
+		}
+	}
+
+	// Alice parks and resumes -> resume also strips lease_token and refreshes session-held token
+	txt, isErr = aliceProc.callTool(t, 80, "park", map[string]any{"slot_id": acq.SlotID, "holder": "chat-1"})
+	if isErr {
+		t.Fatalf("alice park failed: %s", txt)
+	}
+	txt, isErr = aliceProc.callTool(t, 81, "resume", map[string]any{"target": acq.SlotID, "holder": "chat-1"})
+	if isErr {
+		t.Fatalf("alice resume failed: %s", txt)
+	}
+	if strings.Contains(txt, "lease_token") {
+		t.Fatalf("resume MCP response must strip lease_token, got: %s", txt)
+	}
+	txt, isErr = aliceProc.callTool(t, 82, "slot_exec", map[string]any{"slot_id": acq.SlotID, "command": []string{"echo", "after-resume"}})
+	if isErr || !strings.Contains(txt, "after-resume") {
+		t.Fatalf("slot_exec after resume failed: isErr=%v txt=%s", isErr, txt)
+	}
+
+	// Alice releases her own slot cleanly (clears session lease_token)
+	txt, isErr = aliceProc.callTool(t, 8, "release", map[string]any{
+		"slot_id": acq.SlotID,
+		"holder":  "chat-1",
+		"discard": true,
+	})
+	if isErr {
+		t.Fatalf("alice release failed: %s", txt)
+	}
+	txt, isErr = aliceProc.callTool(t, 83, "slot_exec", map[string]any{"slot_id": acq.SlotID, "command": []string{"echo", "after-release"}})
+	if !isErr || (!strings.Contains(txt, string(contracts.ErrLeaseTokenInvalid)) && !strings.Contains(txt, string(contracts.ErrSlotNotFound))) {
+		t.Fatalf("expected ERR_LEASE_TOKEN_INVALID or ERR_SLOT_NOT_FOUND after release, got isErr=%v txt=%s", isErr, txt)
+	}
+}

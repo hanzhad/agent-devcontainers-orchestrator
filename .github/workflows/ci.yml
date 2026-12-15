@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+
+      - name: Run Go race test suite in golang:1.25-bookworm
+        run: |
+          docker run --rm -v "${{ github.workspace }}:/src" -w /src -e CGO_ENABLED=1 \
+            golang:1.25-bookworm go test -race ./...
+
+      - name: Run contract and legacy-ban checks
+        run: bash scripts/check-contracts.sh
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@b5ca514318bd6ebac0fb2aedd5d36ec1b5c232a2
+
+      - name: Build dev-engine container image
+        uses: docker/build-push-action@263435318d21b7e681c20ece92f9b46f476e7ff18
+        with:
+          context: .
+          file: deploy/Dockerfile
+          push: false
+          load: true
+          tags: dev-engine:ci

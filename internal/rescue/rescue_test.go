@@ -1,0 +1,494 @@
+package rescue_test
+
+import (
+	"archive/tar"
+	"bytes"
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/auth"
+	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/contracts"
+	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/rescue"
+)
+
+type slotSim struct {
+	root string
+	home string
+}
+
+func newSlotSim(t *testing.T) *slotSim {
+	t.Helper()
+	return &slotSim{
+		root: filepath.Join(t.TempDir(), "workspaces"),
+		home: t.TempDir(),
+	}
+}
+
+func (s *slotSim) run(ctx context.Context, dir string, env []string, stdin []byte, name string, args ...string) (string, string, error) {
+	if name == "docker" && len(args) >= 2 && args[0] == "ps" {
+		return "ctr-rescue-1\n", "", nil
+	}
+	if name == "docker" {
+		var execEnv []string
+		var script string
+		for i := 0; i < len(args); i++ {
+			if args[i] == "-e" && i+1 < len(args) {
+				execEnv = append(execEnv, args[i+1])
+				i++
+				continue
+			}
+			if args[i] == "-c" && i+1 < len(args) {
+				script = args[i+1]
+				break
+			}
+		}
+		rewritten := strings.ReplaceAll(script, "/workspaces", s.root)
+		rewritten = strings.ReplaceAll(rewritten, "/tmp/.ado_restore.bundle", filepath.Join(s.home, ".ado_restore.bundle"))
+		rewritten = strings.ReplaceAll(rewritten, "/tmp/.ado_restore.patch", filepath.Join(s.home, ".ado_restore.patch"))
+		cmd := exec.CommandContext(ctx, "sh", "-c", rewritten)
+		cmd.Env = append(os.Environ(), "HOME="+s.home)
+		cmd.Env = append(cmd.Env, env...)
+		cmd.Env = append(cmd.Env, execEnv...)
+		if stdin != nil {
+			cmd.Stdin = bytes.NewReader(stdin)
+		}
+		var outBuf, errBuf bytes.Buffer
+		cmd.Stdout = &outBuf
+		cmd.Stderr = &errBuf
+		err := cmd.Run()
+		return outBuf.String(), errBuf.String(), err
+	}
+
+	cmd := exec.CommandContext(ctx, name, args...)
+	if dir != "" {
+		cmd.Dir = dir
+	}
+	cmd.Env = append(os.Environ(), env...)
+	if stdin != nil {
+		cmd.Stdin = bytes.NewReader(stdin)
+	}
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	err := cmd.Run()
+	return outBuf.String(), errBuf.String(), err
+}
+
+func runGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	full := append([]string{"-c", "commit.gpgsign=false"}, args...)
+	cmd := exec.Command("git", full...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(),
+		"GIT_AUTHOR_NAME=Tester",
+		"GIT_AUTHOR_EMAIL=tester@example.com",
+		"GIT_COMMITTER_NAME=Tester",
+		"GIT_COMMITTER_EMAIL=tester@example.com",
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v in %s failed: %v\n%s", args, dir, err, string(out))
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func buildTarBytes(t *testing.T, entries []struct {
+	hdr  tar.Header
+	body string
+}) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	for _, e := range entries {
+		h := e.hdr
+		if h.Typeflag == tar.TypeReg {
+			h.Size = int64(len(e.body))
+		}
+		if h.Mode == 0 {
+			h.Mode = 0o644
+		}
+		if err := tw.WriteHeader(&h); err != nil {
+			t.Fatalf("write tar header: %v", err)
+		}
+		if h.Typeflag == tar.TypeReg && len(e.body) > 0 {
+			if _, err := tw.Write([]byte(e.body)); err != nil {
+				t.Fatalf("write tar body: %v", err)
+			}
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("close tar: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func TestArchiveInspectAnnotateRestoreAndRollback(t *testing.T) {
+	ctx := context.Background()
+	stateDir := t.TempDir()
+	sim := newSlotSim(t)
+
+	repoDir := filepath.Join(sim.root, "app")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, repoDir, "init", "-b", "main")
+	_ = os.WriteFile(filepath.Join(repoDir, "tracked.txt"), []byte("v1\n"), 0o644)
+	runGit(t, repoDir, "add", "tracked.txt")
+	runGit(t, repoDir, "commit", "-m", "base")
+	baseSHA := runGit(t, repoDir, "rev-parse", "HEAD")
+
+	// Create unpushed branch commit + unstaged modification + untracked file.
+	runGit(t, repoDir, "checkout", "-b", "feat/rescue")
+	_ = os.WriteFile(filepath.Join(repoDir, "committed.txt"), []byte("in-bundle\n"), 0o644)
+	runGit(t, repoDir, "add", "committed.txt")
+	runGit(t, repoDir, "commit", "-m", "wip commit")
+	_ = os.WriteFile(filepath.Join(repoDir, "tracked.txt"), []byte("v2-dirty\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(repoDir, "untracked.txt"), []byte("brand-new\n"), 0o644)
+
+	mgr := rescue.New(rescue.Config{
+		StateDir: stateDir,
+		Runner:   sim.run,
+	})
+
+	lease := &contracts.LeaseRecord{
+		SlotID:       "slot-abc",
+		ProjectKey:   "key12345",
+		ProjectLabel: "app",
+		MainRepoName: "app",
+		Holder:       "chat-1",
+		Repos: []contracts.RepoStatus{{
+			Name:   "app",
+			Path:   "/workspaces/app",
+			Mode:   contracts.RepoModeRW,
+			Branch: "feat/rescue",
+		}},
+	}
+
+	meta, err := mgr.ArchiveSlot(ctx, lease)
+	if err != nil {
+		t.Fatalf("ArchiveSlot failed: %v", err)
+	}
+	if meta.ArchiveID == "" || meta.BundleSHA256 == "" {
+		t.Fatalf("incomplete RescueMetadata: %+v", meta)
+	}
+
+	// Inspect & Annotate & List.
+	insp, err := mgr.Inspect(ctx, meta.ArchiveID)
+	if err != nil {
+		t.Fatalf("Inspect failed: %v", err)
+	}
+	if !strings.Contains(insp.Patch, "v2-dirty") || len(insp.NewFiles) != 1 || insp.NewFiles[0] != "untracked.txt" {
+		t.Fatalf("unexpected inspect output: %+v", insp)
+	}
+
+	annotated, err := mgr.Annotate(ctx, contracts.RescueAnnotateRequest{
+		ArchiveID: meta.ArchiveID,
+		Author:    "external-llm",
+		Note:      "Needs rebase onto main",
+	})
+	if err != nil || len(annotated.Annotations) != 1 {
+		t.Fatalf("Annotate failed: %v %+v", err, annotated)
+	}
+
+	listed, err := mgr.List(ctx, "key12345")
+	if err != nil || len(listed) != 1 {
+		t.Fatalf("List failed: %v %d", err, len(listed))
+	}
+
+	// Restore into a fresh slot containing only the base commit.
+	sim2 := newSlotSim(t)
+	repo2 := filepath.Join(sim2.root, "app")
+	_ = os.MkdirAll(repo2, 0o755)
+	runGit(t, repo2, "init", "-b", "main")
+	_ = os.WriteFile(filepath.Join(repo2, "tracked.txt"), []byte("v1\n"), 0o644)
+	runGit(t, repo2, "add", "tracked.txt")
+	runGit(t, repo2, "commit", "-m", "base")
+
+	mgr2 := rescue.New(rescue.Config{StateDir: stateDir, Runner: sim2.run})
+	if _, err := mgr2.RestoreArchive(ctx, meta.ArchiveID, "slot-new", ""); err != nil {
+		t.Fatalf("RestoreArchive failed: %v", err)
+	}
+
+	gotTracked, _ := os.ReadFile(filepath.Join(repo2, "tracked.txt"))
+	gotUntracked, _ := os.ReadFile(filepath.Join(repo2, "untracked.txt"))
+	gotCommitted, _ := os.ReadFile(filepath.Join(repo2, "committed.txt"))
+	if string(gotTracked) != "v2-dirty\n" || string(gotUntracked) != "brand-new\n" || string(gotCommitted) != "in-bundle\n" {
+		t.Fatalf("restored files mismatch: tracked=%q untracked=%q committed=%q", gotTracked, gotUntracked, gotCommitted)
+	}
+
+	// Atomic rollback test: corrupt changes.patch so git apply fails, verify HEAD rolls back to baseSHA.
+	sim3 := newSlotSim(t)
+	repo3 := filepath.Join(sim3.root, "app")
+	_ = os.MkdirAll(repo3, 0o755)
+	runGit(t, repo3, "init", "-b", "main")
+	_ = os.WriteFile(filepath.Join(repo3, "tracked.txt"), []byte("v1\n"), 0o644)
+	runGit(t, repo3, "add", "tracked.txt")
+	runGit(t, repo3, "commit", "-m", "base")
+	preRollbackSHA := runGit(t, repo3, "rev-parse", "HEAD")
+	_ = baseSHA
+
+	patchPath := filepath.Join(stateDir, "rescue", meta.ArchiveID, "changes.patch")
+	_ = os.WriteFile(patchPath, []byte("invalid corrupt patch content\n"), 0o600)
+
+	mgr3 := rescue.New(rescue.Config{StateDir: stateDir, Runner: sim3.run})
+	if _, err := mgr3.RestoreArchive(ctx, meta.ArchiveID, "slot-rb", ""); err == nil {
+		t.Fatal("expected RestoreArchive to fail on corrupt patch")
+	}
+	if curSHA := runGit(t, repo3, "rev-parse", "HEAD"); curSHA != preRollbackSHA {
+		t.Fatalf("atomic rollback failed: HEAD=%s, want %s", curSHA, preRollbackSHA)
+	}
+	if _, err := os.Stat(filepath.Join(repo3, "untracked.txt")); !os.IsNotExist(err) {
+		t.Fatal("untracked.txt should not exist after rollback")
+	}
+
+	// Purge removes archive.
+	if err := mgr.Purge(ctx, contracts.RescuePurgeRequest{ArchiveID: meta.ArchiveID}); err != nil {
+		t.Fatalf("Purge failed: %v", err)
+	}
+	listedAfter, _ := mgr.List(ctx, "")
+	if len(listedAfter) != 0 {
+		t.Fatalf("expected 0 archives after Purge, got %d", len(listedAfter))
+	}
+}
+
+func TestRestoreArchiveRejectsMaliciousTarEntries(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name string
+		hdr  tar.Header
+	}{
+		{
+			name: "dotdot traversal",
+			hdr:  tar.Header{Name: "../../etc/passwd", Typeflag: tar.TypeReg},
+		},
+		{
+			name: "absolute path",
+			hdr:  tar.Header{Name: "/etc/shadow", Typeflag: tar.TypeReg},
+		},
+		{
+			name: "symlink",
+			hdr:  tar.Header{Name: "escape-link", Typeflag: tar.TypeSymlink, Linkname: "/etc/passwd"},
+		},
+		{
+			name: "hardlink",
+			hdr:  tar.Header{Name: "hard-link", Typeflag: tar.TypeLink, Linkname: "/etc/passwd"},
+		},
+		{
+			name: "char device",
+			hdr:  tar.Header{Name: "devnode", Typeflag: tar.TypeChar, Devmajor: 1, Devminor: 3},
+		},
+		{
+			name: "block device",
+			hdr:  tar.Header{Name: "blknode", Typeflag: tar.TypeBlock, Devmajor: 8, Devminor: 0},
+		},
+		{
+			name: "fifo",
+			hdr:  tar.Header{Name: "pipe", Typeflag: tar.TypeFifo},
+		},
+		{
+			name: "git internal hook",
+			hdr:  tar.Header{Name: ".git/hooks/post-checkout", Typeflag: tar.TypeReg},
+		},
+		{
+			name: "nested git internal config",
+			hdr:  tar.Header{Name: "sub/.git/config", Typeflag: tar.TypeReg},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stateDir := t.TempDir()
+			archiveID := "20261215T000000-slot1-abcd"
+			archiveDir := filepath.Join(stateDir, "rescue", archiveID)
+			if err := os.MkdirAll(archiveDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			metaJSON := `{"archive_id":"` + archiveID + `","slot_id":"slot1","project_key":"k1","project_label":"app","main_repo_name":"app","created_at":"2026-12-15T00:00:00Z"}`
+			_ = os.WriteFile(filepath.Join(archiveDir, "meta.json"), []byte(metaJSON), 0o600)
+			tarBytes := buildTarBytes(t, []struct {
+				hdr  tar.Header
+				body string
+			}{{hdr: tc.hdr, body: "evil"}})
+			_ = os.WriteFile(filepath.Join(archiveDir, "new-files.tar"), tarBytes, 0o600)
+
+			runnerCalled := false
+			mgr := rescue.New(rescue.Config{
+				StateDir: stateDir,
+				Runner: func(_ context.Context, _ string, _ []string, _ []byte, _ string, _ ...string) (string, string, error) {
+					runnerCalled = true
+					return "", "", nil
+				},
+			})
+
+			_, err := mgr.RestoreArchive(ctx, archiveID, "slot1", "")
+			if err == nil {
+				t.Fatalf("expected error rejecting malicious tar entry %q", tc.name)
+			}
+			if runnerCalled {
+				t.Fatalf("runner must NOT be invoked when tar validation fails for %q", tc.name)
+			}
+		})
+	}
+}
+
+type fakeGitOpsDelivered struct {
+	calls    int
+	lastTok  string
+	deliver  bool
+}
+
+func (f *fakeGitOpsDelivered) SetupSlotRepos(context.Context, string, string, []contracts.AdditionalRepoSpec, string) ([]contracts.RepoStatus, error) {
+	return nil, nil
+}
+func (f *fakeGitOpsDelivered) InspectSlotRepos(context.Context, string, []contracts.RepoStatus, string) ([]contracts.RepoStatus, error) {
+	return nil, nil
+}
+func (f *fakeGitOpsDelivered) ResetWarmSlot(context.Context, string, []contracts.RepoStatus) error {
+	return nil
+}
+func (f *fakeGitOpsDelivered) VerifyDelivered(_ context.Context, _ string, repos []contracts.RepoStatus, token string) (bool, []contracts.RepoStatus, error) {
+	f.calls++
+	f.lastTok = token
+	return f.deliver, repos, nil
+}
+
+func TestRunSlowCleanSkipsLockedRAMWithoutFallbackOrDelete(t *testing.T) {
+	ctx := context.Background()
+	stateDir := t.TempDir()
+
+	bareDir := filepath.Join(t.TempDir(), "origin.git")
+	_ = os.MkdirAll(bareDir, 0o755)
+	runGit(t, bareDir, "init", "--bare", "-b", "main")
+
+	projRoot := filepath.Join(t.TempDir(), "app")
+	_ = os.MkdirAll(projRoot, 0o755)
+	runGit(t, projRoot, "init", "-b", "main")
+	_ = os.WriteFile(filepath.Join(projRoot, "a.txt"), []byte("hello\n"), 0o644)
+	runGit(t, projRoot, "add", "a.txt")
+	runGit(t, projRoot, "commit", "-m", "initial")
+	runGit(t, projRoot, "remote", "add", "origin", bareDir)
+	runGit(t, projRoot, "push", "-u", "origin", "main")
+	headSHA := runGit(t, projRoot, "rev-parse", "HEAD")
+
+	agentDir := filepath.Join(projRoot, ".devcontainer", "agent-devcontainer")
+	_ = os.MkdirAll(agentDir, 0o755)
+	envPath := filepath.Join(agentDir, "agent.env")
+	_ = os.WriteFile(envPath, []byte("GIT_USER_NAME=Alice\nGIT_USER_EMAIL=alice@example.com\nFORGE_AUTH=ram\n"), 0o600)
+	_ = os.Chmod(envPath, 0o600)
+
+	authMgr := auth.New(auth.Config{StateDir: stateDir, RuntimeDir: t.TempDir()})
+	fakeGit := &fakeGitOpsDelivered{deliver: true}
+
+	archiveID := "20261215T010000-slot1-1111"
+	archiveDir := filepath.Join(stateDir, "rescue", archiveID)
+	_ = os.MkdirAll(archiveDir, 0o700)
+	metaJSON := `{"archive_id":"` + archiveID + `","slot_id":"slot1","project_key":"proj1111","project_label":"app","repo_root":` + `"` + projRoot + `"` + `,"main_repo_name":"app","created_at":"` + time.Now().UTC().Format(time.RFC3339) + `","repos":[{"name":"app","path":"/workspaces/app","mode":"rw","branch":"main","head_sha":"` + headSHA + `","has_remote":true,"remote_url":` + `"` + bareDir + `"` + `}]}`
+	_ = os.WriteFile(filepath.Join(archiveDir, "meta.json"), []byte(metaJSON), 0o600)
+
+	var seenDockerCalls int
+	var seenTokenEnv bool
+	mgr := rescue.New(rescue.Config{
+		StateDir: stateDir,
+		Auth:     authMgr,
+		GitOps:   fakeGit,
+		Runner: func(ctx context.Context, dir string, env []string, stdin []byte, name string, args ...string) (string, string, error) {
+			if name == "docker" {
+				seenDockerCalls++
+				t.Fatalf("RunSlowClean must NOT invoke docker (unexpected %v)", args)
+			}
+			for _, kv := range env {
+				if strings.HasPrefix(kv, "GIT_CONFIG_VALUE_0=Authorization: Basic ") {
+					seenTokenEnv = true
+				}
+			}
+			cmd := exec.CommandContext(ctx, name, args...)
+			if dir != "" {
+				cmd.Dir = dir
+			}
+			cmd.Env = append(os.Environ(), env...)
+			out, err := cmd.CombinedOutput()
+			return string(out), "", err
+		},
+	})
+
+	// 1. RAM is locked -> must skip without calling gitops/docker and without deleting archive.
+	cleaned, err := mgr.RunSlowClean(ctx)
+	if err != nil {
+		t.Fatalf("RunSlowClean returned error: %v", err)
+	}
+	if cleaned != 0 || fakeGit.calls != 0 || seenTokenEnv {
+		t.Fatalf("expected locked RAM project to be skipped (cleaned=%d calls=%d seenTok=%v)", cleaned, fakeGit.calls, seenTokenEnv)
+	}
+	if _, err := os.Stat(archiveDir); err != nil {
+		t.Fatalf("archive must NOT be deleted when RAM is locked: %v", err)
+	}
+
+	// 2. Unlock RAM -> SlowClean verifies delivery on host using project's own token and removes archive without calling docker or slot-scoped gitops.VerifyDelivered.
+	if err := authMgr.UnlockRAM(ctx, "proj1111", "ghp_ProjectOwnedRAMToken777"); err != nil {
+		t.Fatalf("UnlockRAM failed: %v", err)
+	}
+	cleaned, err = mgr.RunSlowClean(ctx)
+	if err != nil {
+		t.Fatalf("RunSlowClean after unlock failed: %v", err)
+	}
+	if cleaned != 1 || fakeGit.calls != 0 || !seenTokenEnv || seenDockerCalls != 0 {
+		t.Fatalf("expected 1 cleaned on host with project token (no slot gitops/docker), got cleaned=%d gitopsCalls=%d seenTok=%v dockerCalls=%d", cleaned, fakeGit.calls, seenTokenEnv, seenDockerCalls)
+	}
+	if _, err := os.Stat(archiveDir); !os.IsNotExist(err) {
+		t.Fatalf("expected archive directory to be removed after verified delivery")
+	}
+}
+
+func TestRescueSkipsGatewayContainerWithoutNegatedLabelFilter(t *testing.T) {
+	ctx := context.Background()
+	stateDir := t.TempDir()
+	var execTargets []string
+
+	mgr := rescue.New(rescue.Config{
+		StateDir: stateDir,
+		Runner: func(_ context.Context, _ string, _ []string, _ []byte, name string, args ...string) (string, string, error) {
+			for _, a := range args {
+				if strings.Contains(a, "label!") {
+					t.Fatalf("negated label filter %q is unsupported in Docker Engine 29", a)
+				}
+			}
+			if name == "docker" && len(args) > 0 && args[0] == "ps" {
+				return "gw-rescue\tgateway\nctr-slot-rescue\t\n", "", nil
+			}
+			if name == "docker" && len(args) > 0 && args[0] == "exec" {
+				for i := 1; i < len(args); i++ {
+					if args[i] == "sh" && i > 1 {
+						execTargets = append(execTargets, args[i-1])
+						break
+					}
+				}
+				return "", "", nil
+			}
+			return "", "", nil
+		},
+	})
+
+	meta, err := mgr.ArchiveSlot(ctx, &contracts.LeaseRecord{
+		SlotID:       "slot-gw-test",
+		ProjectKey:   "k1",
+		ProjectLabel: "app",
+		MainRepoName: "app",
+		Repos:        []contracts.RepoStatus{{Name: "app", Path: "/workspaces/app", Mode: contracts.RepoModeRW}},
+	})
+	if err != nil {
+		t.Fatalf("ArchiveSlot failed: %v", err)
+	}
+	if meta.ArchiveID == "" || len(execTargets) == 0 {
+		t.Fatalf("expected archive and exec targets, got meta=%+v targets=%v", meta, execTargets)
+	}
+	for _, tgt := range execTargets {
+		if tgt != "ctr-slot-rescue" {
+			t.Fatalf("expected all exec targets to be ctr-slot-rescue (not gateway), got %v", execTargets)
+		}
+	}
+}
