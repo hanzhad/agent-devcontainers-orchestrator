@@ -4,6 +4,7 @@
 
 `agent-devcontainers-orchestrator` is a self-hosted container pool orchestrator and security sandbox for parallel AI-agent development.
 You run one `devcontainer-orchestrator` container on your laptop, WSL host, or VPS to isolate concurrent coding tasks.
+Read [docs/HOW_TO_USE.md](docs/HOW_TO_USE.md) for deployment, topology setup, auth modes, resource sizing, and day-to-day usage.
 
 ## Why the Dev Containers Standard
 
@@ -54,6 +55,7 @@ Configure your MCP client to spawn `agent-mcp` over `stdio`:
 
 Use `--ro` for read-only inspection or `--holder-prefix <name>` to restrict slot ownership per client.
 
-## Architecture and Contracts
+## Documentation and Contracts
 
+See [docs/HOW_TO_USE.md](docs/HOW_TO_USE.md) for step-by-step setup, `.gitignore` sync modes, auth, pool sizing, and MCP usage.
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for module boundaries, concurrency design, security invariants, and the `v1` JSON API.
