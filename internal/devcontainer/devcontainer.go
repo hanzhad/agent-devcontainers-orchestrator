@@ -405,11 +405,64 @@ func (r *Runner) ListLabeledSlots(ctx context.Context) ([]string, error) {
 	return slots, nil
 }
 
+// StopSlotContainers stops all running containers labeled with agent-devcontainer.slot=<slotID>.
+func (r *Runner) StopSlotContainers(ctx context.Context, slotID string) error {
+	if strings.TrimSpace(slotID) == "" {
+		return contracts.NewError(contracts.ErrInvalidArgument, "slotID is required")
+	}
+	_, psOut, stderr, err := r.cfg.Runner.Run(ctx, "", nil, r.cfg.DockerBin,
+		"ps", "-q", "--filter", "label="+slotLabelKey+"="+slotID)
+	if err != nil {
+		return wrapRunnerErr("docker ps", stderr, err)
+	}
+	ids := splitNonEmptyLines(psOut)
+	if len(ids) == 0 {
+		return nil
+	}
+	stopArgs := append([]string{"stop"}, ids...)
+	_, _, stopStderr, stopErr := r.cfg.Runner.Run(ctx, "", nil, r.cfg.DockerBin, stopArgs...)
+	if stopErr != nil && !isNotFound(stopStderr) {
+		return wrapRunnerErr("docker stop", stopStderr, stopErr)
+	}
+	return nil
+}
+
+// StartSlotContainers starts all non-gateway containers labeled with agent-devcontainer.slot=<slotID>.
+func (r *Runner) StartSlotContainers(ctx context.Context, slotID string) error {
+	if strings.TrimSpace(slotID) == "" {
+		return contracts.NewError(contracts.ErrInvalidArgument, "slotID is required")
+	}
+	_, psOut, stderr, err := r.cfg.Runner.Run(ctx, "", nil, r.cfg.DockerBin,
+		"ps", "-a", "--filter", "label="+slotLabelKey+"="+slotID,
+		"--format", `{{.ID}}|{{.Label "agent-devcontainer.role"}}`)
+	if err != nil {
+		return wrapRunnerErr("docker ps", stderr, err)
+	}
+	var ids []string
+	for _, line := range splitNonEmptyLines(psOut) {
+		id, role, hasSep := strings.Cut(line, "|")
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if hasSep && strings.EqualFold(strings.TrimSpace(role), "gateway") {
+			continue
+		}
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	startArgs := append([]string{"start"}, ids...)
+	_, _, startStderr, startErr := r.cfg.Runner.Run(ctx, "", nil, r.cfg.DockerBin, startArgs...)
+	if startErr != nil {
+		return wrapRunnerErr("docker start", startStderr, startErr)
+	}
+	return nil
+}
+
 func (r *Runner) removeLabeledContainers(ctx context.Context, slotID string) error {
 	args := []string{"ps", "-aq", "--filter", "label=" + slotLabelKey + "=" + slotID}
-	if instID := r.currentInstanceID(); instID != "" {
-		args = append(args, "--filter", "label="+contracts.InstanceLabelKey+"="+instID)
-	}
 	_, psOut, stderr, err := r.cfg.Runner.Run(ctx, "", nil, r.cfg.DockerBin, args...)
 	if err != nil {
 		return wrapRunnerErr("docker ps", stderr, err)

@@ -199,6 +199,7 @@ type fakeInspector struct {
 	labeledNets  []string
 	removedCtrs  []string
 	removedNets  []string
+	removedVols  []string
 	ensuredVols  []ensuredVolumeCall
 	ensureVolFn  func(volumeName string) error
 }
@@ -245,7 +246,12 @@ func (i *fakeInspector) EnsureVolume(_ context.Context, volumeName string, label
 	i.ensuredVols = append(i.ensuredVols, ensuredVolumeCall{name: volumeName, labels: cp})
 	return nil
 }
-func (i *fakeInspector) RemoveVolume(context.Context, string) error { return nil }
+func (i *fakeInspector) RemoveVolume(_ context.Context, volumeName string) error {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	i.removedVols = append(i.removedVols, volumeName)
+	return nil
+}
 
 func setupTestProject(t *testing.T, projectsRoot, stateDir string) string {
 	t.Helper()
@@ -1112,14 +1118,34 @@ func TestAcquireEnsuresWorkspaceAndDataVolumesBeforeUp(t *testing.T) {
 	if ensured[0].name != "ado-ws-slot-vol1" || ensured[0].labels["agent-devcontainer.slot"] != "slot-vol1" || ensured[0].labels["agent-devcontainer.role"] != "workspace" {
 		t.Fatalf("unexpected workspace EnsureVolume call: %+v", ensured[0])
 	}
-	if ensured[1].name != "pg-data" || ensured[1].labels["agent-devcontainer.slot"] != "slot-vol1" || ensured[1].labels["agent-devcontainer.role"] != "data" {
+	if ensured[1].name != "ado-data-slot-vol1-pg-data" || ensured[1].labels["agent-devcontainer.slot"] != "slot-vol1" || ensured[1].labels["agent-devcontainer.role"] != "data" {
 		t.Fatalf("unexpected first dataVolume EnsureVolume call: %+v", ensured[1])
 	}
-	if ensured[2].name != "redis-data" || ensured[2].labels["agent-devcontainer.slot"] != "slot-vol1" || ensured[2].labels["agent-devcontainer.role"] != "data" {
+	if ensured[2].name != "ado-data-slot-vol1-redis-data" || ensured[2].labels["agent-devcontainer.slot"] != "slot-vol1" || ensured[2].labels["agent-devcontainer.role"] != "data" {
 		t.Fatalf("unexpected second dataVolume EnsureVolume call: %+v", ensured[2])
 	}
 	if len(dc.upWS) != 1 || len(events) != 3 {
 		t.Fatalf("expected EnsureVolume calls before Up, events=%v upWS=%v", events, dc.upWS)
+	}
+
+	// Parallel slot with --fresh-db removes and creates its own slot-scoped data volumes without touching slot-vol1.
+	if _, err := mgr.Acquire(ctx, contracts.AcquireRequest{
+		Project: projRoot,
+		Holder:  "vol-holder-2",
+		SlotID:  "slot-vol2",
+		FreshDB: true,
+	}); err != nil {
+		t.Fatalf("Acquire slot-vol2 with FreshDB failed: %v", err)
+	}
+	insp.mu.Lock()
+	removedVols := append([]string(nil), insp.removedVols...)
+	ensured2 := append([]ensuredVolumeCall(nil), insp.ensuredVols...)
+	insp.mu.Unlock()
+	if len(removedVols) != 2 || removedVols[0] != "ado-data-slot-vol2-pg-data" || removedVols[1] != "ado-data-slot-vol2-redis-data" {
+		t.Fatalf("expected --fresh-db to remove slot-vol2 scoped data volumes, got %v", removedVols)
+	}
+	if len(ensured2) != 6 || ensured2[4].name != "ado-data-slot-vol2-pg-data" || ensured2[5].name != "ado-data-slot-vol2-redis-data" {
+		t.Fatalf("expected slot-vol2 scoped EnsureVolume calls, got %+v", ensured2)
 	}
 
 	// EnsureVolume failure aborts Acquire cleanly without calling Up.
@@ -1335,11 +1361,13 @@ func (g *lifecycleGateway) ResumeGateway(_ context.Context, slotID string, allow
 
 type lifecycleInspector struct {
 	fakeInspector
-	rec            *orderedLifecycleRecorder
-	stoppedCtrs    []string
-	stoppedSlots   []string
-	startedCtrs    []string
-	startErrByCtr  map[string]error
+	rec               *orderedLifecycleRecorder
+	stoppedCtrs       []string
+	stoppedSlots      []string
+	startedSlots      []string
+	startedCtrs       []string
+	startErrByCtr     map[string]error
+	sidecarRunning    map[string]bool
 }
 
 func (i *lifecycleInspector) StopContainer(_ context.Context, id string) error {
@@ -1372,9 +1400,25 @@ func (i *lifecycleInspector) StartContainer(_ context.Context, id string) error 
 func (i *lifecycleInspector) StopSlotContainers(_ context.Context, slotID string) error {
 	i.mu.Lock()
 	i.stoppedSlots = append(i.stoppedSlots, slotID)
+	for k := range i.sidecarRunning {
+		i.sidecarRunning[k] = false
+	}
 	i.mu.Unlock()
 	if i.rec != nil {
 		i.rec.record("slot.stop:" + slotID)
+	}
+	return nil
+}
+
+func (i *lifecycleInspector) StartSlotContainers(_ context.Context, slotID string) error {
+	i.mu.Lock()
+	i.startedSlots = append(i.startedSlots, slotID)
+	for k := range i.sidecarRunning {
+		i.sidecarRunning[k] = true
+	}
+	i.mu.Unlock()
+	if i.rec != nil {
+		i.rec.record("slot.start:" + slotID)
 	}
 	return nil
 }
@@ -1435,8 +1479,79 @@ func TestParkStopsDevcontainerAndGatewayAndResumeStartsGatewayFirst(t *testing.T
 	rec.mu.Lock()
 	events := append([]string(nil), rec.events...)
 	rec.mu.Unlock()
-	if len(events) < 2 || events[0] != "gateway.resume:slot-pk" || events[1] != "ctr.start:ctr-slot-pk" {
-		t.Fatalf("expected gateway.resume strictly before ctr.start, got %v", events)
+	if len(events) < 3 || events[0] != "gateway.resume:slot-pk" || events[1] != "slot.start:slot-pk" || events[2] != "ctr.start:ctr-slot-pk" {
+		t.Fatalf("expected gateway.resume -> slot.start -> ctr.start, got %v", events)
+	}
+}
+
+func TestComposeSidecarsStopOnParkAndRestartOnResume(t *testing.T) {
+	ctx := context.Background()
+	stateDir := t.TempDir()
+	projRoot := setupTestProject(t, t.TempDir(), stateDir)
+
+	rec := &orderedLifecycleRecorder{}
+	gw := &lifecycleGateway{rec: rec}
+	dc := &fakeDevcontainer{}
+	insp := &lifecycleInspector{
+		fakeInspector:  fakeInspector{existingCtrs: map[string]bool{"ctr-slot-comp": true}},
+		rec:            rec,
+		sidecarRunning: map[string]bool{"slot-comp-db-1": true},
+	}
+
+	mgr := lease.New(lease.Dependencies{
+		StateDir:      stateDir,
+		ProjectMgr:    project.NewManager(filepath.Dir(projRoot), stateDir),
+		Gateway:       gw,
+		Devcontainer:  dc,
+		Auth:          auth.New(auth.Config{StateDir: stateDir, DockerExec: func(context.Context, []byte, string, ...string) (string, string, error) { return "", "", nil }}),
+		DockerInspect: insp,
+	})
+
+	if _, err := mgr.Acquire(ctx, contracts.AcquireRequest{
+		Project: projRoot,
+		Holder:  "h1",
+		SlotID:  "slot-comp",
+	}); err != nil {
+		t.Fatalf("Acquire failed: %v", err)
+	}
+
+	// Park must stop primary, sidecars (db), and gateway.
+	if _, err := mgr.Park(ctx, contracts.ParkRequest{SlotID: "slot-comp", Holder: "h1", Reason: "pause-compose"}); err != nil {
+		t.Fatalf("Park failed: %v", err)
+	}
+	if insp.sidecarRunning["slot-comp-db-1"] {
+		t.Fatal("expected Compose sidecar slot-comp-db-1 to be stopped on Park")
+	}
+	if insp.existingCtrs["ctr-slot-comp"] {
+		t.Fatal("expected primary container ctr-slot-comp to be stopped on Park")
+	}
+	if len(gw.paused) != 1 || gw.paused[0] != "slot-comp" {
+		t.Fatalf("expected gateway paused on Park, got %v", gw.paused)
+	}
+
+	// Resume must start gateway, restart sidecars (db), and restart primary container.
+	rec.mu.Lock()
+	rec.events = nil
+	rec.mu.Unlock()
+
+	resumed, err := mgr.Resume(ctx, contracts.ResumeRequest{Target: "slot-comp", Holder: "h1"})
+	if err != nil {
+		t.Fatalf("Resume failed: %v", err)
+	}
+	if !resumed.Reused || resumed.State != contracts.SlotStateActive {
+		t.Fatalf("expected reused active slot after Compose resume, got %+v", resumed)
+	}
+	if !insp.sidecarRunning["slot-comp-db-1"] {
+		t.Fatal("expected Compose sidecar slot-comp-db-1 to be running after Resume")
+	}
+	if !insp.existingCtrs["ctr-slot-comp"] {
+		t.Fatal("expected primary container ctr-slot-comp to be running after Resume")
+	}
+	rec.mu.Lock()
+	events := append([]string(nil), rec.events...)
+	rec.mu.Unlock()
+	if len(events) < 3 || events[0] != "gateway.resume:slot-comp" || events[1] != "slot.start:slot-comp" || events[2] != "ctr.start:ctr-slot-comp" {
+		t.Fatalf("expected gateway.resume -> slot.start -> ctr.start, got %v", events)
 	}
 }
 

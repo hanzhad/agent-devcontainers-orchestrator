@@ -56,6 +56,7 @@ type containerLifecycleInspector interface {
 	StopContainer(ctx context.Context, containerID string) error
 	StartContainer(ctx context.Context, containerID string) error
 	StopSlotContainers(ctx context.Context, slotID string) error
+	StartSlotContainers(ctx context.Context, slotID string) error
 }
 
 type gatewayPauserResumer interface {
@@ -487,8 +488,10 @@ func (m *Manager) Acquire(ctx context.Context, req contracts.AcquireRequest) (*c
 
 	// Reset dataVolumes only when --fresh-db is requested.
 	if req.FreshDB && len(dataVolumes) != 0 && m.deps.DockerInspect != nil {
-		for _, vol := range dataVolumes {
-			_ = m.deps.DockerInspect.RemoveVolume(ctx, vol)
+		for _, dv := range dataVolumes {
+			if volName := config.SlotDataVolumeName(slotID, dv); volName != "" {
+				_ = m.deps.DockerInspect.RemoveVolume(ctx, volName)
+			}
 		}
 	}
 
@@ -506,7 +509,7 @@ func (m *Manager) Acquire(ctx context.Context, req contracts.AcquireRequest) (*c
 			}
 		}
 		for _, dv := range dataVolumes {
-			if dv != "" {
+			if volName := config.SlotDataVolumeName(slotID, dv); volName != "" {
 				volLabels := map[string]string{
 					"agent-devcontainer.slot": slotID,
 					"agent-devcontainer.role": "data",
@@ -514,7 +517,7 @@ func (m *Manager) Acquire(ctx context.Context, req contracts.AcquireRequest) (*c
 				if m.instanceID != "" {
 					volLabels[contracts.InstanceLabelKey] = m.instanceID
 				}
-				if err := m.deps.DockerInspect.EnsureVolume(ctx, dv, volLabels); err != nil {
+				if err := m.deps.DockerInspect.EnsureVolume(ctx, volName, volLabels); err != nil {
 					return abortCreating(err)
 				}
 			}
@@ -2110,10 +2113,21 @@ func (m *Manager) ensureSlotRunning(ctx context.Context, snap *contracts.LeaseRe
 		}
 	}
 
-	// 2. Verify the slot's devcontainer actually exists and is running; restart or recreate if not.
+	// 2. Start all stopped non-gateway slot containers (including Compose sidecars like db)
+	// before verifying/starting the primary devcontainer.
+	sidecarStartFailed := false
+	if !gwRecreated {
+		if lc, ok := m.deps.DockerInspect.(containerLifecycleInspector); ok {
+			if err := lc.StartSlotContainers(ctx, snap.SlotID); err != nil {
+				sidecarStartFailed = true
+			}
+		}
+	}
+
+	// 3. Verify the slot's devcontainer actually exists and is running; restart or recreate if not.
 	running := false
 	inspectedOK := false
-	if !gwRecreated && snap.PrimaryContainerID != "" && m.deps.DockerInspect != nil {
+	if !gwRecreated && !sidecarStartFailed && snap.PrimaryContainerID != "" && m.deps.DockerInspect != nil {
 		ex, exErr := m.deps.DockerInspect.ContainerExists(ctx, snap.PrimaryContainerID)
 		if exErr == nil {
 			inspectedOK = true
@@ -2124,7 +2138,7 @@ func (m *Manager) ensureSlotRunning(ctx context.Context, snap *contracts.LeaseRe
 		return false, nil
 	}
 
-	if !gwRecreated && snap.PrimaryContainerID != "" {
+	if !gwRecreated && !sidecarStartFailed && snap.PrimaryContainerID != "" {
 		if lc, ok := m.deps.DockerInspect.(containerLifecycleInspector); ok {
 			if startErr := lc.StartContainer(ctx, snap.PrimaryContainerID); startErr == nil {
 				if ex, exErr := m.deps.DockerInspect.ContainerExists(ctx, snap.PrimaryContainerID); exErr == nil && ex {
@@ -2134,7 +2148,7 @@ func (m *Manager) ensureSlotRunning(ctx context.Context, snap *contracts.LeaseRe
 		}
 	}
 
-	if m.deps.Devcontainer != nil && (inspectedOK || gwRecreated || snap.State == contracts.SlotStateParked || snap.PrimaryContainerID == "") {
+	if m.deps.Devcontainer != nil && (inspectedOK || gwRecreated || sidecarStartFailed || snap.State == contracts.SlotStateParked || snap.PrimaryContainerID == "") {
 		newCID, err := m.recreateSlotDevcontainer(ctx, snap)
 		if err != nil {
 			return false, err
@@ -2241,6 +2255,13 @@ func (m *Manager) cleanupSlotResources(ctx context.Context, rec *contracts.Lease
 		}
 		if removeWorkspace && rec.WorkspaceVolume != "" {
 			_ = m.deps.DockerInspect.RemoveVolume(ctx, rec.WorkspaceVolume)
+		}
+		if removeWorkspace {
+			for _, dv := range rec.DataVolumes {
+				if volName := config.SlotDataVolumeName(rec.SlotID, dv); volName != "" {
+					_ = m.deps.DockerInspect.RemoveVolume(ctx, volName)
+				}
+			}
 		}
 	}
 	if m.deps.StateDir != "" {
@@ -2569,10 +2590,9 @@ func (d *dockerCLIInspector) StopSlotContainers(ctx context.Context, slotID stri
 		}
 		return err
 	}
+	// Do not require ado.instance here: Compose sidecars carry agent-devcontainer.slot=<slotID>
+	// without ado.instance, and slotID is already owned by this orchestrator instance.
 	args := []string{"ps", "-q", "--filter", "label=agent-devcontainer.slot=" + slotID}
-	if d.instanceID != "" {
-		args = append(args, "--filter", "label="+contracts.InstanceLabelKey+"="+d.instanceID)
-	}
 	cOut, err := exec.CommandContext(ctx, "docker", args...).Output()
 	if err != nil {
 		return nil
@@ -2585,6 +2605,52 @@ func (d *dockerCLIInspector) StopSlotContainers(ctx context.Context, slotID stri
 	out, err := exec.CommandContext(ctx, "docker", stopArgs...).CombinedOutput()
 	if err != nil && !isDockerNotFoundOutput(string(out)) {
 		return contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("stop containers for slot %q (%s)", slotID, strings.TrimSpace(string(out))), err)
+	}
+	return nil
+}
+
+func (d *dockerCLIInspector) StartSlotContainers(ctx context.Context, slotID string) error {
+	if strings.TrimSpace(slotID) == "" {
+		return nil
+	}
+	if _, err := exec.LookPath("docker"); err != nil {
+		if errors.Is(err, exec.ErrNotFound) {
+			return nil
+		}
+		return err
+	}
+	args := []string{
+		"ps", "-a",
+		"--filter", "label=agent-devcontainer.slot=" + slotID,
+		"--format", `{{.ID}}|{{.Label "agent-devcontainer.role"}}`,
+	}
+	cOut, err := exec.CommandContext(ctx, "docker", args...).Output()
+	if err != nil {
+		return nil
+	}
+	var ids []string
+	for _, line := range strings.Split(string(cOut), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		id, role, hasSep := strings.Cut(line, "|")
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if hasSep && strings.EqualFold(strings.TrimSpace(role), "gateway") {
+			continue
+		}
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	startArgs := append([]string{"start"}, ids...)
+	out, err := exec.CommandContext(ctx, "docker", startArgs...).CombinedOutput()
+	if err != nil {
+		return contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("start containers for slot %q (%s)", slotID, strings.TrimSpace(string(out))), err)
 	}
 	return nil
 }

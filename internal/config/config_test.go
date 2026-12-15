@@ -198,6 +198,14 @@ func TestDiscoverAndDeepMergeNormalizesPaths(t *testing.T) {
 	if !ok || len(dbNets) != 1 || dbNets[0] != "slot_internal" {
 		t.Fatalf("expected non-primary service db networks [slot_internal], got %#v", svcs["db"].(map[string]any)["networks"])
 	}
+	ovVols, ok := ovDoc["volumes"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected override compose volumes map, got %#v", ovDoc["volumes"])
+	}
+	pgVol, ok := ovVols["pg-data"].(map[string]any)
+	if !ok || pgVol["external"] != true || pgVol["name"] != "ado-data-slot-1-pg-data" {
+		t.Fatalf("expected slot-scoped external data volume pg-data -> ado-data-slot-1-pg-data, got %#v", ovVols["pg-data"])
+	}
 
 	// Verify generated devcontainer.json references sanitized compose files + override.
 	dcBytes, err := os.ReadFile(plan.DevcontainerJSONPath)

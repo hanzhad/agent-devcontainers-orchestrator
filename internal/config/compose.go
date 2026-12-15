@@ -272,7 +272,10 @@ func buildEngineOverrideCompose(serviceNames map[string]struct{}, primaryService
 	}
 	for _, dv := range opts.DataVolumes {
 		if dv != "" {
-			vols[dv] = map[string]any{"external": true}
+			vols[dv] = map[string]any{
+				"external": true,
+				"name":     SlotDataVolumeName(opts.SlotID, dv),
+			}
 		}
 	}
 	if len(vols) > 0 {
@@ -280,6 +283,33 @@ func buildEngineOverrideCompose(serviceNames map[string]struct{}, primaryService
 	}
 
 	return yaml.Marshal(doc)
+}
+
+// SlotDataVolumeName returns the slot-scoped Docker volume name for a dataVolumes entry.
+func SlotDataVolumeName(slotID, dv string) string {
+	s := sanitizeDockerVolumePart(slotID)
+	d := sanitizeDockerVolumePart(dv)
+	if s == "" || d == "" {
+		return ""
+	}
+	return "ado-data-" + s + "-" + d
+}
+
+func sanitizeDockerVolumePart(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(trimmed))
+	for _, r := range trimmed {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	return strings.Trim(b.String(), "._-")
 }
 
 func injectProxyEnvInJSON(outConfig map[string]any, proxyURL string) {

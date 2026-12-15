@@ -389,7 +389,7 @@ func TestInstanceIDLabelPropagation(t *testing.T) {
 	calls := append([]recordedCall(nil), runner.calls...)
 	runner.mu.Unlock()
 
-	var sawUpLabel, sawListFilter, sawDownPsFilter bool
+	var sawUpLabel, sawListFilter bool
 	for _, c := range calls {
 		cmd := strings.Join(c.args, " ")
 		if strings.HasPrefix(cmd, "up ") && strings.Contains(cmd, "--id-label ado.instance=inst-iso-1") {
@@ -398,11 +398,53 @@ func TestInstanceIDLabelPropagation(t *testing.T) {
 		if strings.HasPrefix(cmd, "ps -a ") && strings.Contains(cmd, "--filter label=ado.instance=inst-iso-1") {
 			sawListFilter = true
 		}
-		if strings.HasPrefix(cmd, "ps -aq ") && strings.Contains(cmd, "--filter label=ado.instance=inst-iso-1") {
-			sawDownPsFilter = true
+	}
+	if !sawUpLabel || !sawListFilter {
+		t.Fatalf("expected ado.instance label propagation: up=%v list=%v", sawUpLabel, sawListFilter)
+	}
+}
+
+func TestStopAndStartSlotContainersIncludesComposeSidecars(t *testing.T) {
+	runner := &mockRunner{
+		hook: func(cwd string, env map[string]string, name string, args []string) (int, string, string, error) {
+			joined := strings.Join(args, " ")
+			switch {
+			case strings.HasPrefix(joined, "ps -q --filter label=agent-devcontainer.slot=slot-comp"):
+				return 0, "ctr-app\nctr-db\nctr-gw\n", "", nil
+			case strings.HasPrefix(joined, "ps -a --filter label=agent-devcontainer.slot=slot-comp"):
+				return 0, "ctr-gw|gateway\nctr-db|\nctr-app|\n", "", nil
+			default:
+				return 0, "", "", nil
+			}
+		},
+	}
+
+	r := New(Config{InstanceID: "inst-1", Runner: runner})
+	ctx := context.Background()
+
+	if err := r.StopSlotContainers(ctx, "slot-comp"); err != nil {
+		t.Fatalf("StopSlotContainers failed: %v", err)
+	}
+	if err := r.StartSlotContainers(ctx, "slot-comp"); err != nil {
+		t.Fatalf("StartSlotContainers failed: %v", err)
+	}
+
+	runner.mu.Lock()
+	calls := append([]recordedCall(nil), runner.calls...)
+	runner.mu.Unlock()
+
+	var sawStopAll, sawStartNonGW bool
+	for _, c := range calls {
+		cmd := strings.Join(c.args, " ")
+		if cmd == "stop ctr-app ctr-db ctr-gw" {
+			sawStopAll = true
+		}
+		if cmd == "start ctr-db ctr-app" {
+			sawStartNonGW = true
 		}
 	}
-	if !sawUpLabel || !sawListFilter || !sawDownPsFilter {
-		t.Fatalf("expected ado.instance label propagation: up=%v list=%v down=%v", sawUpLabel, sawListFilter, sawDownPsFilter)
+	if !sawStopAll || !sawStartNonGW {
+		t.Fatalf("expected stop all and start non-gateway sidecars+app: stopAll=%v startNonGW=%v calls=%+v",
+			sawStopAll, sawStartNonGW, calls)
 	}
 }
