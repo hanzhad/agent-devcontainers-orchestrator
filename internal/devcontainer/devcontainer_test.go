@@ -121,6 +121,9 @@ func TestReadConfigurationBuildUpExecDown(t *testing.T) {
 	if !strings.Contains(strings.Join(upArgs, " "), "--id-label agent-devcontainer.primary=slot-1") {
 		t.Fatalf("Up must pass --id-label agent-devcontainer.primary=slot-1, got %v", upArgs)
 	}
+	if !strings.Contains(strings.Join(upArgs, " "), "--update-remote-user-uid-default off") {
+		t.Fatalf("Up must pass --update-remote-user-uid-default off, got %v", upArgs)
+	}
 	if !strings.Contains(strings.Join(execArgs, " "), "--id-label agent-devcontainer.primary=slot-1") {
 		t.Fatalf("Exec must pass --id-label agent-devcontainer.primary=slot-1, got %v", execArgs)
 	}
@@ -447,4 +450,65 @@ func TestStopAndStartSlotContainersIncludesComposeSidecars(t *testing.T) {
 		t.Fatalf("expected stop all and start non-gateway sidecars+app: stopAll=%v startNonGW=%v calls=%+v",
 			sawStopAll, sawStartNonGW, calls)
 	}
+}
+
+func TestSanitizeCLIErrorMessagePreservesDockerBuildAndRunDetails(t *testing.T) {
+	t.Run("docker build failure preserves preceding build errors without stack trace", func(t *testing.T) {
+		longCmd := "Error: Command failed: docker build -f /tmp/devcontainercli/container-features/Dockerfile-with-features -t vsc-slot-1234567890-abcdef1234567890 --build-arg FOO=bar --build-arg BAZ=qux --label devcontainer.metadata=very-long-metadata-payload-that-exceeds-240-characters-by-a-wide-margin /workspaces/project"
+		stderr := strings.Join([]string{
+			"[2026-12-15T22:10:00.000Z] @devcontainers/cli 0.92.0. Node.js v24.1.0. linux 6.6.0 x64.",
+			"[2026-12-15T22:10:01.000Z] Start: Run: docker buildx build --load -f /tmp/Dockerfile /ws",
+			"#0 building with \"default\" instance using docker driver",
+			"#4 [2/4] RUN apt-get update && apt-get install -y nonexistent-pkg",
+			"#4 1.234 E: Unable to locate package nonexistent-pkg",
+			"------",
+			"ERROR: failed to solve: process \"/bin/sh -c apt-get update && apt-get install -y nonexistent-pkg\" did not complete successfully: exit code: 100",
+			"[2026-12-15T22:10:05.000Z] " + longCmd,
+			"    at xY (/usr/local/lib/node_modules/@devcontainers/cli/dist/spec-node/devContainersSpecCLI.js:123:456)",
+			"Node.js v24.1.0",
+		}, "\n")
+
+		err := wrapRunnerErr("devcontainer up", stderr, fmt.Errorf("exit status 1"))
+		msg := err.Error()
+		if !strings.Contains(msg, "E: Unable to locate package nonexistent-pkg") {
+			t.Fatalf("expected underlying apt error in message, got: %q", msg)
+		}
+		if !strings.Contains(msg, "ERROR: failed to solve:") {
+			t.Fatalf("expected buildx solve error in message, got: %q", msg)
+		}
+		if !strings.Contains(msg, "Error: Command failed: docker build") {
+			t.Fatalf("expected command failed header in message, got: %q", msg)
+		}
+		if strings.Contains(msg, "devContainersSpecCLI.js") || strings.Contains(msg, "@devcontainers/cli 0.92.0") || strings.Contains(msg, "Node.js v24.1.0") {
+			t.Fatalf("expected stack trace and banner noise to be stripped, got: %q", msg)
+		}
+		if strings.Contains(msg, "\n") {
+			t.Fatalf("expected single-line sanitized message, got: %q", msg)
+		}
+		sanitized := sanitizeCLIErrorMessage("", stderr)
+		if len(sanitized) > maxCLIErrorLen {
+			t.Fatalf("expected sanitized length <= %d, got %d", maxCLIErrorLen, len(sanitized))
+		}
+	})
+
+	t.Run("docker run failure preserves daemon error and redacts tokens", func(t *testing.T) {
+		stderr := strings.Join([]string{
+			"[2026-12-15T22:15:00.000Z] @devcontainers/cli 0.92.0. Node.js v24.1.0.",
+			"docker: Error response from daemon: invalid mount config for type \"bind\": bind source path does not exist: /missing/path (token ghp_SecretToken1234567890).",
+			"See 'docker run --help'.",
+			"Error: Command failed: docker run --sig-proxy=false --mount type=bind,source=/missing/path,target=/ws image:latest",
+			"    at run (/usr/local/lib/node_modules/@devcontainers/cli/dist/spec-node/devContainersSpecCLI.js:99:12)",
+		}, "\n")
+
+		msg := sanitizeCLIErrorMessage("", stderr)
+		if !strings.Contains(msg, "invalid mount config for type \"bind\"") {
+			t.Fatalf("expected docker run daemon error in message, got: %q", msg)
+		}
+		if strings.Contains(msg, "ghp_SecretToken1234567890") {
+			t.Fatalf("expected token to be redacted, got: %q", msg)
+		}
+		if !strings.Contains(msg, "[REDACTED]") {
+			t.Fatalf("expected [REDACTED] placeholder in message, got: %q", msg)
+		}
+	})
 }

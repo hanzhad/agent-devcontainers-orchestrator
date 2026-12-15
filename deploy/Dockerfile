@@ -28,6 +28,7 @@ RUN apt-get update \
       > /etc/apt/sources.list.d/docker.list \
  && apt-get update \
  && apt-get install -y --no-install-recommends \
+      docker-buildx-plugin \
       docker-ce-cli \
       docker-compose-plugin \
  && rm -rf /var/lib/apt/lists/*
@@ -45,7 +46,8 @@ RUN mkdir -p /projects /state /run/devcontainer-orchestrator \
 
 ENV PROJECTS_ROOT=/projects \
     STATE_DIR=/state \
-    DEVCONTAINER_ORCHESTRATOR_SOCKET=/run/devcontainer-orchestrator/orchestrator.sock
+    DEVCONTAINER_ORCHESTRATOR_SOCKET=/run/devcontainer-orchestrator/orchestrator.sock \
+    DOCKER_BUILDKIT=1
 
 ENTRYPOINT ["/usr/local/bin/devcontainer-orchestrator"]
 CMD ["daemon"]

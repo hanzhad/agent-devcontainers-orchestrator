@@ -159,6 +159,7 @@ func (r *Runner) Up(ctx context.Context, slotID string, workspaceFolder string, 
 	if instID := r.currentInstanceID(); instID != "" {
 		args = append(args, "--id-label", contracts.InstanceLabelKey+"="+instID)
 	}
+	args = append(args, "--update-remote-user-uid-default", "off")
 
 	_, stdout, stderr, err := r.cfg.Runner.Run(ctx, "", nil, r.cfg.DevcontainerBin, args...)
 	if err != nil {
@@ -808,10 +809,18 @@ func isNotFound(stderr string) bool {
 		strings.Contains(lo, "not found")
 }
 
+const (
+	maxCLIErrorLen        = 1200
+	maxCLICmdFailedHeader = 200
+)
+
 var (
-	nodeStackFrameRe = regexp.MustCompile(`^\s*at\s+`)
-	nodeVersionRe    = regexp.MustCompile(`^Node\.js\s+v\d+`)
-	dcBannerLineRe   = regexp.MustCompile(`^\[[^\]]+\]\s*@devcontainers/cli\b`)
+	nodeStackFrameRe    = regexp.MustCompile(`^\s*at\s+`)
+	nodeVersionRe       = regexp.MustCompile(`^Node\.js\s+v\d+`)
+	dcBannerLineRe      = regexp.MustCompile(`^\[[^\]]+\]\s*@devcontainers/cli\b`)
+	dcTimestampPrefixRe = regexp.MustCompile(`^\[[0-9T:.\-Z]+\]\s*`)
+	dcProgressLineRe    = regexp.MustCompile(`^(?:Start:|Stop\s*\()`)
+	cliSecretPatternRe  = regexp.MustCompile(`(gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|(?i:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,})`)
 )
 
 func isDevcontainerCLIFailure(stdout, stderr string) bool {
@@ -866,6 +875,8 @@ func sanitizeCLIErrorMessage(stdout, stderr string) string {
 	if combined == "" {
 		return ""
 	}
+
+	var jsonErrMsg string
 	if jsonStr := extractJSONObject(combined); jsonStr != "" {
 		var res struct {
 			Outcome     string `json:"outcome"`
@@ -873,34 +884,137 @@ func sanitizeCLIErrorMessage(stdout, stderr string) string {
 			Description string `json:"description"`
 		}
 		if json.Unmarshal([]byte(jsonStr), &res) == nil && strings.EqualFold(res.Outcome, "error") {
-			msg := strings.TrimSpace(res.Message)
-			if msg == "" {
-				msg = strings.TrimSpace(res.Description)
-			}
-			if msg != "" {
-				return collapseSingleLine(msg, 240)
+			jsonErrMsg = strings.TrimSpace(res.Message)
+			if jsonErrMsg == "" {
+				jsonErrMsg = strings.TrimSpace(res.Description)
 			}
 		}
 	}
-	// First pass: look for an explicit Error: / Dev container / Command failed line.
-	var firstMeaningful string
+
+	var meaningful []string
 	for _, rawLine := range strings.Split(combined, "\n") {
 		line := strings.TrimSpace(rawLine)
-		if line == "" || nodeStackFrameRe.MatchString(rawLine) || nodeVersionRe.MatchString(line) || dcBannerLineRe.MatchString(line) {
+		if line == "" || dcBannerLineRe.MatchString(line) {
 			continue
 		}
 		if strings.HasPrefix(line, "{") && json.Valid([]byte(line)) {
 			continue
 		}
-		if firstMeaningful == "" {
-			firstMeaningful = line
+		stripped := strings.TrimSpace(dcTimestampPrefixRe.ReplaceAllString(line, ""))
+		if stripped == "" || nodeStackFrameRe.MatchString(rawLine) || nodeStackFrameRe.MatchString(stripped) || nodeVersionRe.MatchString(stripped) || isSeparatorLine(stripped) {
+			continue
 		}
+		meaningful = append(meaningful, redactCLISecrets(stripped))
+	}
+
+	// Pass 1: if "Error: Command failed:" is present, preserve the preceding
+	// docker build / docker run failure lines alongside a capped command header.
+	cmdFailedIdx := -1
+	for i, line := range meaningful {
+		if isCommandFailedLine(line) {
+			cmdFailedIdx = i
+		}
+	}
+	if cmdFailedIdx >= 0 {
+		header := collapseSingleLine(meaningful[cmdFailedIdx], maxCLICmdFailedHeader)
+		preceding := filterPrecedingDetailLines(meaningful[:cmdFailedIdx])
+		detailBudget := maxCLIErrorLen - len(header) - len(" | ")
+		if detail := collectTailLines(preceding, detailBudget); detail != "" {
+			return header + " | " + detail
+		}
+		return collapseSingleLine(meaningful[cmdFailedIdx], 240)
+	}
+
+	if jsonErrMsg != "" {
+		redactedJSON := redactCLISecrets(jsonErrMsg)
+		if isCommandFailedLine(redactedJSON) {
+			header := collapseSingleLine(redactedJSON, maxCLICmdFailedHeader)
+			preceding := filterPrecedingDetailLines(meaningful)
+			detailBudget := maxCLIErrorLen - len(header) - len(" | ")
+			if detail := collectTailLines(preceding, detailBudget); detail != "" {
+				return header + " | " + detail
+			}
+		}
+		return collapseSingleLine(redactedJSON, 240)
+	}
+
+	// Pass 2: look for an explicit Error: / Dev container / container state line.
+	for _, line := range meaningful {
 		lo := strings.ToLower(line)
 		if strings.HasPrefix(lo, "error:") || strings.Contains(lo, "dev container not found") || strings.Contains(lo, "no running container") || strings.Contains(lo, "not running") || strings.Contains(lo, "no such container") {
 			return collapseSingleLine(line, 240)
 		}
 	}
-	return collapseSingleLine(firstMeaningful, 240)
+	if len(meaningful) > 0 {
+		return collapseSingleLine(meaningful[0], 240)
+	}
+	return ""
+}
+
+func isCommandFailedLine(line string) bool {
+	lo := strings.ToLower(strings.TrimSpace(line))
+	return strings.HasPrefix(lo, "error: command failed:") || strings.HasPrefix(lo, "command failed:")
+}
+
+func isSeparatorLine(line string) bool {
+	if len(line) < 3 {
+		return false
+	}
+	for _, r := range line {
+		if r != '-' && r != '=' && r != ' ' {
+			return false
+		}
+	}
+	return true
+}
+
+func filterPrecedingDetailLines(lines []string) []string {
+	out := make([]string, 0, len(lines))
+	for _, line := range lines {
+		if dcProgressLineRe.MatchString(line) {
+			continue
+		}
+		out = append(out, line)
+	}
+	return out
+}
+
+func collectTailLines(lines []string, maxLen int) string {
+	if len(lines) == 0 || maxLen <= 0 {
+		return ""
+	}
+	const sep = " | "
+	var selected []string
+	used := 0
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.Join(strings.Fields(lines[i]), " ")
+		if line == "" {
+			continue
+		}
+		if len(selected) > 0 && selected[len(selected)-1] == line {
+			continue
+		}
+		addLen := len(line)
+		if len(selected) > 0 {
+			addLen += len(sep)
+		}
+		if used+addLen > maxLen {
+			if len(selected) == 0 {
+				selected = append(selected, collapseSingleLine(line, maxLen))
+			}
+			break
+		}
+		selected = append(selected, line)
+		used += addLen
+	}
+	for i, j := 0, len(selected)-1; i < j; i, j = i+1, j-1 {
+		selected[i], selected[j] = selected[j], selected[i]
+	}
+	return strings.Join(selected, sep)
+}
+
+func redactCLISecrets(s string) string {
+	return cliSecretPatternRe.ReplaceAllString(s, "[REDACTED]")
 }
 
 func collapseSingleLine(s string, maxLen int) string {
