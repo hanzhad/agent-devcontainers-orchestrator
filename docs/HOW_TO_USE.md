@@ -7,10 +7,11 @@ Read [README.md](../README.md) for the feature summary and [docs/ARCHITECTURE.md
 
 You can deploy the daemon with two release files and no repository clone.
 The container image is `ghcr.io/hanzhad/agent-devcontainers-orchestrator:latest` (semver tags are also published).
+On Windows + WSL2, run Steps 1–5 (`docker-compose.yml`, `.env`, and `./devcontainer-orchestrator.sh up`) inside WSL2, then run `install-mcp.ps1` (Section 6) in Windows PowerShell.
 
 ### Steps
 
-1. Create a deployment directory on your host or server.
+1. Create a deployment directory on your Linux, macOS, VPS, or WSL2 host.
 2. Download the Compose file:
    ```bash
    curl -fsSLO https://github.com/hanzhad/agent-devcontainers-orchestrator/releases/latest/download/docker-compose.yml
@@ -323,9 +324,10 @@ Use these flags to customize transport, target clients, output format, or cleanu
 Before overwriting an existing config, the installer creates `<file>.bak` and writes UTF-8 without BOM atomically via a temporary file.
 The installer never writes `lease_token`, PATs, or SSH private keys into generated configurations.
 
-### Thin Host Binary Option (Local `.devcontainer/` Scanning)
+### Thin Host Binary Option (Build from Source, Local `.devcontainer/` Scanning)
 
-Run the thin `agent-devcontainers-orchestrator-mcp` binary directly on your host over `stdio` when you want automatic local `.devcontainer/` scanning:
+By default, `install-mcp.sh` and `install-mcp.ps1` invoke `agent-devcontainers-orchestrator-mcp` inside the daemon container (`docker exec -i ...`) with no host binary required.
+Build the thin binary from source (`go build ./cmd/agent-devcontainers-orchestrator-mcp`) and place it on your host `PATH` only when you want automatic scanning of uncommitted local `.devcontainer/` edits:
 
 | Host Environment | Host Thin-Client MCP `stdio` Command |
 | :--- | :--- |
