@@ -58,3 +58,5 @@ jobs:
           files: |
             deploy/docker-compose.yml
             deploy/devcontainer-orchestrator.sh
+            deploy/install-mcp.sh
+            deploy/install-mcp.ps1
