@@ -10,7 +10,7 @@ The control plane never trusts project configurations or slot workloads with hos
 | Package / Entrypoint | Responsibility |
 | :--- | :--- |
 | `cmd/devcontainer-orchestrator` | PID 1 daemon on `/run/devcontainer-orchestrator/orchestrator.sock`, CLI client, and `gateway` sidecar |
-| `cmd/agent-mcp` | JSON-RPC 2.0 MCP `stdio` server (`--ro`, `--rw`, `--holder-prefix`) |
+| `cmd/agent-devcontainers-orchestrator-mcp` | JSON-RPC 2.0 MCP `stdio` server (`--ro`, `--rw`, `--holder-prefix`) |
 | `internal/contracts` | Shared DTOs, `SlotState` enum, error codes, `v1` telemetry structs, and interfaces |
 | `internal/config` | JSONC parser, config discovery, path normalization, deep merge, sanitized Compose writer |
 | `internal/validator` | Pre-CLI static security validator and post-`read-configuration` validator |
@@ -33,7 +33,7 @@ The control plane never trusts project configurations or slot workloads with hos
 ### 2.1 Single-Process Daemon Over Unix Socket
 
 `devcontainer-orchestrator daemon` runs as PID 1 inside the `devcontainer-orchestrator` container and listens on `/run/devcontainer-orchestrator/orchestrator.sock` (mode `0600`).
-Both `devcontainer-orchestrator` CLI commands and `agent-mcp` (`stdio`) send JSON envelopes (`IPCRequest` / `IPCResponse`) over this socket.
+Both `devcontainer-orchestrator` CLI commands and `agent-devcontainers-orchestrator-mcp` (`stdio`) send JSON envelopes (`IPCRequest` / `IPCResponse`) over this socket.
 Centralizing requests in the daemon ensures one shared state for RAM reservations, `--wait` channels, `holder` quotas, and background cleaners.
 
 ### 2.2 Caller Lifeline
@@ -143,7 +143,7 @@ The scheduler prevents host OOM failures without dividing total RAM rigidly at `
 
 `project.Manager` canonicalizes each repository path (`EvalSymlinks` + `Abs`) and computes an 8-hex SHA-256 `project_key`.
 It claims a sticky label (`<name>` or `<name>_<key>` on collision) atomically via `O_EXCL` in `STATE_DIR/labels/`.
-Both CLI commands and `agent-mcp` resolve `--project` / `project` inputs against `PROJECTS_ROOT`:
+Both CLI commands and `agent-devcontainers-orchestrator-mcp` resolve `--project` / `project` inputs against `PROJECTS_ROOT`:
 - Exact path on `devcontainer-orchestrator`, 8-hex `project_key`, or sticky `project_label`.
 - `owner/repo` slugs matched against `PROJECTS_ROOT/<owner>/<repo>`, registered `.git/config` `origin` remotes, or a non-conflicting `PROJECTS_ROOT/<repo>`.
 - Client host paths (Windows drive paths, UNC shares, macOS `/Users/...`, Linux `/opt/...`) mapped by workspace marker tail or unique repository basename after rejecting `..` traversal.
@@ -160,14 +160,14 @@ Both CLI commands and `agent-mcp` resolve `--project` / `project` inputs against
 
 ---
 
-## 9. `slotfs`, `agent-mcp`, Leases, and `rescue` Cleaners
+## 9. `slotfs`, `agent-devcontainers-orchestrator-mcp`, Leases, and `rescue` Cleaners
 
-### 9.1 `slotfs` and `agent-mcp`
+### 9.1 `slotfs` and `agent-devcontainers-orchestrator-mcp`
 
 - `slotfs` runs all file operations (`read`, `grep`, `glob`, `write`, `edit` with `expected_sha256` CAS, `put`, `get`) and safe `git diff` inside a short-lived `--rm --network none` helper container running the `devcontainer-orchestrator` image, requiring zero scripting runtimes inside user slot images.
 - `O_NOFOLLOW` path checks block symlink escapes outside `/workspaces/`. Writes are blocked on `@main`, `.git/` internals, and `ro` sub-repositories, while `.devcontainer/` and local `.env` remain editable inside the slot volume.
-- `agent-mcp` exposes self-documenting `--ro` and `--rw` tools over JSON-RPC 2.0 `stdio`, with `--holder-prefix <name>` enforcing hierarchical ownership on `acquire`, `release`, `park`, `resume`, and `slot_exec`.
-- `agent-mcp` stores `lease_token` strictly inside its `stdio` session memory, injects it automatically on `slot_exec`, and omits `lease_token` from LLM tool schemas and tool responses.
+- `agent-devcontainers-orchestrator-mcp` exposes self-documenting `--ro` and `--rw` tools over JSON-RPC 2.0 `stdio`, with `--holder-prefix <name>` enforcing hierarchical ownership on `acquire`, `release`, `park`, `resume`, and `slot_exec`.
+- `agent-devcontainers-orchestrator-mcp` stores `lease_token` strictly inside its `stdio` session memory, injects it automatically on `slot_exec`, and omits `lease_token` from LLM tool schemas and tool responses.
 
 ### 9.2 Quotas, Activity Leases, Delivery, and `rescue`
 
@@ -184,7 +184,7 @@ Both CLI commands and `agent-mcp` resolve `--project` / `project` inputs against
 
 ## 10. Neutral Operator and Telemetry `v1` JSON API
 
-`devcontainer-orchestrator operator` and `agent-mcp` expose the versioned `v1` JSON contract for external workspace adapters and dashboards:
+`devcontainer-orchestrator operator` and `agent-devcontainers-orchestrator-mcp` expose the versioned `v1` JSON contract for external workspace adapters and dashboards:
 - **Workspace adapter verbs:** `status`, `fs` (`read`, `diff`, `grep`, `glob`), `acquire`, `resume`, `park`, `release`, and `exec`.
 - **Pool telemetry (`pool`):** returns `version: "v1"`, `paused`, `idle_limit_sec`, `ephemeral_idle_limit_sec`, `pool_cpu_limit`, `ram` (`pool_limit_bytes`, `pool_used_bytes`, `memory_high_bytes`, `admitted_peak_bytes`), `exec_queue_depth`, `caches`, `cleaners` (`fast`, `slow`), `holder_quotas`, `slots[]` (including `forward_ports`, `allowed_hosts`, and per-repo `repos[]` status), and `projects[]`.
 - **Administrative verbs:** `logs`, `pause`, `quota get/set`, `cache prune`, and `rescue list/inspect/annotate/purge`.

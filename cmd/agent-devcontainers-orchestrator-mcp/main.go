@@ -117,7 +117,7 @@ func main() {
 	}
 	srv := newMCPServer(cfg, operator.NewIPCClient(cfg.SocketPath))
 	if err := srv.serveStdio(context.Background(), os.Stdin, os.Stdout); err != nil {
-		fmt.Fprintf(os.Stderr, "agent-mcp error: %v\n", err)
+		fmt.Fprintf(os.Stderr, "agent-devcontainers-orchestrator-mcp error: %v\n", err)
 		os.Exit(1)
 	}
 }
@@ -194,7 +194,7 @@ func (s *mcpServer) handleRequest(ctx context.Context, req jsonRPCRequest) jsonR
 				"tools": map[string]any{},
 			},
 			"serverInfo": map[string]any{
-				"name":    "agent-mcp",
+				"name":    "agent-devcontainers-orchestrator-mcp",
 				"version": "1.0.0",
 			},
 		}
@@ -224,7 +224,7 @@ func (s *mcpServer) callTool(ctx context.Context, name string, rawArgs json.RawM
 	}
 	if s.cfg.ReadOnly && !s.roSet[name] {
 		return toolErrResult(contracts.NewError(contracts.ErrHolderForbidden, fmt.Sprintf("tool %q is disabled in --ro mode", name)).
-			WithHint("Use read-only tools (slot_read, slot_grep, slot_glob, slot_diff, slot_status, doctor) or restart agent-mcp with --rw."))
+			WithHint("Use read-only tools (slot_read, slot_grep, slot_glob, slot_diff, slot_status, doctor) or restart agent-devcontainers-orchestrator-mcp with --rw."))
 	}
 	if len(rawArgs) == 0 {
 		rawArgs = json.RawMessage("{}")
@@ -387,7 +387,7 @@ func (s *mcpServer) callTool(ctx context.Context, name string, rawArgs json.RawM
 		if !ok || tok == "" {
 			return toolErrResult(contracts.NewError(contracts.ErrLeaseTokenInvalid,
 				fmt.Sprintf("no lease token held in this MCP session for slot %q", req.SlotID)).
-				WithHint("Call acquire or resume in this MCP session first so agent-mcp holds the slot lease token."))
+				WithHint("Call acquire or resume in this MCP session first so agent-devcontainers-orchestrator-mcp holds the slot lease token."))
 		}
 		req.LeaseToken = tok
 		var out contracts.ExecResponse
@@ -791,7 +791,7 @@ func buildTools() []toolSpec {
 			ro: false,
 			tool: mcpTool{
 				Name:        "acquire",
-				Description: "Acquire or create an isolated active slot. agent-mcp holds lease_token internally for the stdio session. Supports project repos or raw inline_json sandbox configs.",
+				Description: "Acquire or create an isolated active slot. agent-devcontainers-orchestrator-mcp holds lease_token internally for the stdio session. Supports project repos or raw inline_json sandbox configs.",
 				InputSchema: schemaObj(map[string]any{
 					"project":     strProp("Project identifier: owner/repo slug, client path, sticky label, or 8-hex project_key (omit when using inline_json)"),
 					"holder":      strProp("Holder identifier (prefixed automatically if --holder-prefix is set)"),
@@ -811,7 +811,7 @@ func buildTools() []toolSpec {
 			ro: false,
 			tool: mcpTool{
 				Name:        "resume",
-				Description: "Resume an existing live/parked slot, restore a rescue archive safely, or check out a remote branch into a fresh slot. agent-mcp holds lease_token internally for the stdio session.",
+				Description: "Resume an existing live/parked slot, restore a rescue archive safely, or check out a remote branch into a fresh slot. agent-devcontainers-orchestrator-mcp holds lease_token internally for the stdio session.",
 				InputSchema: schemaObj(map[string]any{
 					"target":      strProp("Slot ID, rescue archive ID, or branch name"),
 					"project":     strProp("Project identifier: owner/repo slug, client path, sticky label, or 8-hex project_key"),
@@ -901,7 +901,7 @@ func buildTools() []toolSpec {
 			ro: false,
 			tool: mcpTool{
 				Name:        "slot_exec",
-				Description: "Run a command inside an active slot via the RAM Admission Queue. Uses the lease_token held internally by agent-mcp for this stdio session; forge tokens are never injected.",
+				Description: "Run a command inside an active slot via the RAM Admission Queue. Uses the lease_token held internally by agent-devcontainers-orchestrator-mcp for this stdio session; forge tokens are never injected.",
 				InputSchema: schemaObj(map[string]any{
 					"slot_id":     strProp("Active slot_id"),
 					"cwd":         strProp("Optional relative working directory inside /workspaces"),

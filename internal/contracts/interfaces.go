@@ -117,7 +117,7 @@ type OperatorService interface {
 	PruneCaches(ctx context.Context, wait bool) (*CachePruneResponseV1, error)
 }
 
-// EngineClient is the client-side IPC contract used by devcontainer-orchestrator CLI and agent-mcp over Unix socket.
+// EngineClient is the client-side IPC contract used by devcontainer-orchestrator CLI and agent-devcontainers-orchestrator-mcp over Unix socket.
 type EngineClient interface {
 	Call(ctx context.Context, method string, req any, resp any) error
 	CallStream(ctx context.Context, method string, req any, stdout io.Writer, stderr io.Writer) error

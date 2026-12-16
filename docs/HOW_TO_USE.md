@@ -66,7 +66,7 @@ Slot containers never mount `PROJECTS_ROOT`, `STATE_DIR`, or `/var/run/docker.so
   The daemon runs in a Linux container and rejects `agent.env`, `*.pem`, or `*.key` files without POSIX `0600` permissions.
   Keep `PROJECTS_ROOT` on the WSL2 ext4 filesystem, such as `/home/<user>/Projects`, for fast Git bundling and real `chmod 0600`.
   Keep your Windows IDE checkouts under `C:\Users\<user>\IdeaProjects\<repo>` (or `Projects`, `Repos`, `Workspace`, `Workspaces`).
-  CLI commands and `agent-mcp` accept `owner/repo`, client host paths (`C:\...`, `//wsl.localhost/...`, `/Users/...`, `/opt/...`), sticky `project_label`, 8-hex `project_key`, or relative `PROJECTS_ROOT` paths.
+  CLI commands and `agent-devcontainers-orchestrator-mcp` accept `owner/repo`, client host paths (`C:\...`, `//wsl.localhost/...`, `/Users/...`, `/opt/...`), sticky `project_label`, 8-hex `project_key`, or relative `PROJECTS_ROOT` paths.
   The daemon automatically maps `owner/repo` and path tails after `/ideaprojects/`, `/projects/`, `/repos/`, `/workspace/`, or `/workspaces/` to `PROJECTS_ROOT`.
 - **Remote VPS:** Run `docker-compose.yml` on the VPS with `PROJECTS_ROOT` and `STATE_DIR` on VPS storage.
   Connect your MCP client over `ssh -T` with zero open TCP ports.
@@ -199,31 +199,31 @@ One heavy slot (for a local LLM or large build) can set `hostRequirements.memory
 That slot uses the full pool budget when no other heavy `slot_exec` runs.
 Requests above pool limits fail immediately with `ERR_SLOT_EXCEEDS_POOL_RAM` or `ERR_SLOT_EXCEEDS_POOL_CPU`.
 
-## 6. Configure `agent-mcp` in Your MCP Client
+## 6. Configure `agent-devcontainers-orchestrator-mcp` in Your MCP Client
 
 Neither `devcontainer-orchestrator` nor worker slots open public TCP ports.
-Configure your MCP client to spawn `agent-mcp` over `stdio`:
+Configure your MCP client to spawn `agent-devcontainers-orchestrator-mcp` over `stdio`:
 
 | Host Environment | MCP `stdio` Command |
 | :--- | :--- |
-| macOS + Docker | `docker exec -i devcontainer-orchestrator agent-mcp` |
-| Linux + Docker | `docker exec -i devcontainer-orchestrator agent-mcp` |
-| Windows + Docker Desktop | `docker exec -i devcontainer-orchestrator agent-mcp` |
-| Windows + WSL Docker | `wsl.exe -e docker exec -i devcontainer-orchestrator agent-mcp` |
-| Remote VPS | `ssh -T user@<vps-ip> docker exec -i devcontainer-orchestrator agent-mcp` |
+| macOS + Docker | `docker exec -i devcontainer-orchestrator agent-devcontainers-orchestrator-mcp` |
+| Linux + Docker | `docker exec -i devcontainer-orchestrator agent-devcontainers-orchestrator-mcp` |
+| Windows + Docker Desktop | `docker exec -i devcontainer-orchestrator agent-devcontainers-orchestrator-mcp` |
+| Windows + WSL Docker | `wsl.exe -e docker exec -i devcontainer-orchestrator agent-devcontainers-orchestrator-mcp` |
+| Remote VPS | `ssh -T user@<vps-ip> docker exec -i devcontainer-orchestrator agent-devcontainers-orchestrator-mcp` |
 
-Append these flags after `agent-mcp` as needed:
+Append these flags after `agent-devcontainers-orchestrator-mcp` as needed:
 
 - `--rw` (default `true`): exposes all 27 orchestration and inspection tools.
 - `--ro`: exposes only 6 read-only tools (`slot_read`, `slot_grep`, `slot_glob`, `slot_diff`, `slot_status`, `doctor`).
 - `--holder-prefix <name>`: restricts `acquire`, `release`, `park`, `resume`, `slot_exec`, and mutating `slotfs` ops to `<name>` or `<name>/*`.
 - `--socket <path>`: overrides `DEVCONTAINER_ORCHESTRATOR_SOCKET` (default `/run/devcontainer-orchestrator/orchestrator.sock`).
 
-`agent-mcp` keeps `lease_token` inside `stdio` session memory and omits `auth-unlock` from MCP tools.
+`agent-devcontainers-orchestrator-mcp` keeps `lease_token` inside `stdio` session memory and omits `auth-unlock` from MCP tools.
 
 ## 7. Day-to-Day Agent Workflow
 
-Follow this sequence for daily tasks via `agent-mcp` (or the equivalent `devcontainer-orchestrator` CLI subcommands):
+Follow this sequence for daily tasks via `agent-devcontainers-orchestrator-mcp` (or the equivalent `devcontainer-orchestrator` CLI subcommands):
 
 1. Run `doctor` (`--project <id>` and optional `--live`) to verify Docker, cgroups v2, `0600` auth files, and config safety.
 2. Prepare a project with `init`, `project_create`, or `project_sync`, and bind a remote with `set_remote` if needed.
@@ -237,6 +237,6 @@ Follow this sequence for daily tasks via `agent-mcp` (or the equivalent `devcont
 
 ### CLI Differences and Operator Tools
 
-- CLI `exec <slot_id> --lease-token <tok> -- <cmd...>` requires `--lease-token` explicitly, unlike `agent-mcp`.
+- CLI `exec <slot_id> --lease-token <tok> -- <cmd...>` requires `--lease-token` explicitly, unlike `agent-devcontainers-orchestrator-mcp`.
 - CLI `fs <op> <slot_id|@main> --stdin-json` maps to the `slot_*` file tools, and `status` maps to `slot_status`.
 - Operators can also run `operator_pool`, `operator_logs`, `operator_pause`, `operator_quota`, `operator_cache_prune`, `rescue_inspect`, `rescue_annotate`, and `rescue_purge` (CLI `operator ...` and `rescue ...`).

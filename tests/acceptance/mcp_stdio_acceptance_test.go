@@ -37,7 +37,7 @@ func startAgentMCPProc(t *testing.T, agentMCPBin string, sockPath string, args .
 	var stderr strings.Builder
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
-		t.Fatalf("start agent-mcp: %v", err)
+		t.Fatalf("start agent-devcontainers-orchestrator-mcp: %v", err)
 	}
 	t.Cleanup(func() {
 		_ = stdin.Close()
@@ -126,7 +126,7 @@ func setupShims(t *testing.T, orchestratorBin, volsDir string) string {
 	shimDir := t.TempDir()
 
 	// Fake docker shim: executes real devcontainer-orchestrator slotfs-helper for slotfs operations and
-	// stubs network/gateway/ps calls so real daemon + agent-mcp run cleanly without docker.sock.
+	// stubs network/gateway/ps calls so real daemon + agent-devcontainers-orchestrator-mcp run cleanly without docker.sock.
 	dockerShim := fmt.Sprintf(`#!/usr/bin/env python3
 import json, os, subprocess, sys
 
@@ -255,7 +255,7 @@ func TestAgentMCP_StdioPipes_RO_RW_HolderPrefix_Main_CAS(t *testing.T) {
 		t.Fatalf("git commit: %v\n%s", err, string(out))
 	}
 
-	// 1. --ro agent-mcp over real stdio pipes
+	// 1. --ro agent-devcontainers-orchestrator-mcp over real stdio pipes
 	roProc := startAgentMCPProc(t, agentMCPBin, sockPath, "--ro")
 	initResp := roProc.rpc(t, 1, "initialize", map[string]any{})
 	if initResp["error"] != nil {
@@ -296,7 +296,7 @@ func TestAgentMCP_StdioPipes_RO_RW_HolderPrefix_Main_CAS(t *testing.T) {
 		t.Fatalf("@main slot_diff failed: %s", txt)
 	}
 
-	// 2. --rw agent-mcp with --holder-prefix alice
+	// 2. --rw agent-devcontainers-orchestrator-mcp with --holder-prefix alice
 	aliceProc := startAgentMCPProc(t, agentMCPBin, sockPath, "--rw", "--holder-prefix", "alice")
 	_ = aliceProc.rpc(t, 1, "initialize", map[string]any{})
 	rwList := aliceProc.rpc(t, 2, "tools/list", map[string]any{})
@@ -409,7 +409,7 @@ func TestAgentMCP_StdioPipes_RO_RW_HolderPrefix_Main_CAS(t *testing.T) {
 		t.Fatalf("CAS slot_edit failed: %s", txt)
 	}
 
-	// 3. Second --rw agent-mcp with --holder-prefix bob cannot exec/park/release/resume alice's slot
+	// 3. Second --rw agent-devcontainers-orchestrator-mcp with --holder-prefix bob cannot exec/park/release/resume alice's slot
 	bobProc := startAgentMCPProc(t, agentMCPBin, sockPath, "--rw", "--holder-prefix", "bob")
 	_ = bobProc.rpc(t, 1, "initialize", map[string]any{})
 

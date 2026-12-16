@@ -364,7 +364,7 @@ func TestAgentMCP_LeaseTokenKeptInSessionMemory(t *testing.T) {
 		t.Fatalf("expected slot_exec to succeed using session token, got %+v", execRes)
 	}
 	if client.lastExec == nil || client.lastExec.LeaseToken != "tok-1" {
-		t.Fatalf("expected agent-mcp to inject tok-1 internally, got %+v", client.lastExec)
+		t.Fatalf("expected agent-devcontainers-orchestrator-mcp to inject tok-1 internally, got %+v", client.lastExec)
 	}
 
 	// 4. release clears session token; subsequent slot_exec fails with ERR_LEASE_TOKEN_INVALID

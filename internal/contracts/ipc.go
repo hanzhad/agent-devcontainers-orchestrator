@@ -33,7 +33,7 @@ const (
 	MethodOperatorCachePrune = "operator_cache_prune"
 )
 
-// IPCRequest is the wire envelope sent by devcontainer-orchestrator CLI and agent-mcp to the daemon.
+// IPCRequest is the wire envelope sent by devcontainer-orchestrator CLI and agent-devcontainers-orchestrator-mcp to the daemon.
 type IPCRequest struct {
 	Method    string          `json:"method"`
 	RequestID string          `json:"request_id,omitempty"`

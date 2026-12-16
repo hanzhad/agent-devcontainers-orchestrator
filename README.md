@@ -23,8 +23,8 @@ Stock `@devcontainers/cli` starts one container per local folder and trusts the 
 - **Zero-trust network sandbox:** Locks every slot into an `internal: true` network behind an SSRF-safe allowlist gateway and `127.0.0.1` ephemeral port proxy.
 - **Pre-CLI security validator:** Blocks host bind mounts, `initializeCommand`, `privileged: true`, host namespaces, and plaintext secrets before `@devcontainers/cli` runs.
 - **Scoped Git auth and signing:** Isolates RAM or file-backed forge credentials (`FORGE_AUTH=token|app`, `FORGE_SECRET_SOURCE=ram|file`) from `slot_exec` and provisions per-project SSH signing keys (`GIT_SIGNING_SOURCE=ram|file|auto`) with `allowed_signers`.
-- **Built-in `stdio` MCP server:** Exposes self-documenting `--ro` and `--rw` tools (`agent-mcp`) over `docker exec -i` or `ssh -T` with zero open TCP ports, keeping `lease_token` inside `stdio` session memory rather than LLM schemas.
-- **Portable project references:** Accepts `owner/repo` identifiers, client host paths, sticky labels, 8-hex project keys, or `PROJECTS_ROOT` paths across CLI and `agent-mcp`.
+- **Built-in `stdio` MCP server:** Exposes self-documenting `--ro` and `--rw` tools (`agent-devcontainers-orchestrator-mcp`) over `docker exec -i` or `ssh -T` with zero open TCP ports, keeping `lease_token` inside `stdio` session memory rather than LLM schemas.
+- **Portable project references:** Accepts `owner/repo` identifiers, client host paths, sticky labels, 8-hex project keys, or `PROJECTS_ROOT` paths across CLI and `agent-devcontainers-orchestrator-mcp`.
 - **Neutral `v1` Operator JSON API:** Exposes `devcontainer-orchestrator operator` commands (`status`, `fs`, `acquire`, `resume`, `park`, `release`, `exec`, `pool`, `logs`, `pause`, `quota`, `cache`, `rescue`) for external workspace adapters and dashboards.
 
 ## Resource Configuration (`POOL_RAM_LIMIT`, `POOL_CPU_LIMIT`, `hostRequirements`)
@@ -43,15 +43,15 @@ Stock `@devcontainers/cli` starts one container per local folder and trusts the 
 ## `stdio` MCP Topologies (Zero Open Ports)
 
 Neither `devcontainer-orchestrator` nor worker slots run `sshd` or listen on public TCP ports.
-Configure your MCP client to spawn `agent-mcp` over `stdio`:
+Configure your MCP client to spawn `agent-devcontainers-orchestrator-mcp` over `stdio`:
 
 | Host Environment | MCP Command |
 | :--- | :--- |
-| macOS + Docker | `docker exec -i devcontainer-orchestrator agent-mcp` |
-| Linux + Docker | `docker exec -i devcontainer-orchestrator agent-mcp` |
-| Windows + Docker Desktop | `docker exec -i devcontainer-orchestrator agent-mcp` |
-| Windows + WSL Docker | `wsl.exe -e docker exec -i devcontainer-orchestrator agent-mcp` |
-| Remote VPS | `ssh -T user@<vps-ip> docker exec -i devcontainer-orchestrator agent-mcp` |
+| macOS + Docker | `docker exec -i devcontainer-orchestrator agent-devcontainers-orchestrator-mcp` |
+| Linux + Docker | `docker exec -i devcontainer-orchestrator agent-devcontainers-orchestrator-mcp` |
+| Windows + Docker Desktop | `docker exec -i devcontainer-orchestrator agent-devcontainers-orchestrator-mcp` |
+| Windows + WSL Docker | `wsl.exe -e docker exec -i devcontainer-orchestrator agent-devcontainers-orchestrator-mcp` |
+| Remote VPS | `ssh -T user@<vps-ip> docker exec -i devcontainer-orchestrator agent-devcontainers-orchestrator-mcp` |
 
 Use `--ro` for read-only inspection or `--holder-prefix <name>` to restrict slot ownership per client.
 

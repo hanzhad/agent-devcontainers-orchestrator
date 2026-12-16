@@ -32,7 +32,7 @@ func runCmd(t *testing.T, name string, args ...string) (string, string, error) {
 
 func startDockerExecMCP(t *testing.T, engContainer string, mcpArgs ...string) *mcpClientProc {
 	t.Helper()
-	args := append([]string{"exec", "-i", engContainer, "agent-mcp"}, mcpArgs...)
+	args := append([]string{"exec", "-i", engContainer, "agent-devcontainers-orchestrator-mcp"}, mcpArgs...)
 	cmd := exec.Command("docker", args...)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -45,7 +45,7 @@ func startDockerExecMCP(t *testing.T, engContainer string, mcpArgs ...string) *m
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
-		t.Fatalf("start docker exec agent-mcp: %v", err)
+		t.Fatalf("start docker exec agent-devcontainers-orchestrator-mcp: %v", err)
 	}
 	t.Cleanup(func() {
 		_ = stdin.Close()
@@ -193,7 +193,7 @@ func TestDockerIntegration_FullLifecycleGatewayMCPAndCleanup(t *testing.T) {
 		t.Fatalf("live set-remote failed: %v (%s)", err, errOut)
 	}
 
-	// 3. project_sync via agent-mcp --rw over stdio
+	// 3. project_sync via agent-devcontainers-orchestrator-mcp --rw over stdio
 	rwMCP := startDockerExecMCP(t, engName, "--rw")
 	_ = rwMCP.rpc(t, 1, "initialize", map[string]any{})
 
@@ -385,7 +385,7 @@ Promise.all([
 		}
 	}
 
-	// 6. Verify agent-mcp --ro reads @main & rejects writes; --rw writes .devcontainer & .env, edits CAS, blocks O_NOFOLLOW symlink escape
+	// 6. Verify agent-devcontainers-orchestrator-mcp --ro reads @main & rejects writes; --rw writes .devcontainer & .env, edits CAS, blocks O_NOFOLLOW symlink escape
 	roMCP := startDockerExecMCP(t, engName, "--ro")
 	_ = roMCP.rpc(t, 1, "initialize", map[string]any{})
 	for idx, projRef := range []string{"synced-proj", `C:\Users\tester\IdeaProjects\synced-proj`} {

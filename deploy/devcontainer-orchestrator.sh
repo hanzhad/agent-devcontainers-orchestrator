@@ -13,7 +13,7 @@ Commands:
   up                                Start devcontainer-orchestrator daemon in the background
   down                              Stop devcontainer-orchestrator daemon
   logs                              Follow devcontainer-orchestrator daemon logs
-  mcp [flags]                       Run agent-mcp stdio server inside devcontainer-orchestrator
+  mcp [flags]                       Run agent-devcontainers-orchestrator-mcp stdio server inside devcontainer-orchestrator
   <devcontainer-orchestrator args>  Forward CLI subcommand to devcontainer-orchestrator container
 EOF
 }
@@ -38,7 +38,7 @@ case "$1" in
     ;;
   mcp)
     shift
-    exec docker exec -i "${CONTAINER_NAME}" agent-mcp "$@"
+    exec docker exec -i "${CONTAINER_NAME}" agent-devcontainers-orchestrator-mcp "$@"
     ;;
   -h|--help|help)
     usage
