@@ -659,7 +659,7 @@ func (m *Manager) execInSlot(ctx context.Context, slotID string, env []string, s
 	for _, kv := range env {
 		args = append(args, "-e", kv)
 	}
-	args = append(args, "-v", vol+":/workspaces", m.engineImage, "sh", "-c", script)
+	args = append(args, "-v", vol+":/workspaces", "--entrypoint", "/bin/sh", m.engineImage, "-c", script)
 	return m.dockerExec(ctx, "", nil, stdin, "docker", args...)
 }
 

@@ -60,6 +60,7 @@ type containerLifecycleInspector interface {
 	StartContainer(ctx context.Context, containerID string) error
 	StopSlotContainers(ctx context.Context, slotID string) error
 	StartSlotContainers(ctx context.Context, slotID string) error
+	RemoveSlotContainers(ctx context.Context, slotID string) error
 }
 
 type gatewayPauserResumer interface {
@@ -2290,6 +2291,14 @@ func (m *Manager) recreateSlotDevcontainer(ctx context.Context, snap *contracts.
 		}
 	}
 
+	if lc, ok := m.deps.DockerInspect.(containerLifecycleInspector); ok {
+		if err := lc.RemoveSlotContainers(ctx, snap.SlotID); err != nil {
+			return "", err
+		}
+	} else if m.deps.DockerInspect != nil && snap.PrimaryContainerID != "" {
+		_ = m.deps.DockerInspect.RemoveContainer(ctx, snap.PrimaryContainerID)
+	}
+
 	newCID, err := m.deps.Devcontainer.Up(ctx, snap.SlotID, wsFolder, cfgPath)
 	if err != nil {
 		return "", err
@@ -2298,6 +2307,9 @@ func (m *Manager) recreateSlotDevcontainer(ctx context.Context, snap *contracts.
 	snap.RemoteUser = remoteUser
 	if !snap.InlineConfig && m.deps.Auth != nil && newCID != "" && snap.ProjectKey != "" {
 		_, _ = m.deps.Auth.ProvisionSigningKey(ctx, snap.RepoRoot, snap.ProjectKey, newCID, remoteUser)
+	}
+	if ghInst, ok := m.deps.GitOps.(slotGHInstaller); ok {
+		_ = ghInst.InstallSlotGH(ctx, snap.SlotID)
 	}
 	return newCID, nil
 }
@@ -2798,6 +2810,62 @@ func (d *dockerCLIInspector) StartSlotContainers(ctx context.Context, slotID str
 	out, err := exec.CommandContext(ctx, "docker", startArgs...).CombinedOutput()
 	if err != nil {
 		return contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("start containers for slot %q (%s)", slotID, strings.TrimSpace(string(out))), err)
+	}
+	return nil
+}
+
+func (d *dockerCLIInspector) RemoveSlotContainers(ctx context.Context, slotID string) error {
+	if strings.TrimSpace(slotID) == "" {
+		return nil
+	}
+	if _, err := exec.LookPath("docker"); err != nil {
+		if errors.Is(err, exec.ErrNotFound) {
+			return nil
+		}
+		return err
+	}
+	seen := make(map[string]struct{})
+	var ids []string
+	for _, labelFilter := range []string{
+		"label=agent-devcontainer.slot=" + slotID,
+		"label=agent-devcontainer.primary=" + slotID,
+	} {
+		args := []string{
+			"ps", "-a",
+			"--filter", labelFilter,
+			"--format", `{{.ID}}|{{.Label "agent-devcontainer.role"}}`,
+		}
+		cOut, err := exec.CommandContext(ctx, "docker", args...).Output()
+		if err != nil {
+			continue
+		}
+		for _, line := range strings.Split(string(cOut), "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" {
+				continue
+			}
+			id, role, hasSep := strings.Cut(line, "|")
+			id = strings.TrimSpace(id)
+			if id == "" {
+				continue
+			}
+			if hasSep && strings.EqualFold(strings.TrimSpace(role), "gateway") {
+				continue
+			}
+			if _, dup := seen[id]; dup {
+				continue
+			}
+			seen[id] = struct{}{}
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	rmArgs := append([]string{"rm", "-f"}, ids...)
+	out, err := exec.CommandContext(ctx, "docker", rmArgs...).CombinedOutput()
+	if err != nil && !isDockerNotFoundOutput(string(out)) {
+		return contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("remove containers for slot %q (%s)", slotID, strings.TrimSpace(string(out))), err)
 	}
 	return nil
 }

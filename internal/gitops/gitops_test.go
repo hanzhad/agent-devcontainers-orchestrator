@@ -662,3 +662,57 @@ func TestSetupSlotReposFreshnessSyncAndDivergedAndOffline(t *testing.T) {
 		t.Fatal("expected InspectSlotRepos fetch script to re-chown .git to remoteUser")
 	}
 }
+
+func TestExecInSlotFallbackUsesShellEntrypoint(t *testing.T) {
+	ctx := context.Background()
+	const engineImg = "ghcr.io/hanzhad/agent-devcontainers-orchestrator:latest"
+
+	var runArgs []string
+	mgr := gitops.New(gitops.Config{
+		EngineImage: engineImg,
+		DockerExec: func(_ context.Context, _ string, _ []string, _ []byte, name string, args ...string) (string, string, error) {
+			if name == "docker" && len(args) > 0 && args[0] == "ps" {
+				// Simulate stopped/parked slot container (no running non-gateway container).
+				return "", "", nil
+			}
+			if name == "docker" && len(args) > 0 && args[0] == "run" {
+				runArgs = append([]string(nil), args...)
+				return "BRANCH:main\nHEAD:abc123\nREMOTE:\nSTASH:0\nAB:0 0\nSTATUS_START\n", "", nil
+			}
+			return "", "", nil
+		},
+	})
+
+	repos, err := mgr.InspectSlotRepos(ctx, "slot-parked", []contracts.RepoStatus{
+		{Name: "app", Path: "/workspaces/app", Mode: contracts.RepoModeRW},
+	}, "")
+	if err != nil {
+		t.Fatalf("InspectSlotRepos on parked slot failed: %v", err)
+	}
+	if len(repos) != 1 || repos[0].Branch != "main" {
+		t.Fatalf("unexpected inspected repos: %+v", repos)
+	}
+	if len(runArgs) == 0 {
+		t.Fatal("expected fallback docker run invocation when slot container is stopped")
+	}
+
+	epIdx := -1
+	imgIdx := -1
+	for i, arg := range runArgs {
+		if arg == "--entrypoint" && epIdx == -1 {
+			epIdx = i
+		}
+		if arg == engineImg && imgIdx == -1 {
+			imgIdx = i
+		}
+	}
+	if epIdx == -1 || epIdx+1 >= len(runArgs) || runArgs[epIdx+1] != "/bin/sh" {
+		t.Fatalf("expected --entrypoint /bin/sh in docker run args, got %v", runArgs)
+	}
+	if imgIdx == -1 || epIdx >= imgIdx {
+		t.Fatalf("expected --entrypoint /bin/sh before engine image %q, got %v", engineImg, runArgs)
+	}
+	if imgIdx+2 >= len(runArgs) || runArgs[imgIdx+1] != "-c" {
+		t.Fatalf("expected -c <script> immediately after engine image %q (without extra sh arg), got %v", engineImg, runArgs)
+	}
+}

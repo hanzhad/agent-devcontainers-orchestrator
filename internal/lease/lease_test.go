@@ -73,6 +73,7 @@ type fakeDevcontainer struct {
 	buildWS        []string
 	upWS           []string
 	readConfigFn   func() *contracts.DevcontainerConfig
+	onUp           func(slotID string)
 }
 
 func (f *fakeDevcontainer) ReadConfiguration(_ context.Context, ws string, _ string) (*contracts.DevcontainerConfig, error) {
@@ -94,7 +95,11 @@ func (f *fakeDevcontainer) Build(_ context.Context, ws string, _ string, _ bool)
 func (f *fakeDevcontainer) Up(ctx context.Context, slotID string, ws string, _ string) (string, error) {
 	f.mu.Lock()
 	f.upWS = append(f.upWS, ws)
+	onUp := f.onUp
 	f.mu.Unlock()
+	if onUp != nil {
+		onUp(slotID)
+	}
 	if f.upStartedCh != nil {
 		select {
 		case f.upStartedCh <- struct{}{}:
@@ -1367,6 +1372,7 @@ type lifecycleInspector struct {
 	stoppedSlots      []string
 	startedSlots      []string
 	startedCtrs       []string
+	removedSlots      []string
 	startErrByCtr     map[string]error
 	sidecarRunning    map[string]bool
 }
@@ -1420,6 +1426,22 @@ func (i *lifecycleInspector) StartSlotContainers(_ context.Context, slotID strin
 	i.mu.Unlock()
 	if i.rec != nil {
 		i.rec.record("slot.start:" + slotID)
+	}
+	return nil
+}
+
+func (i *lifecycleInspector) RemoveSlotContainers(_ context.Context, slotID string) error {
+	i.mu.Lock()
+	i.removedSlots = append(i.removedSlots, slotID)
+	for k := range i.existingCtrs {
+		i.existingCtrs[k] = false
+	}
+	for k := range i.sidecarRunning {
+		i.sidecarRunning[k] = false
+	}
+	i.mu.Unlock()
+	if i.rec != nil {
+		i.rec.record("slot.remove:" + slotID)
 	}
 	return nil
 }
@@ -1595,6 +1617,121 @@ func TestResumeRecreatesVanishedContainer(t *testing.T) {
 	}
 	if resumed.Reused {
 		t.Fatalf("expected Reused=false when vanished container had to be recreated, got %+v", resumed)
+	}
+}
+
+type ghInstallingGitOps struct {
+	dynamicGitOps
+	mu          sync.Mutex
+	installedGH []string
+	rec         *orderedLifecycleRecorder
+}
+
+func (g *ghInstallingGitOps) InstallSlotGH(_ context.Context, slotID string) error {
+	g.mu.Lock()
+	g.installedGH = append(g.installedGH, slotID)
+	g.mu.Unlock()
+	if g.rec != nil {
+		g.rec.record("gh.install:" + slotID)
+	}
+	return nil
+}
+
+func TestResumeAndAcquireRecreateRemovesStaleSlotContainersBeforeUp(t *testing.T) {
+	ctx := context.Background()
+	stateDir := t.TempDir()
+	projRoot := setupTestProject(t, t.TempDir(), stateDir)
+
+	rec := &orderedLifecycleRecorder{}
+	gw := &lifecycleGateway{rec: rec}
+	dc := &fakeDevcontainer{
+		onUp: func(slotID string) {
+			rec.record("dc.up:" + slotID)
+		},
+	}
+	insp := &lifecycleInspector{
+		fakeInspector:  fakeInspector{existingCtrs: map[string]bool{"ctr-slot-rec": true}},
+		rec:            rec,
+		sidecarRunning: map[string]bool{"slot-rec-db-1": true},
+	}
+	gitSpy := &ghInstallingGitOps{
+		dynamicGitOps: dynamicGitOps{
+			initial: []contracts.RepoStatus{{Name: "sample-app", Path: "/workspaces/sample-app", Mode: contracts.RepoModeRW, Branch: "main"}},
+			current: []contracts.RepoStatus{{Name: "sample-app", Path: "/workspaces/sample-app", Mode: contracts.RepoModeRW, Branch: "main"}},
+		},
+		rec: rec,
+	}
+
+	mgr := lease.New(lease.Dependencies{
+		StateDir:      stateDir,
+		ProjectMgr:    project.NewManager(filepath.Dir(projRoot), stateDir),
+		Gateway:       gw,
+		Devcontainer:  dc,
+		Auth:          auth.New(auth.Config{StateDir: stateDir, DockerExec: func(context.Context, []byte, string, ...string) (string, string, error) { return "", "", nil }}),
+		GitOps:        gitSpy,
+		DockerInspect: insp,
+	})
+
+	if _, err := mgr.Acquire(ctx, contracts.AcquireRequest{
+		Project: projRoot,
+		Holder:  "h1",
+		SlotID:  "slot-rec",
+	}); err != nil {
+		t.Fatalf("Acquire failed: %v", err)
+	}
+
+	if _, err := mgr.Park(ctx, contracts.ParkRequest{SlotID: "slot-rec", Holder: "h1", Reason: "pause"}); err != nil {
+		t.Fatalf("Park failed: %v", err)
+	}
+
+	// Simulate gateway + network recreation on Resume: stale non-gateway containers
+	// must be removed BEFORE Devcontainer.Up so @devcontainers/cli does not run
+	// `docker start` on an old container referencing a deleted network ID.
+	gw.resumeRecreate = true
+	rec.mu.Lock()
+	rec.events = nil
+	rec.mu.Unlock()
+
+	resumed, err := mgr.Resume(ctx, contracts.ResumeRequest{Target: "slot-rec", Holder: "h1"})
+	if err != nil {
+		t.Fatalf("Resume after gateway recreate failed: %v", err)
+	}
+	if resumed.Reused || resumed.State != contracts.SlotStateActive {
+		t.Fatalf("expected active recreated slot on Resume, got %+v", resumed)
+	}
+
+	rec.mu.Lock()
+	events := append([]string(nil), rec.events...)
+	rec.mu.Unlock()
+	if len(events) < 4 || events[0] != "gateway.resume:slot-rec" || events[1] != "slot.remove:slot-rec" || events[2] != "dc.up:slot-rec" || events[3] != "gh.install:slot-rec" {
+		t.Fatalf("expected gateway.resume -> slot.remove -> dc.up -> gh.install on Resume recreate, got %v", events)
+	}
+
+	// Park again and verify warm-slot Acquire also removes stale containers before Up and installs ado-gh.
+	if _, err := mgr.Park(ctx, contracts.ParkRequest{SlotID: "slot-rec", Holder: "h1", Reason: "pause-2"}); err != nil {
+		t.Fatalf("second Park failed: %v", err)
+	}
+	rec.mu.Lock()
+	rec.events = nil
+	rec.mu.Unlock()
+
+	reacquired, err := mgr.Acquire(ctx, contracts.AcquireRequest{
+		Project: projRoot,
+		Holder:  "h1",
+		SlotID:  "slot-rec",
+	})
+	if err != nil {
+		t.Fatalf("warm Acquire after gateway recreate failed: %v", err)
+	}
+	if reacquired.SlotID != "slot-rec" || reacquired.State != contracts.SlotStateActive {
+		t.Fatalf("unexpected warm Acquire response: %+v", reacquired)
+	}
+
+	rec.mu.Lock()
+	acqEvents := append([]string(nil), rec.events...)
+	rec.mu.Unlock()
+	if len(acqEvents) < 4 || acqEvents[0] != "gateway.resume:slot-rec" || acqEvents[1] != "slot.remove:slot-rec" || acqEvents[2] != "dc.up:slot-rec" || acqEvents[3] != "gh.install:slot-rec" {
+		t.Fatalf("expected gateway.resume -> slot.remove -> dc.up -> gh.install on warm Acquire recreate, got %v", acqEvents)
 	}
 }
 

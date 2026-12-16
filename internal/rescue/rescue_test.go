@@ -645,3 +645,57 @@ func TestRescuePassesSafeDirectory(t *testing.T) {
 		t.Fatal("expected RunSlowClean to invoke git remote get-url origin")
 	}
 }
+
+func TestRescueFallbackDockerRunUsesShellEntrypoint(t *testing.T) {
+	ctx := context.Background()
+	const engineImg = "ghcr.io/hanzhad/agent-devcontainers-orchestrator:latest"
+
+	var runCalls [][]string
+	mgr := rescue.New(rescue.Config{
+		StateDir:    t.TempDir(),
+		EngineImage: engineImg,
+		Runner: func(_ context.Context, _ string, _ []string, _ []byte, name string, args ...string) (string, string, error) {
+			if name == "docker" && len(args) > 0 && args[0] == "ps" {
+				return "", "", nil
+			}
+			if name == "docker" && len(args) > 0 && args[0] == "run" {
+				runCalls = append(runCalls, append([]string(nil), args...))
+				return "", "", nil
+			}
+			return "", "", nil
+		},
+	})
+
+	_, _ = mgr.ArchiveSlot(ctx, &contracts.LeaseRecord{
+		SlotID:       "slot-parked-rescue",
+		ProjectKey:   "proj1",
+		ProjectLabel: "app",
+		MainRepoName: "app",
+		Repos: []contracts.RepoStatus{
+			{Name: "app", Path: "/workspaces/app", Mode: contracts.RepoModeRW},
+		},
+	})
+	if len(runCalls) == 0 {
+		t.Fatal("expected fallback docker run invocation when slot container is stopped")
+	}
+	args := runCalls[0]
+	epIdx := -1
+	imgIdx := -1
+	for i, arg := range args {
+		if arg == "--entrypoint" && epIdx == -1 {
+			epIdx = i
+		}
+		if arg == engineImg && imgIdx == -1 {
+			imgIdx = i
+		}
+	}
+	if epIdx == -1 || epIdx+1 >= len(args) || args[epIdx+1] != "/bin/sh" {
+		t.Fatalf("expected --entrypoint /bin/sh in docker run args, got %v", args)
+	}
+	if imgIdx == -1 || epIdx >= imgIdx {
+		t.Fatalf("expected --entrypoint /bin/sh before engine image %q, got %v", engineImg, args)
+	}
+	if imgIdx+2 >= len(args) || args[imgIdx+1] != "-c" {
+		t.Fatalf("expected -c <script> immediately after engine image %q, got %v", engineImg, args)
+	}
+}
