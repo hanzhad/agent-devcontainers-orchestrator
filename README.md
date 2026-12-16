@@ -43,6 +43,56 @@ Stock `@devcontainers/cli` starts one container per local folder and trusts the 
 4. **Skeleton import (`project_sync`):** Imports a local file map or archive, strips `.env`, `*.env`, `.env.*`, `*.pem`, `*.key`, and `.git/`, and initializes the repository.
 5. **Inline sandbox (`acquire` with `inline_json`):** Starts an ephemeral `internal: true` slot from raw `devcontainer.json` text alone or combined with `project`.
 
+## Quick Start (3 Steps)
+
+Deploy the daemon, configure Git and forge identity, and register the MCP client in three steps.
+On Windows + WSL2, run Steps 1 and 2 inside WSL2, then run Step 3 in Windows PowerShell.
+
+### Step 1 — Deploy `devcontainer-orchestrator`
+
+Run these commands on Linux, macOS, a VPS, or inside WSL2 on Windows:
+
+```bash
+mkdir -p ~/devcontainer-orchestrator "$HOME/.local/state/devcontainer-orchestrator"
+cd ~/devcontainer-orchestrator
+curl -fsSLO https://github.com/hanzhad/agent-devcontainers-orchestrator/releases/latest/download/docker-compose.yml
+curl -fsSLO https://github.com/hanzhad/agent-devcontainers-orchestrator/releases/latest/download/devcontainer-orchestrator.sh
+chmod +x devcontainer-orchestrator.sh
+printf 'STATE_DIR=%s/.local/state/devcontainer-orchestrator\nPOOL_RAM_LIMIT=12gb\n' "$HOME" > .env
+./devcontainer-orchestrator.sh up
+```
+
+### Step 2 — Configure Git/Forge Identity and Unlock RAM Keys
+
+Create `$HOME/.local/state/devcontainer-orchestrator/profiles.json` on the daemon host (inside WSL2 on Windows) without plaintext tokens:
+
+```json
+{
+  "version": 1,
+  "profiles": [
+    {
+      "pattern": "github.com/your-org/*",
+      "git_user_name": "Your Name",
+      "git_user_email": "you@example.com",
+      "forge_auth": "token",
+      "forge_secret_source": "ram",
+      "forge_secret_key": "your-org-agent",
+      "git_signing_source": "auto"
+    }
+  ]
+}
+```
+
+Unlock your GitHub token in daemon RAM via stdin (repeat after container or host restarts):
+
+```bash
+printf '%s' "$GH_TOKEN" | docker exec -i devcontainer-orchestrator devcontainer-orchestrator auth-unlock --key your-org-agent
+```
+
+### Step 3 — Install the MCP Client
+
+Run the one-command installer below on your workstation (Windows PowerShell on Windows + WSL2, or Bash on macOS and Linux).
+
 ## One-Command MCP Client Installation
 
 Run `install-mcp.ps1` or `install-mcp.sh` on your host to configure `agent-devcontainers-orchestrator-mcp` over `stdio`.
@@ -79,16 +129,28 @@ See [docs/HOW_TO_USE.md](docs/HOW_TO_USE.md#6-configure-agent-devcontainers-orch
 ## `stdio` MCP Topologies (Zero Open Ports)
 
 Neither `devcontainer-orchestrator` nor worker slots run `sshd` or listen on public TCP ports.
-Run the thin `agent-devcontainers-orchestrator-mcp` client on your host (so it can scan local `.devcontainer/` files) or inside the daemon container over `stdio`:
+By default, `install-mcp.ps1` and `install-mcp.sh` invoke `agent-devcontainers-orchestrator-mcp` inside the daemon container over `stdio` with no host binary required:
 
-| Host Environment | Host Thin-Client MCP Command |
+| Host Environment | Default Container-Exec MCP Command (`install-mcp.*`) |
+| :--- | :--- |
+| macOS / Linux / Windows + Docker | `docker exec -i devcontainer-orchestrator agent-devcontainers-orchestrator-mcp` |
+| Windows + WSL2 Docker | `wsl.exe -e docker exec -i devcontainer-orchestrator agent-devcontainers-orchestrator-mcp` |
+| Remote VPS over SSH | `ssh -T user@<vps-ip> docker exec -i devcontainer-orchestrator agent-devcontainers-orchestrator-mcp` |
+
+Use `--ro` for read-only inspection (`6` tools), `--rw` (default, `28` tools), or `--holder-prefix <name>` to restrict slot ownership per client.
+
+### Optional Host Thin-Client Mode (Build from Source)
+
+Build `agent-devcontainers-orchestrator-mcp` from source (`go build ./cmd/agent-devcontainers-orchestrator-mcp`) and place it on your host `PATH` only when you need automatic scanning of uncommitted local `.devcontainer/` edits:
+
+| Host Environment | Optional Host Thin-Client Command |
 | :--- | :--- |
 | Local Linux/macOS Unix socket | `agent-devcontainers-orchestrator-mcp --transport unix --socket /run/devcontainer-orchestrator/orchestrator.sock` |
 | macOS / Linux / Windows + Docker | `agent-devcontainers-orchestrator-mcp --transport docker --container devcontainer-orchestrator` |
 | Windows + WSL2 Docker | `agent-devcontainers-orchestrator-mcp --transport wsl --container devcontainer-orchestrator` |
 | Remote VPS over SSH | `agent-devcontainers-orchestrator-mcp --transport ssh --ssh-target user@<vps-ip> --container devcontainer-orchestrator` |
 
-Use `--ro` for read-only inspection (`6` tools), `--rw` (default, `28` tools), `--workspace-root <dir>` for local `.devcontainer/` resolution, or `--holder-prefix <name>` to restrict slot ownership per client.
+Append `--workspace-root <dir>` when running the host thin client to resolve `owner/repo` paths for local `.devcontainer/` scanning.
 
 ## Documentation and Contracts
 
