@@ -403,6 +403,17 @@ func dispatchIPC(ctx context.Context, daemonCtx context.Context, h *DaemonHandle
 		}
 		return h.Project.Create(ctx, in)
 
+	case contracts.MethodProjectClone:
+		var in contracts.ProjectCloneRequest
+		if err := unmarshal(&in); err != nil {
+			return nil, err
+		}
+		cloner, ok := h.Project.(contracts.ProjectCloner)
+		if !ok || cloner == nil {
+			return nil, contracts.NewError(contracts.ErrInternal, "project manager does not support project_clone")
+		}
+		return cloner.Clone(ctx, in)
+
 	case contracts.MethodProjectSync:
 		var in contracts.ProjectSyncRequest
 		if err := unmarshal(&in); err != nil {
@@ -595,7 +606,7 @@ func runDoctorChecks(ctx context.Context, h *DaemonHandlers, req contracts.Docto
 	if strings.TrimSpace(req.Project) != "" && h.Project != nil {
 		id, err := resolveProjectIdentity(ctx, h.Project, req.Project)
 		if err != nil {
-			add("project_identity", "fail", err.Error(), "Verify the project path, sticky label, or 8-hex key.")
+			add("project_identity", "fail", err.Error(), "Verify the project path, owner/repo slug, sticky label, or 8-hex key.")
 			return resp
 		}
 		add("project_identity", "ok", fmt.Sprintf("%s (%s)", id.ProjectLabel, id.ProjectKey), "")
@@ -603,7 +614,7 @@ func runDoctorChecks(ctx context.Context, h *DaemonHandlers, req contracts.Docto
 		if h.Auth != nil {
 			cfg, aErr := h.Auth.ResolveAuthConfig(ctx, id.CanonicalRoot, id.ProjectKey)
 			if aErr != nil {
-				hint := "Ensure .devcontainer/agent-devcontainer/agent.env has mode 0600 and sets GIT_USER_NAME, GIT_USER_EMAIL, and FORGE_AUTH."
+				hint := "Configure STATE_DIR/profiles.json or optional .devcontainer/agent-devcontainer/agent.env (mode 0600)."
 				if ee, ok := contracts.AsEngineError(aErr); ok && ee.Hint != "" {
 					hint = ee.Hint
 				}

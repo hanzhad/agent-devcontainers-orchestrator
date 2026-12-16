@@ -1,6 +1,8 @@
 package lease
 
 import (
+	"archive/tar"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -9,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path"
@@ -77,6 +80,10 @@ type gatewayGitProxyController interface {
 
 type slotGHInstaller interface {
 	InstallSlotGH(ctx context.Context, slotID string) error
+}
+
+type devcontainerFilesValidator interface {
+	ValidateDevcontainerFiles(files map[string]string) error
 }
 
 var validRemoteUserRe = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
@@ -325,7 +332,8 @@ func (m *Manager) ReconcileStartup(ctx context.Context) error {
 }
 
 // Acquire creates or reuses a warm slot lease, enforcing pause, hierarchical holder quotas,
-// --wait channel wakeups, inline ephemeral validation, and Caller Lifeline cleanup.
+// --wait channel wakeups, config_source selection, snapshot builds, RAM-unlock preflight,
+// and Caller Lifeline cleanup.
 func (m *Manager) Acquire(ctx context.Context, req contracts.AcquireRequest) (*contracts.AcquireResponse, error) {
 	holder := normalizeHolder(req.Holder)
 	if holder == "" {
@@ -337,48 +345,68 @@ func (m *Manager) Acquire(ctx context.Context, req contracts.AcquireRequest) (*c
 	}
 
 	isInline := strings.TrimSpace(req.InlineJSON) != ""
-	ephemeral := req.Ephemeral || isInline
+	hasDFInput := len(req.DevcontainerFiles) > 0
+	if isInline && hasDFInput {
+		return nil, contracts.NewError(contracts.ErrInvalidArgument, "inline_json and devcontainer_files cannot be used together")
+	}
 
-	var (
-		projectKey   string
-		projectLabel string
-		repoRoot     string
-		mainRepoName string
-		discovered   *contracts.DiscoveredConfig
-	)
+	cfgSource, err := normalizeConfigSource(req.ConfigSource)
+	if err != nil {
+		return nil, err
+	}
 
-	if isInline {
-		var err error
-		discovered, err = m.deps.ConfigLoader.Discover(ctx, "", req.InlineJSON)
+	var sanitizedFiles map[string]string
+	if hasDFInput {
+		sanitizedFiles, err = config.ValidateAndSanitizeDevcontainerFiles(req.DevcontainerFiles)
 		if err != nil {
 			return nil, err
 		}
-		if _, err := m.deps.Validator.ValidateStatic(ctx, discovered); err != nil {
-			return nil, err
-		}
-		sum := sha256.Sum256([]byte(strings.TrimSpace(req.InlineJSON)))
-		projectKey = hex.EncodeToString(sum[:4])
-		projectLabel = "inline-" + projectKey
-		mainRepoName = "workspace"
-	} else {
-		if strings.TrimSpace(req.Project) == "" {
-			return nil, contracts.NewError(contracts.ErrInvalidArgument, "either project or inline_json is required")
-		}
-		if m.deps.ProjectMgr != nil {
-			id, err := m.deps.ProjectMgr.ResolveIdentity(ctx, req.Project)
-			if err != nil {
+		if fv, ok := m.deps.Validator.(devcontainerFilesValidator); ok {
+			if err := fv.ValidateDevcontainerFiles(sanitizedFiles); err != nil {
 				return nil, err
+			}
+		}
+	}
+
+	hasProject := strings.TrimSpace(req.Project) != ""
+	if !isInline && !hasProject && !hasDFInput {
+		return nil, contracts.NewError(contracts.ErrInvalidArgument, "either project, inline_json, or devcontainer_files is required")
+	}
+
+	ephemeral := req.Ephemeral || !hasProject
+
+	var (
+		projectKey         string
+		projectLabel       string
+		repoRoot           string
+		mainRepoName       string
+		devcontainerSource string
+		devcontainerSHA    string
+		differsFromRemote  *bool
+		discovered         *contracts.DiscoveredConfig
+	)
+
+	if hasProject {
+		if m.deps.ProjectMgr != nil {
+			var id *contracts.ProjectIdentity
+			if cloner, ok := m.deps.ProjectMgr.(contracts.ProjectCloner); ok {
+				id, err = cloner.EnsureRepo(ctx, req.Project, req.ProjectRemoteHint)
+			} else {
+				id, err = m.deps.ProjectMgr.ResolveIdentity(ctx, req.Project)
+			}
+			if err != nil {
+				return nil, mapAuthLockedError(err, contracts.SecretKindForge)
 			}
 			projectKey = id.ProjectKey
 			projectLabel = id.ProjectLabel
 			repoRoot = id.CanonicalRoot
 			mainRepoName = filepath.Base(repoRoot)
 		} else {
-			abs, err := filepath.Abs(req.Project)
-			if err != nil {
-				return nil, contracts.WrapError(contracts.ErrProjectNotFound, "resolve project path", err)
+			abs, absErr := filepath.Abs(req.Project)
+			if absErr != nil {
+				return nil, contracts.WrapError(contracts.ErrProjectNotFound, "resolve project path", absErr)
 			}
-			if res, err := filepath.EvalSymlinks(abs); err == nil {
+			if res, symErr := filepath.EvalSymlinks(abs); symErr == nil {
 				abs = res
 			}
 			sum := sha256.Sum256([]byte(abs))
@@ -387,20 +415,103 @@ func (m *Manager) Acquire(ctx context.Context, req contracts.AcquireRequest) (*c
 			repoRoot = abs
 			mainRepoName = filepath.Base(abs)
 		}
+	}
 
-		if m.deps.Auth != nil {
-			if _, _, _, err := m.deps.Auth.ValidateIdentity(ctx, repoRoot); err != nil {
-				return nil, err
-			}
+	if isInline {
+		devcontainerSource = "inline"
+		devcontainerSHA = sha256Hex(strings.TrimSpace(req.InlineJSON))
+		if !hasProject {
+			projectKey = devcontainerSHA[:8]
+			projectLabel = "inline-" + projectKey
+			mainRepoName = "workspace"
 		}
-
-		var err error
-		discovered, err = m.deps.ConfigLoader.Discover(ctx, repoRoot, "")
+		discovered, err = m.deps.ConfigLoader.Discover(ctx, "", req.InlineJSON)
 		if err != nil {
 			return nil, err
 		}
 		if _, err := m.deps.Validator.ValidateStatic(ctx, discovered); err != nil {
 			return nil, err
+		}
+	} else {
+		var (
+			remoteFiles map[string]string
+			hasRemote   bool
+			remoteSHA   string
+		)
+		if repoRoot != "" {
+			remoteFiles, err = config.ReadFilteredDevcontainerDir(repoRoot)
+			if err != nil {
+				return nil, err
+			}
+			hasRemote = config.HasDevcontainerJSON(remoteFiles)
+			if hasRemote {
+				remoteSHA = config.ComputeDevcontainerSHA256(remoteFiles)
+			}
+		}
+
+		hasLocal := config.HasDevcontainerJSON(sanitizedFiles)
+		localSHA := ""
+		if hasLocal {
+			localSHA = config.ComputeDevcontainerSHA256(sanitizedFiles)
+		}
+
+		switch cfgSource {
+		case contracts.ConfigSourceLocal:
+			if !hasLocal {
+				return nil, contracts.NewDevcontainerMissingError("config_source=local requires devcontainer_files containing devcontainer.json")
+			}
+			devcontainerSource = "local"
+			devcontainerSHA = localSHA
+		case contracts.ConfigSourceRemote:
+			if !hasRemote {
+				loc := ".devcontainer"
+				if repoRoot != "" {
+					loc = filepath.Join(repoRoot, ".devcontainer")
+				}
+				return nil, contracts.NewDevcontainerMissingError(fmt.Sprintf("no devcontainer.json found in %s", loc))
+			}
+			devcontainerSource = "remote"
+			devcontainerSHA = remoteSHA
+		default:
+			if hasLocal {
+				devcontainerSource = "local"
+				devcontainerSHA = localSHA
+			} else if hasRemote {
+				devcontainerSource = "remote"
+				devcontainerSHA = remoteSHA
+			} else {
+				loc := ".devcontainer"
+				if repoRoot != "" {
+					loc = filepath.Join(repoRoot, ".devcontainer")
+				}
+				return nil, contracts.NewDevcontainerMissingError(fmt.Sprintf("no devcontainer.json found in %s", loc))
+			}
+		}
+
+		if hasLocal && hasRemote && cfgSource != contracts.ConfigSourceRemote {
+			differs := localSHA != remoteSHA
+			differsFromRemote = &differs
+		}
+
+		if !hasProject {
+			projectKey = devcontainerSHA[:8]
+			projectLabel = "local-" + projectKey
+			mainRepoName = "workspace"
+		}
+
+		if devcontainerSource == "local" {
+			discovered, err = m.preflightLocalDevcontainer(ctx, repoRoot, sanitizedFiles)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			discovered, err = m.deps.ConfigLoader.Discover(ctx, repoRoot, "")
+			if err != nil {
+				return nil, err
+			}
+			if _, err := m.deps.Validator.ValidateStatic(ctx, discovered); err != nil {
+				return nil, err
+			}
 		}
 	}
 
@@ -446,11 +557,39 @@ func (m *Manager) Acquire(ctx context.Context, req contracts.AcquireRequest) (*c
 		}
 	}
 
+	if repoRoot != "" && m.deps.Auth != nil {
+		authCfg, authErr := m.deps.Auth.ResolveAuthConfig(ctx, repoRoot, projectKey)
+		if authErr != nil {
+			return nil, mapAuthLockedError(authErr, contracts.SecretKindForge)
+		}
+		if authCfg != nil {
+			ctx = contracts.WithGitIdentity(ctx, authCfg.GitUserName, authCfg.GitUserEmail)
+			if authCfg.SecretSource == contracts.SecretSourceRAM {
+				forgeKey := strings.TrimSpace(authCfg.SecretKey)
+				if forgeKey == "" {
+					forgeKey = projectKey
+				}
+				if !m.deps.Auth.IsRAMUnlocked(contracts.SecretKindForge, forgeKey) {
+					return nil, contracts.NewRAMLockedError(forgeKey, contracts.SecretKindForge, "")
+				}
+			}
+			if authCfg.SigningSource == contracts.SigningSourceRAM {
+				signingKey := strings.TrimSpace(authCfg.SigningKey)
+				if signingKey == "" {
+					signingKey = projectKey
+				}
+				if !m.deps.Auth.IsRAMUnlocked(contracts.SecretKindSigning, signingKey) {
+					return nil, contracts.NewRAMLockedError(signingKey, contracts.SecretKindSigning, "")
+				}
+			}
+		}
+	}
+
 	allowedHosts := mergeUniqueStrings(baseDomains, req.AllowHosts)
 
 	// Warm clean slot reuse when neither --fresh-db, --refresh, nor inline mode is requested.
 	if !req.FreshDB && !req.Refresh && !isInline {
-		if reusedResp, ok, err := m.tryReuseWarmSlot(ctx, projectKey, holder, req, allowedHosts); err != nil {
+		if reusedResp, ok, err := m.tryReuseWarmSlot(ctx, projectKey, holder, req, allowedHosts, devcontainerSource, devcontainerSHA, differsFromRemote); err != nil {
 			return nil, err
 		} else if ok {
 			return reusedResp, nil
@@ -462,12 +601,17 @@ func (m *Manager) Acquire(ctx context.Context, req contracts.AcquireRequest) (*c
 		idleLimit = m.ephemeralIdleLimitSec
 	}
 
-	slotID, rec, err := m.reserveSlotWithQuotaWait(ctx, holder, req, projectKey, projectLabel, repoRoot, mainRepoName, ephemeral, idleLimit, peakBytes, isInline, allowedHosts, dataVolumes)
+	slotID, rec, err := m.reserveSlotWithQuotaWait(ctx, holder, req, projectKey, projectLabel, repoRoot, mainRepoName, ephemeral, idleLimit, peakBytes, isInline, devcontainerSource, devcontainerSHA, differsFromRemote, allowedHosts, dataVolumes)
 	if err != nil {
 		return nil, err
 	}
 
+	var snapshotDir string
 	abortCreating := func(cause error) (*contracts.AcquireResponse, error) {
+		if snapshotDir != "" {
+			_ = os.RemoveAll(snapshotDir)
+			snapshotDir = ""
+		}
 		m.mu.Lock()
 		if cur, ok := m.slots[slotID]; ok {
 			if contracts.CanTransition(cur.State, contracts.SlotStateFailed) {
@@ -553,9 +697,68 @@ func (m *Manager) Acquire(ctx context.Context, req contracts.AcquireRequest) (*c
 		}
 	}
 
+	localRootDir := ""
+	if devcontainerSource == "local" {
+		if repoRoot != "" {
+			if m.deps.StateDir != "" {
+				snapshotDir = filepath.Join(m.deps.StateDir, "generated", slotID, "snapshot")
+			} else {
+				var mkErr error
+				snapshotDir, mkErr = os.MkdirTemp("", "ado-snapshot-*")
+				if mkErr != nil {
+					return abortCreating(contracts.WrapError(contracts.ErrInternal, "create snapshot directory", mkErr))
+				}
+			}
+			defer func() {
+				if snapshotDir != "" {
+					_ = os.RemoveAll(snapshotDir)
+				}
+			}()
+			if err := extractGitHeadSnapshot(ctx, repoRoot, snapshotDir); err != nil {
+				return abortCreating(err)
+			}
+			snapshotDC := filepath.Join(snapshotDir, ".devcontainer")
+			if err := os.RemoveAll(snapshotDC); err != nil {
+				return abortCreating(contracts.WrapError(contracts.ErrInternal, "clear snapshot .devcontainer", err))
+			}
+			if err := config.UnpackDevcontainerFiles(snapshotDC, sanitizedFiles); err != nil {
+				return abortCreating(err)
+			}
+			localRootDir = snapshotDir
+		} else {
+			if m.deps.StateDir != "" {
+				localRootDir = filepath.Join(m.deps.StateDir, "generated", slotID, "local-config")
+			} else {
+				tmpLocal, mkErr := os.MkdirTemp("", "ado-local-config-*")
+				if mkErr != nil {
+					return abortCreating(contracts.WrapError(contracts.ErrInternal, "create local-config directory", mkErr))
+				}
+				localRootDir = tmpLocal
+				defer os.RemoveAll(tmpLocal)
+			}
+			localDC := filepath.Join(localRootDir, ".devcontainer")
+			if err := os.RemoveAll(localDC); err != nil {
+				return abortCreating(contracts.WrapError(contracts.ErrInternal, "clear local-config .devcontainer", err))
+			}
+			if err := config.UnpackDevcontainerFiles(localDC, sanitizedFiles); err != nil {
+				return abortCreating(err)
+			}
+			if err := config.ValidateDevcontainerBuildPaths(localDC, localDC); err != nil {
+				return abortCreating(err)
+			}
+		}
+
+		discovered, err = m.deps.ConfigLoader.Discover(ctx, localRootDir, "")
+		if err != nil {
+			return abortCreating(err)
+		}
+		if _, err := m.deps.Validator.ValidateStatic(ctx, discovered); err != nil {
+			return abortCreating(err)
+		}
+	}
+
 	var plan *contracts.SanitizedComposePlan
 	if m.deps.ConfigLoader != nil && discovered != nil && m.deps.StateDir != "" {
-		var err error
 		plan, err = m.deps.ConfigLoader.GenerateSlotConfig(ctx, discovered, contracts.ComposeGenOptions{
 			SlotID:          slotID,
 			StateDir:        m.deps.StateDir,
@@ -607,6 +810,8 @@ func (m *Manager) Acquire(ctx context.Context, req contracts.AcquireRequest) (*c
 		wsFolder := ""
 		if plan != nil && plan.SlotDir != "" {
 			wsFolder = plan.SlotDir
+		} else if localRootDir != "" {
+			wsFolder = localRootDir
 		} else if repoRoot != "" {
 			wsFolder = repoRoot
 		} else {
@@ -630,31 +835,40 @@ func (m *Manager) Acquire(ctx context.Context, req contracts.AcquireRequest) (*c
 					}
 				}
 			}
-			if req.Refresh {
-				if err := m.deps.Devcontainer.Build(ctx, wsFolder, cfgPath, true); err != nil {
+			if req.Refresh || devcontainerSource == "local" {
+				if err := m.deps.Devcontainer.Build(ctx, wsFolder, cfgPath, req.Refresh); err != nil {
 					return abortCreating(err)
 				}
 			}
 		}
-		var err error
 		ctrID, err = m.deps.Devcontainer.Up(ctx, slotID, wsFolder, cfgPath)
+		if snapshotDir != "" {
+			_ = os.RemoveAll(snapshotDir)
+			snapshotDir = ""
+		}
 		if err != nil {
 			return abortCreating(err)
 		}
 		rec.PrimaryContainerID = ctrID
 		remoteUser = m.resolveEffectiveRemoteUser(ctx, slotID, remoteUser)
 		rec.RemoteUser = remoteUser
+	} else if snapshotDir != "" {
+		_ = os.RemoveAll(snapshotDir)
+		snapshotDir = ""
 	}
 
 	if ctx.Err() != nil {
 		return abortCreating(ctx.Err())
 	}
 
-	if !isInline && m.deps.GitOps != nil && repoRoot != "" {
+	if m.deps.GitOps != nil && repoRoot != "" {
 		var gitToken string
 		if m.deps.Auth != nil {
 			tok, tokErr := m.deps.Auth.MintGitToken(ctx, repoRoot, projectKey)
 			if tokErr != nil {
+				if contracts.IsCode(tokErr, contracts.ErrAuthLocked) || contracts.IsCode(tokErr, contracts.ErrRAMLocked) {
+					return abortCreating(mapAuthLockedError(tokErr, contracts.SecretKindForge))
+				}
 				if len(additionalRepos) != 0 {
 					return abortCreating(tokErr)
 				}
@@ -671,9 +885,9 @@ func (m *Manager) Acquire(ctx context.Context, req contracts.AcquireRequest) (*c
 		m.syncGatewayGitPolicy(ctx, slotID, repos)
 	}
 
-	if !isInline && m.deps.Auth != nil && ctrID != "" {
+	if repoRoot != "" && m.deps.Auth != nil && ctrID != "" {
 		if _, err := m.deps.Auth.ProvisionSigningKey(ctx, repoRoot, projectKey, ctrID, remoteUser); err != nil {
-			return abortCreating(err)
+			return abortCreating(mapAuthLockedError(err, contracts.SecretKindSigning))
 		}
 	}
 
@@ -715,6 +929,9 @@ func (m *Manager) tryReuseWarmSlot(
 	holder string,
 	req contracts.AcquireRequest,
 	allowedHosts []string,
+	devcontainerSource string,
+	devcontainerSHA string,
+	differsFromRemote *bool,
 ) (*contracts.AcquireResponse, bool, error) {
 	m.mu.Lock()
 	var candidate *contracts.LeaseRecord
@@ -726,6 +943,9 @@ func (m *Manager) tryReuseWarmSlot(
 			continue
 		}
 		if s.Holder != "" && s.Holder != holder {
+			continue
+		}
+		if s.DevcontainerSHA256 != devcontainerSHA || s.DevcontainerSource != devcontainerSource {
 			continue
 		}
 		if !contracts.CanTransition(s.State, contracts.SlotStateActive) {
@@ -829,6 +1049,7 @@ func (m *Manager) tryReuseWarmSlot(
 		cur.RemoteUser = candidate.RemoteUser
 	}
 	cur.ForwardPorts = copyStringMap(candidate.ForwardPorts)
+	cur.DiffersFromRemote = copyBoolPtr(differsFromRemote)
 	cur.LeaseTokenSHA256 = sha256Hex(leaseToken)
 	if strings.TrimSpace(req.SessionID) != "" {
 		cur.SessionSHA256 = sha256Hex(req.SessionID)
@@ -839,6 +1060,7 @@ func (m *Manager) tryReuseWarmSlot(
 	cur.Repos = candidate.Repos
 	cur.Reason = ""
 	cp := *cur
+	cp.DiffersFromRemote = copyBoolPtr(cur.DiffersFromRemote)
 	_ = m.persistLease(cur)
 	m.mu.Unlock()
 
@@ -853,6 +1075,8 @@ func (m *Manager) reserveSlotWithQuotaWait(
 	ephemeral bool,
 	idleLimit, peakBytes int64,
 	isInline bool,
+	devcontainerSource, devcontainerSHA string,
+	differsFromRemote *bool,
 	allowedHosts, dataVolumes []string,
 ) (string, *contracts.LeaseRecord, error) {
 	var deadline time.Time
@@ -883,29 +1107,33 @@ func (m *Manager) reserveSlotWithQuotaWait(
 			}
 			now := time.Now().UTC()
 			rec := &contracts.LeaseRecord{
-				SlotID:           slotID,
-				ProjectKey:       projectKey,
-				ProjectLabel:     projectLabel,
-				RepoRoot:         repoRoot,
-				MainRepoName:     mainRepoName,
-				State:            contracts.SlotStateCreating,
-				Holder:           holder,
-				Ephemeral:        ephemeral,
-				IdleLimitSec:     idleLimit,
-				CreatedAt:        now,
-				LastActivityAt:   now,
-				InlineConfig:     isInline,
-				InlineConfigJSON: req.InlineJSON,
-				AllowedHosts:     append([]string(nil), allowedHosts...),
-				DataVolumes:      append([]string(nil), dataVolumes...),
-				WorkspaceVolume:  "ado-ws-" + slotID,
-				NetworkName:      "ado-net-" + slotID,
-				RAMPeakBytes:     peakBytes,
-				RAMLimitBytes:    peakBytes,
+				SlotID:             slotID,
+				ProjectKey:         projectKey,
+				ProjectLabel:       projectLabel,
+				RepoRoot:           repoRoot,
+				MainRepoName:       mainRepoName,
+				State:              contracts.SlotStateCreating,
+				Holder:             holder,
+				Ephemeral:          ephemeral,
+				IdleLimitSec:       idleLimit,
+				CreatedAt:          now,
+				LastActivityAt:     now,
+				InlineConfig:       isInline,
+				InlineConfigJSON:   req.InlineJSON,
+				DevcontainerSource: devcontainerSource,
+				DevcontainerSHA256: devcontainerSHA,
+				DiffersFromRemote:  copyBoolPtr(differsFromRemote),
+				AllowedHosts:       append([]string(nil), allowedHosts...),
+				DataVolumes:        append([]string(nil), dataVolumes...),
+				WorkspaceVolume:    "ado-ws-" + slotID,
+				NetworkName:        "ado-net-" + slotID,
+				RAMPeakBytes:       peakBytes,
+				RAMLimitBytes:      peakBytes,
 			}
 			m.slots[slotID] = rec
 			_ = m.persistLease(rec)
 			cp := *rec
+			cp.DiffersFromRemote = copyBoolPtr(rec.DiffersFromRemote)
 			m.mu.Unlock()
 			return slotID, &cp, nil
 		}
@@ -1000,7 +1228,7 @@ func (m *Manager) Release(ctx context.Context, req contracts.ReleaseRequest) (*c
 		if needsRemoteToken && m.deps.Auth != nil && cp.RepoRoot != "" {
 			tok, tokErr := m.deps.Auth.MintGitToken(ctx, cp.RepoRoot, cp.ProjectKey)
 			if tokErr != nil {
-				return nil, tokErr
+				return nil, mapAuthLockedError(tokErr, contracts.SecretKindForge)
 			}
 			gitToken = tok
 		}
@@ -1359,7 +1587,7 @@ func (m *Manager) Exec(ctx context.Context, req contracts.ExecRequest) (*contrac
 	}
 	copiedRepos := append([]contracts.RepoStatus(nil), rec.Repos...)
 	mainRepoName := rec.MainRepoName
-	inlineConfig := rec.InlineConfig
+	hasRepoRoot := strings.TrimSpace(rec.RepoRoot) != ""
 	rec.LastActivityAt = time.Now().UTC()
 	m.activeExecs[req.SlotID]++
 	m.mu.Unlock()
@@ -1422,7 +1650,7 @@ func (m *Manager) Exec(ctx context.Context, req contracts.ExecRequest) (*contrac
 		mainDir := ""
 		if len(copiedRepos) > 0 && strings.TrimSpace(copiedRepos[0].Path) != "" {
 			mainDir = strings.TrimSpace(copiedRepos[0].Path)
-		} else if !inlineConfig && strings.TrimSpace(mainRepoName) != "" {
+		} else if hasRepoRoot && strings.TrimSpace(mainRepoName) != "" {
 			mainDir = "/workspaces/" + strings.TrimSpace(mainRepoName)
 		}
 		var shellCmd string
@@ -1759,6 +1987,7 @@ func (m *Manager) GetSlot(slotID string) (*contracts.LeaseRecord, bool) {
 		return nil, false
 	}
 	cp := *rec
+	cp.DiffersFromRemote = copyBoolPtr(rec.DiffersFromRemote)
 	cp.AllowedHosts = append([]string(nil), rec.AllowedHosts...)
 	cp.DataVolumes = append([]string(nil), rec.DataVolumes...)
 	cp.ForwardPorts = copyStringMap(rec.ForwardPorts)
@@ -2305,8 +2534,12 @@ func (m *Manager) recreateSlotDevcontainer(ctx context.Context, snap *contracts.
 	}
 	remoteUser = m.resolveEffectiveRemoteUser(ctx, snap.SlotID, remoteUser)
 	snap.RemoteUser = remoteUser
-	if !snap.InlineConfig && m.deps.Auth != nil && newCID != "" && snap.ProjectKey != "" {
-		_, _ = m.deps.Auth.ProvisionSigningKey(ctx, snap.RepoRoot, snap.ProjectKey, newCID, remoteUser)
+	if snap.RepoRoot != "" && m.deps.Auth != nil && newCID != "" && snap.ProjectKey != "" {
+		if _, signErr := m.deps.Auth.ProvisionSigningKey(ctx, snap.RepoRoot, snap.ProjectKey, newCID, remoteUser); signErr != nil {
+			if contracts.IsCode(signErr, contracts.ErrAuthLocked) || contracts.IsCode(signErr, contracts.ErrRAMLocked) {
+				return "", mapAuthLockedError(signErr, contracts.SecretKindSigning)
+			}
+		}
 	}
 	if ghInst, ok := m.deps.GitOps.(slotGHInstaller); ok {
 		_ = ghInst.InstallSlotGH(ctx, snap.SlotID)
@@ -2358,7 +2591,11 @@ func (m *Manager) mintSlotGitToken(ctx context.Context, slotID string) (string, 
 	if strings.TrimSpace(repoRoot) == "" {
 		return "", contracts.NewError(contracts.ErrInvalidState, fmt.Sprintf("slot %q has no repository root", slotID))
 	}
-	return m.deps.Auth.MintGitToken(ctx, repoRoot, projectKey)
+	tok, err := m.deps.Auth.MintGitToken(ctx, repoRoot, projectKey)
+	if err != nil {
+		return "", mapAuthLockedError(err, contracts.SecretKindForge)
+	}
+	return tok, nil
 }
 
 func (m *Manager) syncGatewayGitPolicy(ctx context.Context, slotID string, repos []contracts.RepoStatus) {
@@ -2595,18 +2832,21 @@ func buildAcquireResponse(rec *contracts.LeaseRecord, leaseToken string, reused 
 		wsPaths[r.Name] = r.Path
 	}
 	return &contracts.AcquireResponse{
-		SlotID:         rec.SlotID,
-		LeaseToken:     leaseToken,
-		ProjectKey:     rec.ProjectKey,
-		ProjectLabel:   rec.ProjectLabel,
-		Holder:         rec.Holder,
-		State:          rec.State,
-		Ephemeral:      rec.Ephemeral,
-		Reused:         reused,
-		ForwardPorts:   copyStringMap(rec.ForwardPorts),
-		AllowedHosts:   append([]string(nil), rec.AllowedHosts...),
-		Repos:          append([]contracts.RepoStatus(nil), rec.Repos...),
-		WorkspacePaths: wsPaths,
+		SlotID:             rec.SlotID,
+		LeaseToken:         leaseToken,
+		ProjectKey:         rec.ProjectKey,
+		ProjectLabel:       rec.ProjectLabel,
+		Holder:             rec.Holder,
+		State:              rec.State,
+		Ephemeral:          rec.Ephemeral,
+		Reused:             reused,
+		DevcontainerSource: rec.DevcontainerSource,
+		DevcontainerSHA256: rec.DevcontainerSHA256,
+		DiffersFromRemote:  copyBoolPtr(rec.DiffersFromRemote),
+		ForwardPorts:       copyStringMap(rec.ForwardPorts),
+		AllowedHosts:       append([]string(nil), rec.AllowedHosts...),
+		Repos:              append([]contracts.RepoStatus(nil), rec.Repos...),
+		WorkspacePaths:     wsPaths,
 	}
 }
 
@@ -3002,4 +3242,288 @@ func sanitizeEngineInjectedPostRead(postCfg *contracts.DevcontainerConfig, netwo
 	}
 	cp.RunArgs = filtered
 	return &cp
+}
+
+func normalizeConfigSource(raw contracts.ConfigSourceMode) (contracts.ConfigSourceMode, error) {
+	mode := contracts.ConfigSourceMode(strings.ToLower(strings.TrimSpace(string(raw))))
+	switch mode {
+	case "", contracts.ConfigSourceAuto:
+		return contracts.ConfigSourceAuto, nil
+	case contracts.ConfigSourceLocal:
+		return contracts.ConfigSourceLocal, nil
+	case contracts.ConfigSourceRemote:
+		return contracts.ConfigSourceRemote, nil
+	default:
+		return "", contracts.NewError(
+			contracts.ErrInvalidArgument,
+			fmt.Sprintf("invalid config_source %q (must be auto, local, or remote)", raw),
+		)
+	}
+}
+
+func (m *Manager) preflightLocalDevcontainer(ctx context.Context, repoRoot string, sanitizedFiles map[string]string) (*contracts.DiscoveredConfig, error) {
+	tmpRoot, err := os.MkdirTemp("", "ado-preflight-*")
+	if err != nil {
+		return nil, contracts.WrapError(contracts.ErrInternal, "create preflight directory", err)
+	}
+	defer os.RemoveAll(tmpRoot)
+
+	dcDir := filepath.Join(tmpRoot, ".devcontainer")
+	if err := config.UnpackDevcontainerFiles(dcDir, sanitizedFiles); err != nil {
+		return nil, err
+	}
+	allowedRoot := tmpRoot
+	if repoRoot == "" {
+		allowedRoot = dcDir
+	}
+	if err := config.ValidateDevcontainerBuildPaths(dcDir, allowedRoot); err != nil {
+		return nil, err
+	}
+
+	discovered, err := m.deps.ConfigLoader.Discover(ctx, tmpRoot, "")
+	if err != nil && repoRoot != "" && errors.Is(err, os.ErrNotExist) {
+		if archErr := extractGitHeadSnapshot(ctx, repoRoot, tmpRoot); archErr != nil {
+			return nil, archErr
+		}
+		_ = os.RemoveAll(dcDir)
+		if uErr := config.UnpackDevcontainerFiles(dcDir, sanitizedFiles); uErr != nil {
+			return nil, uErr
+		}
+		discovered, err = m.deps.ConfigLoader.Discover(ctx, tmpRoot, "")
+	}
+	if err != nil {
+		return nil, err
+	}
+	if _, err := m.deps.Validator.ValidateStatic(ctx, discovered); err != nil {
+		return nil, err
+	}
+	return discovered, nil
+}
+
+func extractGitHeadSnapshot(ctx context.Context, repoRoot string, snapshotDir string) error {
+	_ = os.RemoveAll(snapshotDir)
+	if err := os.MkdirAll(snapshotDir, 0o755); err != nil {
+		return contracts.WrapError(contracts.ErrInternal, "create snapshot directory", err)
+	}
+	if strings.TrimSpace(repoRoot) == "" {
+		return nil
+	}
+	if _, err := os.Stat(filepath.Join(repoRoot, ".git")); err != nil {
+		return nil
+	}
+
+	revCmd := exec.CommandContext(ctx, "git", "-c", "safe.directory=*", "-C", repoRoot, "rev-parse", "--verify", "--quiet", "HEAD")
+	if err := revCmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		// Unborn HEAD (empty git repo without commits) has no snapshot files to extract.
+		return nil
+	}
+
+	absRoot, err := filepath.Abs(snapshotDir)
+	if err != nil {
+		return contracts.WrapError(contracts.ErrInternal, "resolve snapshot directory", err)
+	}
+
+	cmd := exec.CommandContext(ctx, "git", "-c", "safe.directory=*", "-C", repoRoot, "archive", "--format=tar", "HEAD")
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return contracts.WrapError(contracts.ErrInternal, "open git archive pipe", err)
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		return contracts.WrapError(contracts.ErrInternal, "start git archive HEAD", err)
+	}
+
+	tr := tar.NewReader(stdout)
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			_ = stdout.Close()
+			_ = cmd.Wait()
+			return contracts.WrapError(contracts.ErrArchiveInvalid, "read git archive stream", err)
+		}
+		switch hdr.Typeflag {
+		case tar.TypeXHeader, tar.TypeXGlobalHeader, tar.TypeGNULongName, tar.TypeGNULongLink:
+			continue
+		}
+
+		cleanRel, err := sanitizeSnapshotTarPath(hdr.Name)
+		if err != nil {
+			_ = stdout.Close()
+			_ = cmd.Wait()
+			return err
+		}
+		if cleanRel == "" || cleanRel == ".git" || strings.HasPrefix(cleanRel, ".git/") {
+			continue
+		}
+		// Skip symlinks, hardlinks, and non-regular entries so HEAD cannot plant escapes.
+		if hdr.Typeflag == tar.TypeSymlink || hdr.Typeflag == tar.TypeLink {
+			continue
+		}
+		if hdr.Typeflag != tar.TypeDir && hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeRegA {
+			continue
+		}
+
+		target := filepath.Join(absRoot, filepath.FromSlash(cleanRel))
+		relCheck, relErr := filepath.Rel(absRoot, target)
+		if relErr != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) || filepath.IsAbs(relCheck) {
+			_ = stdout.Close()
+			_ = cmd.Wait()
+			return contracts.NewError(contracts.ErrPathEscape, fmt.Sprintf("tar entry %q escapes snapshot directory", hdr.Name))
+		}
+
+		if hdr.Typeflag == tar.TypeDir {
+			if err := ensureSnapshotDirNoSymlink(absRoot, cleanRel); err != nil {
+				_ = stdout.Close()
+				_ = cmd.Wait()
+				return err
+			}
+			continue
+		}
+
+		parentRel := path.Dir(cleanRel)
+		if parentRel != "." && parentRel != "" {
+			if err := ensureSnapshotDirNoSymlink(absRoot, parentRel); err != nil {
+				_ = stdout.Close()
+				_ = cmd.Wait()
+				return err
+			}
+		}
+		if info, lerr := os.Lstat(target); lerr == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				_ = stdout.Close()
+				_ = cmd.Wait()
+				return contracts.NewError(contracts.ErrPathEscape, fmt.Sprintf("refusing to write through symlink %q", cleanRel))
+			}
+			if info.IsDir() {
+				_ = stdout.Close()
+				_ = cmd.Wait()
+				return contracts.NewError(contracts.ErrArchiveInvalid, fmt.Sprintf("tar entry %q conflicts with directory", cleanRel))
+			}
+		} else if !os.IsNotExist(lerr) {
+			_ = stdout.Close()
+			_ = cmd.Wait()
+			return contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("stat snapshot target %q", cleanRel), lerr)
+		}
+
+		mode := os.FileMode(0o644)
+		if hdr.Mode&0o111 != 0 {
+			mode = 0o755
+		}
+		f, openErr := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+		if openErr != nil {
+			_ = stdout.Close()
+			_ = cmd.Wait()
+			return contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("create snapshot file %q", cleanRel), openErr)
+		}
+		_, copyErr := io.Copy(f, tr)
+		closeErr := f.Close()
+		if copyErr != nil {
+			_ = stdout.Close()
+			_ = cmd.Wait()
+			return contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("write snapshot file %q", cleanRel), copyErr)
+		}
+		if closeErr != nil {
+			_ = stdout.Close()
+			_ = cmd.Wait()
+			return contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("close snapshot file %q", cleanRel), closeErr)
+		}
+	}
+
+	if err := cmd.Wait(); err != nil {
+		return contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("git archive HEAD failed: %s", strings.TrimSpace(stderr.String())), err)
+	}
+	return nil
+}
+
+func sanitizeSnapshotTarPath(raw string) (string, error) {
+	if strings.ContainsRune(raw, 0) {
+		return "", contracts.NewError(contracts.ErrPathEscape, "tar entry path contains NUL byte")
+	}
+	norm := strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/")
+	norm = strings.TrimRight(norm, "/")
+	if norm == "" || norm == "." {
+		return "", nil
+	}
+	if strings.HasPrefix(norm, "/") {
+		return "", contracts.NewError(contracts.ErrPathEscape, fmt.Sprintf("absolute tar entry %q is forbidden", raw))
+	}
+	if len(norm) >= 2 && norm[1] == ':' && ((norm[0] >= 'a' && norm[0] <= 'z') || (norm[0] >= 'A' && norm[0] <= 'Z')) {
+		return "", contracts.NewError(contracts.ErrPathEscape, fmt.Sprintf("drive-prefixed tar entry %q is forbidden", raw))
+	}
+	for _, seg := range strings.Split(norm, "/") {
+		if seg == ".." {
+			return "", contracts.NewError(contracts.ErrPathEscape, fmt.Sprintf("tar entry %q contains parent traversal", raw))
+		}
+	}
+	cleaned := path.Clean(norm)
+	if cleaned == "." {
+		return "", nil
+	}
+	if cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.HasPrefix(cleaned, "/") {
+		return "", contracts.NewError(contracts.ErrPathEscape, fmt.Sprintf("unsafe tar entry %q", raw))
+	}
+	return cleaned, nil
+}
+
+func ensureSnapshotDirNoSymlink(absRoot, relDir string) error {
+	cur := absRoot
+	for _, seg := range strings.Split(relDir, "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+		cur = filepath.Join(cur, seg)
+		info, err := os.Lstat(cur)
+		if os.IsNotExist(err) {
+			if mkErr := os.Mkdir(cur, 0o755); mkErr != nil {
+				return contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("create snapshot directory %q", relDir), mkErr)
+			}
+			continue
+		}
+		if err != nil {
+			return contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("stat snapshot directory %q", relDir), err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return contracts.NewError(contracts.ErrPathEscape, fmt.Sprintf("symlink directory %q inside snapshot is forbidden", relDir))
+		}
+		if !info.IsDir() {
+			return contracts.NewError(contracts.ErrArchiveInvalid, fmt.Sprintf("snapshot path %q is not a directory", relDir))
+		}
+	}
+	return nil
+}
+
+func mapAuthLockedError(err error, defaultKind contracts.SecretKind) error {
+	if err == nil {
+		return nil
+	}
+	ee, ok := contracts.AsEngineError(err)
+	if !ok {
+		return err
+	}
+	if ee.Code == contracts.ErrRAMLocked {
+		return err
+	}
+	if ee.Code != contracts.ErrAuthLocked {
+		return err
+	}
+	kind := defaultKind
+	if strings.Contains(ee.Hint, "--kind signing") || strings.Contains(strings.ToLower(ee.Message), "signing") {
+		kind = contracts.SecretKindSigning
+	}
+	return contracts.NewRAMLockedError(ee.Key, kind, ee.Message)
+}
+
+func copyBoolPtr(v *bool) *bool {
+	if v == nil {
+		return nil
+	}
+	b := *v
+	return &b
 }

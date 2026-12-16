@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	_ "embed"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -15,10 +16,30 @@ import (
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/operator"
 )
 
+//go:embed instructions.md
+var mcpInstructions string
+
 type serverConfig struct {
-	ReadOnly     bool
-	HolderPrefix string
-	SocketPath   string
+	ReadOnly      bool
+	HolderPrefix  string
+	SocketPath    string
+	Transport     string
+	Container     string
+	SSHTarget     string
+	SSHOpts       []string
+	RemoteSocket  string
+	WorkspaceRoot string
+}
+
+type stringListFlag []string
+
+func (s *stringListFlag) String() string {
+	return strings.Join(*s, ",")
+}
+
+func (s *stringListFlag) Set(val string) error {
+	*s = append(*s, val)
+	return nil
 }
 
 type jsonRPCRequest struct {
@@ -101,6 +122,18 @@ func main() {
 		defaultSock = operator.DefaultSocketPath
 	}
 	socketFlag := flag.String("socket", defaultSock, "path to devcontainer-orchestrator Unix domain socket")
+	transportFlag := flag.String("transport", string(operator.TransportUnix), "IPC transport: unix, docker, wsl, or ssh")
+	defaultContainer := strings.TrimSpace(os.Getenv("DEVCONTAINER_ORCHESTRATOR_CONTAINER"))
+	if defaultContainer == "" {
+		defaultContainer = "devcontainer-orchestrator"
+	}
+	containerFlag := flag.String("container", defaultContainer, "daemon container name for docker, wsl, or ssh transports")
+	sshTargetFlag := flag.String("ssh-target", "", "SSH destination (user@host) for --transport ssh")
+	var sshOptsFlag stringListFlag
+	flag.Var(&sshOptsFlag, "ssh-opt", "additional SSH option argument (repeatable)")
+	remoteSocketFlag := flag.String("remote-socket", "", "daemon Unix socket path inside remote/container host")
+	defaultWSRoot, _ := os.Getwd()
+	wsRootFlag := flag.String("workspace-root", defaultWSRoot, "host workspace root for resolving local .devcontainer/ configurations")
 	flag.Parse()
 
 	readOnly := *roFlag
@@ -111,15 +144,48 @@ func main() {
 	}
 
 	cfg := serverConfig{
-		ReadOnly:     readOnly,
-		HolderPrefix: strings.Trim(strings.TrimSpace(*holderPrefixFlag), "/"),
-		SocketPath:   *socketFlag,
+		ReadOnly:      readOnly,
+		HolderPrefix:  strings.Trim(strings.TrimSpace(*holderPrefixFlag), "/"),
+		SocketPath:    *socketFlag,
+		Transport:     strings.TrimSpace(*transportFlag),
+		Container:     strings.TrimSpace(*containerFlag),
+		SSHTarget:     strings.TrimSpace(*sshTargetFlag),
+		SSHOpts:       append([]string(nil), sshOptsFlag...),
+		RemoteSocket:  strings.TrimSpace(*remoteSocketFlag),
+		WorkspaceRoot: strings.TrimSpace(*wsRootFlag),
 	}
-	srv := newMCPServer(cfg, operator.NewIPCClient(cfg.SocketPath))
+	client, err := buildMCPClient(cfg)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "agent-devcontainers-orchestrator-mcp config error: %v\n", err)
+		os.Exit(1)
+	}
+	srv := newMCPServer(cfg, client)
 	if err := srv.serveStdio(context.Background(), os.Stdin, os.Stdout); err != nil {
 		fmt.Fprintf(os.Stderr, "agent-devcontainers-orchestrator-mcp error: %v\n", err)
 		os.Exit(1)
 	}
+}
+
+func buildMCPClient(cfg serverConfig) (contracts.EngineClient, error) {
+	transport := operator.TransportMode(strings.ToLower(strings.TrimSpace(cfg.Transport)))
+	if transport == "" || transport == operator.TransportUnix {
+		return operator.NewIPCClient(cfg.SocketPath), nil
+	}
+	sock := strings.TrimSpace(cfg.RemoteSocket)
+	if sock == "" {
+		sock = strings.TrimSpace(cfg.SocketPath)
+	}
+	container := strings.TrimSpace(cfg.Container)
+	if container == "" {
+		container = "devcontainer-orchestrator"
+	}
+	return operator.NewStdioProxyClient(operator.StdioProxyConfig{
+		Transport:  transport,
+		SocketPath: sock,
+		Container:  container,
+		SSHTarget:  cfg.SSHTarget,
+		SSHOpts:    append([]string(nil), cfg.SSHOpts...),
+	})
 }
 
 func (s *mcpServer) serveStdio(parentCtx context.Context, in io.Reader, out io.Writer) error {
@@ -197,6 +263,7 @@ func (s *mcpServer) handleRequest(ctx context.Context, req jsonRPCRequest) jsonR
 				"name":    "agent-devcontainers-orchestrator-mcp",
 				"version": "1.0.0",
 			},
+			"instructions": strings.TrimSpace(mcpInstructions),
 		}
 	case "ping":
 		resp.Result = map[string]any{}
@@ -278,6 +345,13 @@ func (s *mcpServer) callTool(ctx context.Context, name string, rawArgs json.RawM
 		}
 		var out contracts.ProjectCreateResponse
 		return s.ipcCallJSON(ctx, contracts.MethodProjectCreate, req, &out)
+	case "project_clone":
+		var req contracts.ProjectCloneRequest
+		if err := json.Unmarshal(rawArgs, &req); err != nil {
+			return invalidArgs(err)
+		}
+		var out contracts.ProjectCloneResponse
+		return s.ipcCallJSON(ctx, contracts.MethodProjectClone, req, &out)
 	case "project_sync":
 		var req contracts.ProjectSyncRequest
 		if err := json.Unmarshal(rawArgs, &req); err != nil {
@@ -296,6 +370,11 @@ func (s *mcpServer) callTool(ctx context.Context, name string, rawArgs json.RawM
 		var req contracts.AcquireRequest
 		if err := json.Unmarshal(rawArgs, &req); err != nil {
 			return invalidArgs(err)
+		}
+		var err error
+		req, err = prepareAcquireRequest(req, s.cfg.WorkspaceRoot)
+		if err != nil {
+			return toolErrResult(err)
 		}
 		if s.cfg.HolderPrefix != "" {
 			req.Holder = applyHolderPrefix(s.cfg.HolderPrefix, req.Holder)
@@ -609,8 +688,12 @@ func toolErrResult(err error) mcpCallResult {
 		if ee.Key != "" {
 			b.WriteString("\nKey: " + ee.Key)
 		}
-		if ee.Hint != "" {
-			b.WriteString("\nHint: " + ee.Hint)
+		hint := ee.Hint
+		if hint == "" {
+			hint = contracts.DefaultHint(ee.Code)
+		}
+		if hint != "" {
+			b.WriteString("\nHint: " + hint)
 		}
 		if ee.Retryable {
 			b.WriteString("\nRetryable: true")
@@ -669,10 +752,10 @@ func buildTools() []toolSpec {
 			ro: true,
 			tool: mcpTool{
 				Name:        "slot_read",
-				Description: "Read a file or line slice from an active slot or @main via a --network none helper container. Returns full-file sha256 for CAS edits with slot_edit.",
+				Description: "Read a file or line slice from an active slot or @main via a --network none helper container. Auto-clones/fetches owner/repo on @main. Returns full-file sha256 for CAS edits with slot_edit.",
 				InputSchema: schemaObj(map[string]any{
 					"target":     strProp("Active slot_id or '@main' for read-only default branch inspection"),
-					"project":    strProp("Project identifier: owner/repo slug, client path, sticky label, or 8-hex project_key (required when target is '@main')"),
+					"project":    strProp("Project identifier: owner/repo slug (auto-cloned on @main), client path, sticky label, or 8-hex project_key (required when target is '@main')"),
 					"path":       strProp("Relative file path inside /workspaces"),
 					"start_line": intProp("Optional 1-based start line"),
 					"end_line":   intProp("Optional 1-based inclusive end line"),
@@ -687,7 +770,7 @@ func buildTools() []toolSpec {
 				Description: "Search text files in an active slot or @main using a Go regular expression, skipping .git directories and binary files.",
 				InputSchema: schemaObj(map[string]any{
 					"target":  strProp("Active slot_id or '@main'"),
-					"project": strProp("Project identifier: owner/repo slug, client path, sticky label, or 8-hex project_key (required when target is '@main')"),
+					"project": strProp("Project identifier: owner/repo slug (auto-cloned on @main), client path, sticky label, or 8-hex project_key (required when target is '@main')"),
 					"pattern": strProp("Go regular expression pattern"),
 					"subdir":  strProp("Optional relative subdirectory to search"),
 					"path":    strProp("Optional relative path filter"),
@@ -701,7 +784,7 @@ func buildTools() []toolSpec {
 				Description: "Find files matching a glob pattern (supports '**') inside an active slot or @main.",
 				InputSchema: schemaObj(map[string]any{
 					"target":  strProp("Active slot_id or '@main'"),
-					"project": strProp("Project identifier: owner/repo slug, client path, sticky label, or 8-hex project_key (required when target is '@main')"),
+					"project": strProp("Project identifier: owner/repo slug (auto-cloned on @main), client path, sticky label, or 8-hex project_key (required when target is '@main')"),
 					"pattern": strProp("Glob pattern such as '**/*.go'"),
 					"subdir":  strProp("Optional relative subdirectory"),
 				}, "target", "pattern"),
@@ -714,7 +797,7 @@ func buildTools() []toolSpec {
 				Description: "Run safe git diff inside an active slot or @main, optionally scoped to a sub-repository directory.",
 				InputSchema: schemaObj(map[string]any{
 					"target":    strProp("Active slot_id or '@main'"),
-					"project":   strProp("Project identifier: owner/repo slug, client path, sticky label, or 8-hex project_key (required when target is '@main')"),
+					"project":   strProp("Project identifier: owner/repo slug (auto-cloned on @main), client path, sticky label, or 8-hex project_key (required when target is '@main')"),
 					"subdir":    strProp("Optional relative repository subdirectory"),
 					"max_bytes": intProp("Optional maximum diff output bytes"),
 				}, "target"),
@@ -734,7 +817,7 @@ func buildTools() []toolSpec {
 			ro: true,
 			tool: mcpTool{
 				Name:        "doctor",
-				Description: "Check Docker socket, cgroups v2, STATE_DIR/PROJECTS_ROOT, 0600 auth file permissions, config security validation, and optional live GitHub token check.",
+				Description: "Check Docker socket, cgroups v2, STATE_DIR/PROJECTS_ROOT, identity profiles, optional 0600 auth file overrides, config security validation, and optional live forge token check.",
 				InputSchema: schemaObj(map[string]any{
 					"project": strProp("Optional project identifier: owner/repo slug, client path, sticky label, or 8-hex project_key"),
 					"live":    boolProp("Verify forge credentials against remote API"),
@@ -747,7 +830,7 @@ func buildTools() []toolSpec {
 				Name:        "init",
 				Description: "Generate .devcontainer/agent-devcontainer/ templates (.gitignore, devcontainer.json, README.md, AGENTS.md) without modifying existing team files.",
 				InputSchema: schemaObj(map[string]any{
-					"project": strProp("Project identifier: owner/repo slug, client path, sticky label, or 8-hex project_key"),
+					"project": strProp("Project identifier: owner/repo slug (auto-cloned when missing), client path, sticky label, or 8-hex project_key"),
 					"force":   boolProp("Overwrite existing files inside .devcontainer/agent-devcontainer/"),
 				}, "project"),
 			},
@@ -756,9 +839,9 @@ func buildTools() []toolSpec {
 			ro: false,
 			tool: mcpTool{
 				Name:        "project_create",
-				Description: "Create a fresh git init -b main repository under PROJECTS_ROOT and initialize .devcontainer/agent-devcontainer/ templates.",
+				Description: "Create a fresh git init -b main repository under the daemon project root and initialize .devcontainer/agent-devcontainer/ templates.",
 				InputSchema: schemaObj(map[string]any{
-					"name":   strProp("Project directory name under PROJECTS_ROOT"),
+					"name":   strProp("Project directory name"),
 					"holder": strProp("Optional holder identifier"),
 				}, "name"),
 			},
@@ -766,10 +849,20 @@ func buildTools() []toolSpec {
 		{
 			ro: false,
 			tool: mcpTool{
-				Name:        "project_sync",
-				Description: "Import a file map or tar.gz base64 archive into PROJECTS_ROOT, stripping .env, *.pem, *.key, and .git/ before initializing git main.",
+				Name:        "project_clone",
+				Description: "Clone or refresh a repository (owner/repo slug or HTTPS/SSH remote URL) into the daemon's managed project cache using configured identity profiles.",
 				InputSchema: schemaObj(map[string]any{
-					"name":           strProp("Target project name under PROJECTS_ROOT"),
+					"repo": strProp("Repository slug (owner/repo) or HTTPS/SSH remote URL"),
+				}, "repo"),
+			},
+		},
+		{
+			ro: false,
+			tool: mcpTool{
+				Name:        "project_sync",
+				Description: "Import a file map or tar.gz base64 archive into the daemon project root, stripping .env, *.pem, *.key, and .git/ before initializing git main.",
+				InputSchema: schemaObj(map[string]any{
+					"name":           strProp("Target project name"),
 					"files":          map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "Map of relative path to UTF-8 file contents"},
 					"archive_base64": strProp("Base64-encoded tar.gz archive"),
 					"remote_url":     strProp("Optional origin remote URL"),
@@ -791,9 +884,9 @@ func buildTools() []toolSpec {
 			ro: false,
 			tool: mcpTool{
 				Name:        "acquire",
-				Description: "Acquire or create an isolated active slot. agent-devcontainers-orchestrator-mcp holds lease_token internally for the stdio session. Supports project repos or raw inline_json sandbox configs.",
+				Description: "Acquire or create an isolated active slot. agent-devcontainers-orchestrator-mcp holds lease_token internally for the stdio session. Auto-clones owner/repo projects, transfers local .devcontainer/ configs when present, and supports inline_json sandboxes.",
 				InputSchema: schemaObj(map[string]any{
-					"project":     strProp("Project identifier: owner/repo slug, client path, sticky label, or 8-hex project_key (omit when using inline_json)"),
+					"project":     strProp("Project identifier: owner/repo slug (auto-cloned when missing), client path, sticky label, or 8-hex project_key (optional with inline_json)"),
 					"holder":      strProp("Holder identifier (prefixed automatically if --holder-prefix is set)"),
 					"session_id":  strProp("Optional session ID stored as sha256"),
 					"slot_id":     strProp("Optional specific slot ID to acquire or reuse"),
@@ -803,7 +896,17 @@ func buildTools() []toolSpec {
 					"fresh_db":    boolProp("Reset customizations.agentDevcontainer.dataVolumes"),
 					"refresh":     boolProp("Rebuild image with --build-no-cache"),
 					"allow_hosts": strArrayProp("Extra egress domains allowed for this lease only"),
-					"inline_json": strProp("Raw devcontainer.json string for folderless ephemeral sandbox"),
+					"inline_json": strProp("Raw devcontainer.json string for standalone ephemeral sandbox or combined with project"),
+					"config_source": map[string]any{
+						"type":        "string",
+						"enum":        []string{"auto", "local", "remote"},
+						"description": "Configuration source: 'auto' (default: local .devcontainer/, else remote), 'local', or 'remote' (use only to ignore local .devcontainer/ edits explicitly)",
+					},
+					"devcontainer_files": map[string]any{
+						"type":                 "object",
+						"additionalProperties": map[string]any{"type": "string"},
+						"description":          "Optional map of relative .devcontainer/ file paths to UTF-8 contents (auto-populated from local .devcontainer/ when omitted unless config_source is 'remote')",
+					},
 				}, "holder"),
 			},
 		},

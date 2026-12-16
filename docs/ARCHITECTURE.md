@@ -9,31 +9,32 @@ The control plane never trusts project configurations or slot workloads with hos
 
 | Package / Entrypoint | Responsibility |
 | :--- | :--- |
-| `cmd/devcontainer-orchestrator` | PID 1 daemon on `/run/devcontainer-orchestrator/orchestrator.sock`, CLI client, and `gateway` sidecar |
-| `cmd/agent-devcontainers-orchestrator-mcp` | JSON-RPC 2.0 MCP `stdio` server (`--ro`, `--rw`, `--holder-prefix`) |
+| `cmd/devcontainer-orchestrator` | PID 1 daemon on `/run/devcontainer-orchestrator/orchestrator.sock`, CLI client, `ipc` stdin/stdout bridge, and `gateway` sidecar |
+| `cmd/agent-devcontainers-orchestrator-mcp` | Thin host JSON-RPC 2.0 MCP `stdio` client (`--ro`, `--rw`, `--holder-prefix`, `--transport`, `--workspace-root`) |
 | `internal/contracts` | Shared DTOs, `SlotState` enum, error codes, `v1` telemetry structs, and interfaces |
-| `internal/config` | JSONC parser, config discovery, path normalization, deep merge, sanitized Compose writer |
-| `internal/validator` | Pre-CLI static security validator and post-`read-configuration` validator |
-| `internal/project` | Canonical `project_key`, `O_EXCL` sticky labels, `init`, `project_create`, `project_sync`, `set_remote` |
+| `internal/config` | JSONC parser, config discovery, `devcontainer_files` sanitization, SHA-256 hashing, build-path escape checks, deep merge, sanitized Compose writer |
+| `internal/validator` | Pre-CLI static security validator (including non-JSON `.devcontainer/` files) and post-`read-configuration` validator |
+| `internal/project` | Canonical `project_key`, `O_EXCL` sticky labels, `init`, `project_create`, `project_clone`, `EnsureRepo`, `project_sync`, `set_remote` |
 | `internal/scheduler` | Three-layer RAM scheduler, Admission Queue, and Linux cgroups v2 adapter |
 | `internal/cache` | Shared cache volume discovery and helper-container LRU + BuildKit pruner |
 | `internal/gateway` | `internal: true` networks, SSRF-safe HTTP/CONNECT proxy, `127.0.0.1:0` port mapper |
 | `internal/devcontainer` | Process-group isolated `@devcontainers/cli` and Docker CLI runner |
-| `internal/lease` | State persistence, state machine, `holder` quotas, `--wait` queue, Caller Lifeline |
+| `internal/lease` | State persistence, state machine, `config_source` + `snapshot/` builds, `holder` quotas, `--wait` queue, Caller Lifeline |
 | `internal/gitops` | Multi-repo clone/status, `ro`/`rw` enforcement, Squash and Merge delivery detection |
-| `internal/auth` | `agent.env` (`0600`), RAM `pin-vault`, App JWT, 1-exec token scoping, SSH signing |
+| `internal/auth` | `STATE_DIR/profiles.json`, optional `agent.env` (`0600`) overrides, RAM `pin-vault`, App JWT, 1-exec token scoping, SSH signing |
 | `internal/rescue` | Fast/Slow cleaners, bundle/patch/tar archiving, sanitized resume, inspect/annotate/purge |
-| `internal/slotfs` | Helper-container `O_NOFOLLOW` file operations, `@main` reads, and `git diff` |
-| `internal/operator` | Versioned `v1` JSON telemetry and administrative control API |
+| `internal/slotfs` | Helper-container `O_NOFOLLOW` file operations, `@main` auto-fetch/reads, and `git diff` |
+| `internal/operator` | Versioned `v1` JSON telemetry, administrative control API, and `StdioProxyClient` (`unix`/`docker`/`wsl`/`ssh`) |
 
 ---
 
 ## 2. Daemon, Unix-Socket IPC, and Caller Lifeline
 
-### 2.1 Single-Process Daemon Over Unix Socket
+### 2.1 Single-Process Daemon Over Unix Socket and `ipc` Bridge
 
 `devcontainer-orchestrator daemon` runs as PID 1 inside the `devcontainer-orchestrator` container and listens on `/run/devcontainer-orchestrator/orchestrator.sock` (mode `0600`).
 Both `devcontainer-orchestrator` CLI commands and `agent-devcontainers-orchestrator-mcp` (`stdio`) send JSON envelopes (`IPCRequest` / `IPCResponse`) over this socket.
+When `agent-devcontainers-orchestrator-mcp` runs on a host with `--transport docker|wsl|ssh`, `operator.StdioProxyClient` spawns `devcontainer-orchestrator ipc` inside the container, forwards one JSON line over stdin/stdout, and preserves Caller Lifeline by closing the socket on stdin EOF or cancellation.
 Centralizing requests in the daemon ensures one shared state for RAM reservations, `--wait` channels, `holder` quotas, and background cleaners.
 
 ### 2.2 Caller Lifeline
@@ -78,18 +79,20 @@ When `devcontainer-orchestrator daemon` starts, it scans `STATE_DIR/leases/*.jso
 
 ## 4. Config Discovery, Deep Merge, and Security Validator
 
-### 4.1 Discovery, Normalization, and Sanitized Compose Output
+### 4.1 Discovery, `config_source`, `snapshot/` Builds, and Sanitized Compose Output
 
-1. `config.Loader` discovers standalone `.devcontainer/agent-devcontainer/devcontainer.json`, base `../devcontainer.json` plus `.devcontainer/agent-devcontainer/devcontainer.json`, or raw inline JSON.
-2. `StripJSONC` removes `//` comments, `/* */` blocks, and trailing commas while preserving line numbers and string literals.
-3. Before merging, `Loader` resolves relative `build.dockerfile`, `build.context`, and `dockerComposeFile` paths against their own source file directory.
-4. Deep merge applies overlay scalar fields over base fields, merges maps (`containerEnv`, `remoteEnv`, `features`, `customizations`), and deduplicates arrays (`mounts`, `forwardPorts`, `dockerComposeFile`).
-5. `GenerateSlotConfig` writes sanitized Compose copies into `STATE_DIR/generated/<slot_id>/` with static `ports:` and disallowed fields stripped, plus an override layer injecting the workspace volume, `internal: true` network, proxy environment variables, memory limit, CPU limit (`cpus` / `--cpus`), parent cgroup, and OCI/slot labels.
+1. **Zero fallback image:** `config.Loader` discovers standalone `.devcontainer/agent-devcontainer/devcontainer.json`, base `../devcontainer.json` plus `.devcontainer/agent-devcontainer/devcontainer.json`, or raw `inline_json`. Missing `.devcontainer/` configs fail fast with `ERR_DEVCONTAINER_MISSING`.
+2. **`config_source` and `devcontainer_files`:** When `inline_json` is empty, `lease.Acquire` resolves `config_source` (`"auto"`, `"local"`, `"remote"`). `"auto"` prefers `devcontainer_files` supplied by the host client and falls back to `repoRoot/.devcontainer/`; `"remote"` ignores `devcontainer_files`. When both exist, `AcquireResponse` sets `differs_from_remote` from canonical SHA-256 hashes (excluding secret files and `.git/`).
+3. **Slot-scoped `snapshot/` build:** To keep the shared `/projects` cache clean and support `build.context: ".."` safely, `lease.Acquire` streams `git -C <repoRoot> archive HEAD` into `STATE_DIR/generated/<slot_id>/snapshot/` (rejecting symlinks), unpacks validated `devcontainer_files` into `snapshot/.devcontainer/`, runs build/up, and deletes `snapshot/` immediately afterward.
+4. **Warm-slot invalidation:** Parked slot reuse checks `DevcontainerSHA256` and `DevcontainerSource`, skipping reuse when local or remote `.devcontainer/` content changed.
+5. **`inline_json` + `project`:** `inline_json` runs standalone (`ephemeral=true`, `project_label=inline-<key>`) or combined with `project` (auto-cloning/mounting `/workspaces/<repo>` and keeping signing active).
+6. **Deep merge and sanitized Compose:** `StripJSONC` preserves line numbers while stripping comments and trailing commas. Before merging, `Loader` resolves relative `build.*` and `dockerComposeFile` paths, validates that all build/compose paths stay inside the allowed root, deep-merges overlays, and writes sanitized Compose files under `STATE_DIR/generated/<slot_id>/`.
 
 ### 4.2 Pre-CLI and Post-Read Security Validation
 
-`validator.Validator` executes `ValidateStatic` on raw JSONC and YAML files **before** `@devcontainers/cli read-configuration` runs, and executes `ValidatePostRead` on the resolved config afterward.
-It returns `ERR_CONFIG_VALIDATION` with file path, line number, key path, and remediation hint for:
+`validator.Validator` executes `ValidateStatic` on raw JSONC, YAML, and non-JSON `.devcontainer/` files (such as `Dockerfile` and scripts) **before** `@devcontainers/cli read-configuration` runs, and executes `ValidatePostRead` on the resolved config afterward.
+Both the host MCP client and daemon validate `devcontainer_files` (`<= 256` files, `<= 1 MiB` total keys+values, zero symlinks, zero `.env`/`*.env`/`.env.*`/`*.pem`/`*.key`/`.git/` entries, zero `..`/absolute paths, zero duplicate/case-colliding paths).
+`ValidateStatic` returns `ERR_CONFIG_VALIDATION` with file path, line number, key path, and remediation hint for:
 - Any `initializeCommand` (would run on the `devcontainer-orchestrator` host).
 - `devcontainer.json` escapes: `privileged: true`, `capAdd`, `securityOpt`, `runArgs` (`--privileged`, host namespaces, `-v`, `--volume`, `--mount`, `--cap-add`, `--security-opt`, `--device`), or `mounts` / `workspaceMount` using `type=bind`, host paths, or `docker.sock`.
 - Inline JSON local references: `build.*`, `dockerComposeFile`, `env_file`, `initializeCommand`, `./`, or `../`.
@@ -137,22 +140,26 @@ The scheduler prevents host OOM failures without dividing total RAM rigidly at `
 
 ---
 
-## 8. Project Identity, Auth, GitOps, and `Verified` Signing
+## 8. Project Identity, Auto-Clone, Auth Profiles, and `Verified` Signing
 
-### 8.1 Project Identity, Reference Mapping, and Four Start Scenarios
+### 8.1 Managed Project Cache (`ado-projects`), Auto-Clone, and Identity Mapping
 
-`project.Manager` canonicalizes each repository path (`EvalSymlinks` + `Abs`) and computes an 8-hex SHA-256 `project_key`.
-It claims a sticky label (`<name>` or `<name>_<key>` on collision) atomically via `O_EXCL` in `STATE_DIR/labels/`.
+By default, `deploy/docker-compose.yml` mounts the isolated Docker named volume `ado-projects:/projects` (`${PROJECTS_ROOT:-ado-projects}:/projects`).
+Setting `PROJECTS_ROOT=/host/path` in `.env` switches `/projects` to an optional host bind-mount.
+`project.Manager` canonicalizes each repository path (`EvalSymlinks` + `Abs`), computes an 8-hex SHA-256 `project_key`, and claims a sticky label (`<name>` or `<name>_<key>` on collision) atomically via `O_EXCL` in `STATE_DIR/labels/`.
+`ProjectCloner.EnsureRepo` and `Clone` (`project_clone`) normalize `owner/repo` slugs and HTTPS/SSH remote URLs, serialize per-repo git operations, inject RAM forge tokens transiently via `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_0`/`GIT_CONFIG_VALUE_0` (`GIT_TERMINAL_PROMPT=0`), mark daemon-owned mirrors with `.git/ado-mirror`, and fast-forward or update mirrors automatically on `acquire`, `init`, and `@main` reads.
+If a matching RAM forge key is locked, `EnsureRepo` and `acquire` fail fast with `ERR_RAM_LOCKED` (`auth-unlock --key <key>` hint).
 Both CLI commands and `agent-devcontainers-orchestrator-mcp` resolve `--project` / `project` inputs against `PROJECTS_ROOT`:
 - Exact path on `devcontainer-orchestrator`, 8-hex `project_key`, or sticky `project_label`.
-- `owner/repo` slugs matched against `PROJECTS_ROOT/<owner>/<repo>`, registered `.git/config` `origin` remotes, or a non-conflicting `PROJECTS_ROOT/<repo>`.
+- `owner/repo` slugs matched origin-first against `PROJECTS_ROOT/<owner>/<repo>`, registered `.git/config` `origin` remotes, or a non-conflicting `PROJECTS_ROOT/<repo>`.
 - Client host paths (Windows drive paths, UNC shares, macOS `/Users/...`, Linux `/opt/...`) mapped by workspace marker tail or unique repository basename after rejecting `..` traversal.
 
-`project.Manager` powers `init`, `project_create` (`git init -b main` + initial commit), `project_sync` (`files` or `archive_base64`, stripping `.env`, `*.env`, `*.pem`, `*.key`, and `.git/`), and `set_remote`.
+`project.Manager` also powers `init`, `project_create` (`git init -b main` + initial commit), `project_sync` (`files` or `archive_base64`, stripping `.env`, `*.env`, `*.pem`, `*.key`, and `.git/`), and `set_remote`.
 
-### 8.2 Credentials and Token Scoping
+### 8.2 Identity Profiles (`STATE_DIR/profiles.json`), Optional `agent.env`, and Token Scoping
 
-- `.devcontainer/agent-devcontainer/agent.env` (required mode `0600`) defines `GIT_USER_NAME`, `GIT_USER_EMAIL`, `FORGE_AUTH=token|app`, optional `FORGE_SECRET_SOURCE=ram|file` (default `ram`), optional `FORGE_SECRET_KEY=<name>`, and optional `GIT_SIGNING_SOURCE=ram|file|auto` (`GIT_SIGNING_KEY` / `GIT_SIGNING_KEY_FILE`). Missing Git identity blocks container start and commits.
+- **`STATE_DIR/profiles.json` (primary):** Maps case-insensitive `path.Match` remote patterns (such as `github.com/org/*` or shorthand `org/*`) to `git_user_name`, `git_user_email`, `forge_auth` (`token|app`), `forge_secret_source` (`ram|file`), `forge_secret_key`, `git_signing_source` (`ram|file|auto`), and `git_signing_key`. Plaintext tokens (`ghp_*`, `github_pat_*`), `gh_token` fields, and PEM headers are strictly rejected on load.
+- **`.devcontainer/agent-devcontainer/agent.env` (optional per-repo override, mode `0600`):** Non-empty keys in `agent.env` override matched profile fields per key, or act standalone when no profile matches. Missing Git identity blocks container start and commits (`ERR_IDENTITY_MISSING`).
 - **`FORGE_SECRET_SOURCE=ram` (default):** `devcontainer-orchestrator auth-unlock (--key <name> | --project <id>) [--kind forge|signing]` reads secrets from stdin and stores them only in daemon RAM and `tmpfs` (`/run/devcontainer-orchestrator/ram-tokens/<secret_key>` or `ram-signing/<signing_key>`, mode `0600`). Both PATs (`FORGE_AUTH=token`) and GitHub App RSA PEMs (`FORGE_AUTH=app`) work with zero secret files on disk.
 - **`FORGE_SECRET_SOURCE=file`:** Reads `GH_TOKEN` from `agent.env` (`0600`) for `FORGE_AUTH=token`, or `FORGE_APP_KEY_FILE` (`*.pem`/`*.key`, mode `0600`) for `FORGE_AUTH=app`.
 - Forge tokens are injected strictly into explicit engine-mediated Git/forge operations for a single command and redacted from all logs. Tokens never enter untrusted `slot_exec` environments.
@@ -164,9 +171,9 @@ Both CLI commands and `agent-devcontainers-orchestrator-mcp` resolve `--project`
 
 ### 9.1 `slotfs` and `agent-devcontainers-orchestrator-mcp`
 
-- `slotfs` runs all file operations (`read`, `grep`, `glob`, `write`, `edit` with `expected_sha256` CAS, `put`, `get`) and safe `git diff` inside a short-lived `--rm --network none` helper container running the `devcontainer-orchestrator` image, requiring zero scripting runtimes inside user slot images.
+- `slotfs` runs all file operations (`read`, `grep`, `glob`, `write`, `edit` with `expected_sha256` CAS, `put`, `get`) and safe `git diff` inside a short-lived `--rm --network none` helper container running the `devcontainer-orchestrator` image, requiring zero scripting runtimes inside user slot images. On `@main`, `slotfs` invokes `EnsureRepo` so remote commits are fetched before reading.
 - `O_NOFOLLOW` path checks block symlink escapes outside `/workspaces/`. Writes are blocked on `@main`, `.git/` internals, and `ro` sub-repositories, while `.devcontainer/` and local `.env` remain editable inside the slot volume.
-- `agent-devcontainers-orchestrator-mcp` exposes self-documenting `--ro` and `--rw` tools over JSON-RPC 2.0 `stdio`, with `--holder-prefix <name>` enforcing hierarchical ownership on `acquire`, `release`, `park`, `resume`, and `slot_exec`.
+- `agent-devcontainers-orchestrator-mcp` embeds `instructions.md` (`<= 15` lines) in `initialize`, exposes `6` `--ro` and `28` `--rw` tools (including `project_clone`) over JSON-RPC 2.0 `stdio`, runs as a thin host client (`--transport unix|docker|wsl|ssh`) that scans local `.devcontainer/` (stripping secrets and rejecting symlinks via `os.Lstat`) and extracts sanitized `ProjectRemoteHint`, and enforces `--holder-prefix <name>` ownership on `acquire`, `release`, `park`, `resume`, and `slot_exec`.
 - `agent-devcontainers-orchestrator-mcp` stores `lease_token` strictly inside its `stdio` session memory, injects it automatically on `slot_exec`, and omits `lease_token` from LLM tool schemas and tool responses.
 
 ### 9.2 Quotas, Activity Leases, Delivery, and `rescue`

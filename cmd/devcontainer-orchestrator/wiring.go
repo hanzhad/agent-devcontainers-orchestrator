@@ -147,6 +147,8 @@ func buildDaemonHandlers(cfg daemonRuntimeConfig) (*DaemonHandlers, error) {
 	authMgr := auth.New(auth.Config{
 		StateDir: cfg.StateDir,
 	})
+	projMgr.SetTokenResolver(authMgr.ResolveForgeTokenForRemote)
+	projMgr.SetRepoTokenResolver(authMgr.ResolveForgeTokenForRepo)
 	gitMgr := gitops.New(gitops.Config{
 		EngineImage: cfg.EngineImage,
 	})

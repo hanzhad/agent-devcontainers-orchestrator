@@ -5,12 +5,16 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/contracts"
+	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/operator"
 )
 
 type stubEngineClient struct {
@@ -20,15 +24,22 @@ type stubEngineClient struct {
 	lastResume   *contracts.ResumeRequest
 	lastRelease  *contracts.ReleaseRequest
 	lastExec     *contracts.ExecRequest
+	lastClone    *contracts.ProjectCloneRequest
 	slots        []contracts.SlotTelemetryV1
 	blockAcquire chan struct{}
 	acquireCtxCh chan context.Context
+	nextErr      error
 }
 
 func (s *stubEngineClient) Call(ctx context.Context, method string, req any, resp any) error {
 	s.mu.Lock()
 	s.calls = append(s.calls, method)
+	err := s.nextErr
+	s.nextErr = nil
 	s.mu.Unlock()
+	if err != nil {
+		return err
+	}
 
 	switch method {
 	case contracts.MethodStatus:
@@ -88,6 +99,19 @@ func (s *stubEngineClient) Call(ctx context.Context, method string, req any, res
 		out.ExitCode = 0
 		out.Stdout = "ok\n"
 		return nil
+	case contracts.MethodProjectClone:
+		r := req.(contracts.ProjectCloneRequest)
+		s.mu.Lock()
+		s.lastClone = &r
+		s.mu.Unlock()
+		out := resp.(*contracts.ProjectCloneResponse)
+		out.ProjectKey = "abcd1234"
+		out.ProjectLabel = "demo"
+		out.RepoRoot = "/projects/acme/demo"
+		out.RemoteURL = "https://github.com/acme/demo.git"
+		out.Branch = "main"
+		out.Cloned = true
+		return nil
 	case contracts.MethodFS:
 		r := req.(contracts.SlotFSRequest)
 		if r.Path == "bad.json" {
@@ -146,6 +170,25 @@ func TestAgentMCP_ROAndRWModes(t *testing.T) {
 		t.Fatalf("expected 4 responses (notification silent), got %d", len(resps))
 	}
 
+	// initialize returns embedded instructions <= 15 lines
+	initBytes, _ := json.Marshal(resps["1"].Result)
+	var initRes struct {
+		Instructions string `json:"instructions"`
+	}
+	_ = json.Unmarshal(initBytes, &initRes)
+	if strings.TrimSpace(initRes.Instructions) == "" {
+		t.Fatal("expected initialize response to include non-empty instructions")
+	}
+	lines := strings.Split(strings.TrimSpace(initRes.Instructions), "\n")
+	if len(lines) > 15 {
+		t.Fatalf("expected initialize instructions <= 15 lines, got %d:\n%s", len(lines), initRes.Instructions)
+	}
+	for _, kw := range []string{"acquire", "config_source", "project_clone", "inline_json", "ERR_DEVCONTAINER_MISSING", "ERR_RAM_LOCKED", "auth-unlock"} {
+		if !strings.Contains(initRes.Instructions, kw) {
+			t.Fatalf("initialize instructions missing %q:\n%s", kw, initRes.Instructions)
+		}
+	}
+
 	// tools/list in --ro mode exposes only 6 read-only tools
 	listBytes, _ := json.Marshal(resps["2"].Result)
 	var listRes struct {
@@ -177,16 +220,20 @@ func TestAgentMCP_ROAndRWModes(t *testing.T) {
 		t.Fatalf("expected slot_read to succeed, got %+v", callRead)
 	}
 
-	// --rw exposes all 27 tools
+	// --rw exposes all 28 tools (including project_clone)
 	rwSrv := newMCPServer(serverConfig{ReadOnly: false}, client)
 	rwResps := runStdioSession(t, rwSrv, `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`)
 	listBytes, _ = json.Marshal(rwResps["1"].Result)
 	listRes = struct{ Tools []mcpTool `json:"tools"` }{}
 	_ = json.Unmarshal(listBytes, &listRes)
-	if len(listRes.Tools) != 27 {
-		t.Fatalf("expected 27 --rw tools, got %d", len(listRes.Tools))
+	if len(listRes.Tools) != 28 {
+		t.Fatalf("expected 28 --rw tools, got %d", len(listRes.Tools))
 	}
+	foundClone := false
 	for _, tool := range listRes.Tools {
+		if tool.Name == "project_clone" {
+			foundClone = true
+		}
 		if tool.Name == "slot_exec" {
 			props := tool.InputSchema["properties"].(map[string]any)
 			if _, hasTok := props["lease_token"]; hasTok {
@@ -197,6 +244,9 @@ func TestAgentMCP_ROAndRWModes(t *testing.T) {
 				t.Fatalf("unexpected slot_exec required fields: %v", reqList)
 			}
 		}
+	}
+	if !foundClone {
+		t.Fatal("expected project_clone tool in --rw tools/list")
 	}
 }
 
@@ -451,4 +501,467 @@ func TestAgentMCP_HolderPrefixBlocksSlotFSMutations(t *testing.T) {
 			t.Fatalf("expected operation %s to succeed, got %+v", id, res)
 		}
 	}
+}
+
+func TestAgentMCP_AcquireSchemaAndNoManualCloneOrMandatoryAgentEnv(t *testing.T) {
+	srv := newMCPServer(serverConfig{ReadOnly: false}, &stubEngineClient{})
+	resps := runStdioSession(t, srv, `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`)
+	listBytes, _ := json.Marshal(resps["1"].Result)
+	var listRes struct {
+		Tools []mcpTool `json:"tools"`
+	}
+	_ = json.Unmarshal(listBytes, &listRes)
+
+	var acquireTool *mcpTool
+	for i := range listRes.Tools {
+		tool := &listRes.Tools[i]
+		lowerDesc := strings.ToLower(tool.Description)
+		if strings.Contains(lowerDesc, "git clone") || strings.Contains(lowerDesc, "agent.env") {
+			t.Fatalf("tool %q description must not mention manual git clone or mandatory agent.env: %q", tool.Name, tool.Description)
+		}
+		if props, ok := tool.InputSchema["properties"].(map[string]any); ok {
+			for pname, rawProp := range props {
+				if pm, ok := rawProp.(map[string]any); ok {
+					if d, ok := pm["description"].(string); ok {
+						ld := strings.ToLower(d)
+						if strings.Contains(ld, "git clone") || strings.Contains(ld, "agent.env") {
+							t.Fatalf("tool %q property %q description must not mention manual git clone or mandatory agent.env: %q", tool.Name, pname, d)
+						}
+					}
+				}
+			}
+		}
+		if tool.Name == "acquire" {
+			acquireTool = tool
+		}
+	}
+	if acquireTool == nil {
+		t.Fatal("acquire tool not found")
+	}
+
+	props := acquireTool.InputSchema["properties"].(map[string]any)
+	csProp, ok := props["config_source"].(map[string]any)
+	if !ok {
+		t.Fatal("acquire schema missing config_source property")
+	}
+	enumRaw, ok := csProp["enum"].([]any)
+	if !ok || len(enumRaw) != 3 || enumRaw[0] != "auto" || enumRaw[1] != "local" || enumRaw[2] != "remote" {
+		t.Fatalf("unexpected config_source enum: %#v", csProp["enum"])
+	}
+	if _, ok := props["devcontainer_files"].(map[string]any); !ok {
+		t.Fatal("acquire schema missing devcontainer_files property")
+	}
+}
+
+func TestAgentMCP_ProjectCloneAndErrorHints(t *testing.T) {
+	client := &stubEngineClient{}
+	srv := newMCPServer(serverConfig{ReadOnly: false}, client)
+
+	resps := runStdioSession(t, srv,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"project_clone","arguments":{"repo":"acme/demo"}}}`,
+	)
+	b, _ := json.Marshal(resps["1"].Result)
+	var cloneRes mcpCallResult
+	_ = json.Unmarshal(b, &cloneRes)
+	if cloneRes.IsError {
+		t.Fatalf("project_clone failed: %+v", cloneRes)
+	}
+	if client.lastClone == nil || client.lastClone.Repo != "acme/demo" {
+		t.Fatalf("expected project_clone request forwarded, got %+v", client.lastClone)
+	}
+	if !strings.Contains(cloneRes.Content[0].Text, `"cloned": true`) {
+		t.Fatalf("unexpected project_clone response: %s", cloneRes.Content[0].Text)
+	}
+
+	// ERR_DEVCONTAINER_MISSING and ERR_RAM_LOCKED preserve hints cleanly
+	client.nextErr = contracts.NewDevcontainerMissingError("no devcontainer.json found")
+	missResps := runStdioSession(t, srv,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"acquire","arguments":{"project":"acme/demo","holder":"h1"}}}`,
+	)
+	b, _ = json.Marshal(missResps["2"].Result)
+	var missRes mcpCallResult
+	_ = json.Unmarshal(b, &missRes)
+	if !missRes.IsError || !strings.Contains(missRes.Content[0].Text, "ERR_DEVCONTAINER_MISSING") || !strings.Contains(missRes.Content[0].Text, "inline_json") {
+		t.Fatalf("expected ERR_DEVCONTAINER_MISSING with hint, got %+v", missRes)
+	}
+
+	client.nextErr = contracts.NewRAMLockedError("org-agent", contracts.SecretKindForge, "")
+	lockResps := runStdioSession(t, srv,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"acquire","arguments":{"project":"acme/demo","holder":"h1"}}}`,
+	)
+	b, _ = json.Marshal(lockResps["3"].Result)
+	var lockRes mcpCallResult
+	_ = json.Unmarshal(b, &lockRes)
+	if !lockRes.IsError || !strings.Contains(lockRes.Content[0].Text, "ERR_RAM_LOCKED") || !strings.Contains(lockRes.Content[0].Text, "auth-unlock --key org-agent") {
+		t.Fatalf("expected ERR_RAM_LOCKED with auth-unlock hint, got %+v", lockRes)
+	}
+}
+
+func TestAgentMCP_TransportClientWiring(t *testing.T) {
+	unixClient, err := buildMCPClient(serverConfig{Transport: "unix", SocketPath: "/tmp/ado.sock"})
+	if err != nil {
+		t.Fatalf("buildMCPClient unix failed: %v", err)
+	}
+	if _, ok := unixClient.(*operator.IPCClient); !ok {
+		t.Fatalf("expected *operator.IPCClient for unix transport, got %T", unixClient)
+	}
+
+	dockerClient, err := buildMCPClient(serverConfig{
+		Transport:    "docker",
+		Container:    "ado-daemon",
+		RemoteSocket: "/run/ado/custom.sock",
+	})
+	if err != nil {
+		t.Fatalf("buildMCPClient docker failed: %v", err)
+	}
+	proxyDocker, ok := dockerClient.(*operator.StdioProxyClient)
+	if !ok {
+		t.Fatalf("expected *operator.StdioProxyClient for docker, got %T", dockerClient)
+	}
+	bin, args, err := proxyDocker.BuildArgs()
+	if err != nil || bin != "docker" || len(args) < 6 || args[len(args)-1] != "/run/ado/custom.sock" {
+		t.Fatalf("unexpected docker proxy args: bin=%q args=%v err=%v", bin, args, err)
+	}
+
+	wslClient, err := buildMCPClient(serverConfig{Transport: "wsl", Container: "ado-daemon"})
+	if err != nil {
+		t.Fatalf("buildMCPClient wsl failed: %v", err)
+	}
+	bin, _, err = wslClient.(*operator.StdioProxyClient).BuildArgs()
+	if err != nil || bin != "wsl.exe" {
+		t.Fatalf("unexpected wsl proxy bin=%q err=%v", bin, err)
+	}
+
+	sshClient, err := buildMCPClient(serverConfig{
+		Transport: "ssh",
+		Container: "ado-daemon",
+		SSHTarget: "alice@vps.example",
+		SSHOpts:   []string{"-p", "2222"},
+	})
+	if err != nil {
+		t.Fatalf("buildMCPClient ssh failed: %v", err)
+	}
+	bin, args, err = sshClient.(*operator.StdioProxyClient).BuildArgs()
+	if err != nil || bin != "ssh" || len(args) < 4 || args[1] != "-p" || args[2] != "2222" {
+		t.Fatalf("unexpected ssh proxy args: bin=%q args=%v err=%v", bin, args, err)
+	}
+
+	if _, err := buildMCPClient(serverConfig{Transport: "ssh", Container: "ado-daemon"}); err == nil {
+		t.Fatal("expected error when ssh transport has empty --ssh-target")
+	}
+	if _, err := buildMCPClient(serverConfig{Transport: "bogus"}); err == nil {
+		t.Fatal("expected error for unsupported transport")
+	}
+}
+
+func TestAgentMCP_LocalDevcontainerScan(t *testing.T) {
+	wsRoot := t.TempDir()
+	repoDir := filepath.Join(wsRoot, "acme", "svc")
+	dcDir := filepath.Join(repoDir, ".devcontainer")
+	subDir := filepath.Join(dcDir, "agent-devcontainer")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repoDir, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dcDir, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, ".git", "config"), []byte("[remote \"origin\"]\n\turl = https://x-access-token:ghp_secret123@github.com/acme/svc.git\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dcDir, "devcontainer.json"), []byte(`{"image":"ubuntu:24.04","build":{"context":"..","dockerfile":"Dockerfile"}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dcDir, "Dockerfile"), []byte("FROM ubuntu:24.04\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Secret files & .git inside .devcontainer must be stripped silently during auto-scan
+	for _, secretRel := range []string{
+		".env",
+		"dev.env",
+		".env.local",
+		"cert.pem",
+		"priv.key",
+		"agent-devcontainer/agent.env",
+		".git/HEAD",
+	} {
+		if err := os.WriteFile(filepath.Join(dcDir, filepath.FromSlash(secretRel)), []byte("SECRET=1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	client := &stubEngineClient{}
+	srv := newMCPServer(serverConfig{ReadOnly: false, WorkspaceRoot: wsRoot}, client)
+
+	// 1. Auto-scan via owner/repo + workspace-root fallback + sanitized ProjectRemoteHint
+	resps := runStdioSession(t, srv,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"acquire","arguments":{"project":"acme/svc","holder":"h1"}}}`,
+	)
+	b, _ := json.Marshal(resps["1"].Result)
+	var acqRes mcpCallResult
+	_ = json.Unmarshal(b, &acqRes)
+	if acqRes.IsError {
+		t.Fatalf("acquire auto-scan failed: %+v", acqRes)
+	}
+	if client.lastAcquire == nil {
+		t.Fatal("expected acquire request")
+	}
+	if client.lastAcquire.ProjectRemoteHint != "https://github.com/acme/svc.git" {
+		t.Fatalf("ProjectRemoteHint = %q, want sanitized https://github.com/acme/svc.git", client.lastAcquire.ProjectRemoteHint)
+	}
+	if got := client.lastAcquire.DevcontainerFiles["devcontainer.json"]; !strings.Contains(got, `"ubuntu:24.04"`) {
+		t.Fatalf("missing devcontainer.json in scanned files: %+v", client.lastAcquire.DevcontainerFiles)
+	}
+	if got := client.lastAcquire.DevcontainerFiles["Dockerfile"]; got != "FROM ubuntu:24.04\n" {
+		t.Fatalf("missing Dockerfile in scanned files: %+v", client.lastAcquire.DevcontainerFiles)
+	}
+	for _, stripped := range []string{".env", "dev.env", ".env.local", "cert.pem", "priv.key", "agent-devcontainer/agent.env", ".git/HEAD"} {
+		if _, exists := client.lastAcquire.DevcontainerFiles[stripped]; exists {
+			t.Fatalf("auto-scan must strip secret/.git file %q", stripped)
+		}
+	}
+
+	// 2. Bare repo name fallback via <wsRoot>/<repo> with conflicting origin rejection
+	bareRepo := filepath.Join(wsRoot, "bare-app")
+	if err := os.MkdirAll(filepath.Join(bareRepo, ".devcontainer"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(bareRepo, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bareRepo, ".git", "config"), []byte("[remote \"origin\"]\n\turl = git@github.com:other-org/bare-app.git\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bareRepo, ".devcontainer", "devcontainer.json"), []byte(`{"image":"alpine:3.20"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// owner-a/bare-app conflicts with other-org/bare-app -> must NOT scan bareRepo
+	client.lastAcquire = nil
+	_ = runStdioSession(t, srv,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"acquire","arguments":{"project":"owner-a/bare-app","holder":"h1"}}}`,
+	)
+	if len(client.lastAcquire.DevcontainerFiles) != 0 {
+		t.Fatalf("conflicting origin must not attach bare-app .devcontainer, got %+v", client.lastAcquire.DevcontainerFiles)
+	}
+	// bare name "bare-app" matches
+	_ = runStdioSession(t, srv,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"acquire","arguments":{"project":"bare-app","holder":"h1"}}}`,
+	)
+	if !strings.Contains(client.lastAcquire.DevcontainerFiles["devcontainer.json"], "alpine:3.20") {
+		t.Fatalf("bare repo fallback did not scan .devcontainer, got %+v", client.lastAcquire.DevcontainerFiles)
+	}
+
+	// 3. config_source="remote" skips local .devcontainer scan
+	_ = runStdioSession(t, srv,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"acquire","arguments":{"project":"acme/svc","holder":"h1","config_source":"remote"}}}`,
+	)
+	if len(client.lastAcquire.DevcontainerFiles) != 0 {
+		t.Fatalf("config_source=remote must send empty devcontainer_files, got %+v", client.lastAcquire.DevcontainerFiles)
+	}
+
+	// 4. inline_json skips local .devcontainer scan
+	_ = runStdioSession(t, srv,
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"acquire","arguments":{"project":"acme/svc","holder":"h1","inline_json":"{\"image\":\"busybox\"}"}}}`,
+	)
+	if len(client.lastAcquire.DevcontainerFiles) != 0 {
+		t.Fatalf("inline_json must skip local .devcontainer scan, got %+v", client.lastAcquire.DevcontainerFiles)
+	}
+
+	// 5. Explicit devcontainer_files rejects forbidden secrets and traversal on host client
+	badPayloads := []string{
+		`{"holder":"h1","devcontainer_files":{"devcontainer.json":"{}","agent.env":"GH_TOKEN=x"}}`,
+		`{"holder":"h1","devcontainer_files":{"devcontainer.json":"{}",".env":"A=1"}}`,
+		`{"holder":"h1","devcontainer_files":{"devcontainer.json":"{}","prod.env":"A=1"}}`,
+		`{"holder":"h1","devcontainer_files":{"devcontainer.json":"{}",".env.local":"A=1"}}`,
+		`{"holder":"h1","devcontainer_files":{"devcontainer.json":"{}","key.pem":"PEM"}}`,
+		`{"holder":"h1","devcontainer_files":{"devcontainer.json":"{}","priv.key":"KEY"}}`,
+		`{"holder":"h1","devcontainer_files":{"../escape":"bad"}}`,
+	}
+	for i, argsJSON := range badPayloads {
+		client.lastAcquire = nil
+		badResp := runStdioSession(t, srv,
+			`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"acquire","arguments":`+argsJSON+`}}`,
+		)
+		b, _ = json.Marshal(badResp["1"].Result)
+		var r mcpCallResult
+		_ = json.Unmarshal(b, &r)
+		if !r.IsError {
+			t.Fatalf("payload %d (%s) should be rejected on host client", i, argsJSON)
+		}
+		if client.lastAcquire != nil {
+			t.Fatalf("payload %d (%s) must not reach daemon IPC", i, argsJSON)
+		}
+	}
+
+	// 6. Symlink rejection on .devcontainer directory itself and on file inside .devcontainer
+	if runtime.GOOS != "windows" {
+		outside := t.TempDir()
+		if err := os.WriteFile(filepath.Join(outside, "secret.txt"), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// 6a. .devcontainer itself is a symlink
+		symRepo := filepath.Join(t.TempDir(), "sym-dc")
+		if err := os.MkdirAll(symRepo, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, filepath.Join(symRepo, ".devcontainer")); err != nil {
+			t.Fatal(err)
+		}
+		symResp := runStdioSession(t, srv,
+			`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"acquire","arguments":{"project":`+mustJSONString(t, symRepo)+`,"holder":"h1"}}}`,
+		)
+		b, _ = json.Marshal(symResp["1"].Result)
+		var r mcpCallResult
+		_ = json.Unmarshal(b, &r)
+		if !r.IsError || !strings.Contains(r.Content[0].Text, string(contracts.ErrPathEscape)) {
+			t.Fatalf("expected ERR_PATH_ESCAPE when .devcontainer is symlink, got %+v", r)
+		}
+
+		// 6b. Entry inside .devcontainer is a symlink
+		symFileRepo := filepath.Join(t.TempDir(), "sym-entry")
+		if err := os.MkdirAll(filepath.Join(symFileRepo, ".devcontainer"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(symFileRepo, ".devcontainer", "devcontainer.json"), []byte(`{"image":"ubuntu"}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(outside, "secret.txt"), filepath.Join(symFileRepo, ".devcontainer", "link.txt")); err != nil {
+			t.Fatal(err)
+		}
+		symFileResp := runStdioSession(t, srv,
+			`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"acquire","arguments":{"project":`+mustJSONString(t, symFileRepo)+`,"holder":"h1"}}}`,
+		)
+		b, _ = json.Marshal(symFileResp["1"].Result)
+		_ = json.Unmarshal(b, &r)
+		if !r.IsError || !strings.Contains(r.Content[0].Text, string(contracts.ErrPathEscape)) {
+			t.Fatalf("expected ERR_PATH_ESCAPE when file inside .devcontainer is symlink, got %+v", r)
+		}
+
+		// 6c. Case-insensitive config_source="REMOTE" / " remote " skips local scan (including symlinked .devcontainer)
+		for _, csVal := range []string{"REMOTE", " remote "} {
+			client.lastAcquire = nil
+			remResp := runStdioSession(t, srv,
+				`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"acquire","arguments":{"project":`+mustJSONString(t, symRepo)+`,"holder":"h1","config_source":`+mustJSONString(t, csVal)+`}}}`,
+			)
+			b, _ = json.Marshal(remResp["1"].Result)
+			var remRes mcpCallResult
+			_ = json.Unmarshal(b, &remRes)
+			if remRes.IsError {
+				t.Fatalf("config_source=%q should skip symlinked .devcontainer scan, got %+v", csVal, remRes)
+			}
+			if client.lastAcquire == nil || len(client.lastAcquire.DevcontainerFiles) != 0 {
+				t.Fatalf("config_source=%q must send no devcontainer_files, got %+v", csVal, client.lastAcquire)
+			}
+		}
+	}
+}
+
+func TestAgentMCP_LocalScanWorktreeAndQuotedOrigin(t *testing.T) {
+	// 1. Git worktree .git file -> gitdir -> commondir -> config with double-quoted url
+	wsRoot := t.TempDir()
+	mainGitDir := filepath.Join(t.TempDir(), "main-repo.git")
+	wtGitDir := filepath.Join(mainGitDir, "worktrees", "feat-a")
+	if err := os.MkdirAll(wtGitDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mainGitDir, "config"), []byte("[remote \"origin\"]\n\turl = \"https://x-access-token:ghp_tok@github.com/acme/worktree-app.git\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wtGitDir, "commondir"), []byte("../..\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	wtRepo := filepath.Join(wsRoot, "worktree-app")
+	if err := os.MkdirAll(filepath.Join(wtRepo, ".devcontainer"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wtRepo, ".git"), []byte("gitdir: "+wtGitDir+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wtRepo, ".devcontainer", "devcontainer.json"), []byte(`{"image":"ubuntu:24.04"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	client := &stubEngineClient{}
+	srv := newMCPServer(serverConfig{ReadOnly: false, WorkspaceRoot: wsRoot}, client)
+	resps := runStdioSession(t, srv,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"acquire","arguments":{"project":"acme/worktree-app","holder":"h1"}}}`,
+	)
+	b, _ := json.Marshal(resps["1"].Result)
+	var res mcpCallResult
+	_ = json.Unmarshal(b, &res)
+	if res.IsError {
+		t.Fatalf("acquire on worktree repo failed: %+v", res)
+	}
+	if client.lastAcquire == nil {
+		t.Fatal("expected acquire request")
+	}
+	if client.lastAcquire.ProjectRemoteHint != "https://github.com/acme/worktree-app.git" {
+		t.Fatalf("ProjectRemoteHint = %q, want unquoted sanitized URL", client.lastAcquire.ProjectRemoteHint)
+	}
+	if !strings.Contains(client.lastAcquire.DevcontainerFiles["devcontainer.json"], "ubuntu:24.04") {
+		t.Fatalf("expected worktree .devcontainer scanned, got %+v", client.lastAcquire.DevcontainerFiles)
+	}
+
+	// 2. Single-quoted url and relative gitdir in .git file (without commondir)
+	wsRoot2 := t.TempDir()
+	subRepo := filepath.Join(wsRoot2, "quoted-app")
+	subGitDir := filepath.Join(subRepo, ".git-meta")
+	if err := os.MkdirAll(subGitDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(subRepo, ".devcontainer"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subRepo, ".git"), []byte("gitdir: .git-meta\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subGitDir, "config"), []byte("[remote \"origin\"]\n\turl = 'git@github.com:org-z/quoted-app.git'\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subRepo, ".devcontainer", "devcontainer.json"), []byte(`{"image":"debian:12"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	client.lastAcquire = nil
+	srv2 := newMCPServer(serverConfig{ReadOnly: false, WorkspaceRoot: wsRoot2}, client)
+	resps2 := runStdioSession(t, srv2,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"acquire","arguments":{"project":"org-z/quoted-app","holder":"h1"}}}`,
+	)
+	b, _ = json.Marshal(resps2["1"].Result)
+	_ = json.Unmarshal(b, &res)
+	if res.IsError {
+		t.Fatalf("acquire on single-quoted relative gitdir repo failed: %+v", res)
+	}
+	if client.lastAcquire.ProjectRemoteHint != "git@github.com:org-z/quoted-app.git" {
+		t.Fatalf("ProjectRemoteHint = %q, want git@github.com:org-z/quoted-app.git", client.lastAcquire.ProjectRemoteHint)
+	}
+	if !strings.Contains(client.lastAcquire.DevcontainerFiles["devcontainer.json"], "debian:12") {
+		t.Fatalf("expected .devcontainer scanned, got %+v", client.lastAcquire.DevcontainerFiles)
+	}
+
+	// 3. Direct call to prepareAcquireRequest with case-insensitive config_source="REMOTE" on non-symlink dir
+	req, err := prepareAcquireRequest(contracts.AcquireRequest{
+		Project:      subRepo,
+		Holder:       "h1",
+		ConfigSource: contracts.ConfigSourceMode(" remote "),
+	}, wsRoot2)
+	if err != nil {
+		t.Fatalf("prepareAcquireRequest unexpected error: %v", err)
+	}
+	if len(req.DevcontainerFiles) != 0 || req.ProjectRemoteHint != "" {
+		t.Fatalf("expected remote config_source to skip local scan, got %+v", req)
+	}
+}
+
+func mustJSONString(t *testing.T, s string) string {
+	t.Helper()
+	b, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
 }

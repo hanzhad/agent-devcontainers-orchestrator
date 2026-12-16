@@ -305,3 +305,154 @@ func TestValidatorBlocksInlineLocalFeatureKeysAndComposeAliasesAndNetworks(t *te
 		})
 	}
 }
+
+func TestValidatorBlocksSecretsInExtraDevcontainerFiles(t *testing.T) {
+	v := NewValidator()
+
+	// 1. ValidateDevcontainerFiles rejects token prefixes & PEM headers in Dockerfile/scripts, plus secret filenames and traversal.
+	if err := v.ValidateDevcontainerFiles(map[string]string{
+		"devcontainer.json": `{"build":{"dockerfile":"Dockerfile","context":".."}}`,
+		"Dockerfile":        "FROM alpine:3.20\nENV GH_TOKEN=${localEnv:GH_TOKEN}\n",
+		"scripts/setup.sh":  "#!/bin/sh\necho ok\n",
+	}); err != nil {
+		t.Fatalf("expected clean devcontainer_files to pass, got %v", err)
+	}
+
+	badMaps := []struct {
+		name  string
+		files map[string]string
+		code  contracts.ErrorCode
+	}{
+		{
+			name: "dockerfile_ghp_token",
+			files: map[string]string{
+				"devcontainer.json": `{"build":{"dockerfile":"Dockerfile"}}`,
+				"Dockerfile":        "FROM alpine:3.20\nENV GH_TOKEN=ghp_1234567890abcdefghij\n",
+			},
+			code: contracts.ErrConfigValidation,
+		},
+		{
+			name: "dockerfile_ghr_token",
+			files: map[string]string{
+				"devcontainer.json": `{"build":{"dockerfile":"Dockerfile"}}`,
+				"Dockerfile":        "FROM alpine:3.20\nENV GH_REFRESH=ghr_1234567890abcdefghij\n",
+			},
+			code: contracts.ErrConfigValidation,
+		},
+		{
+			name: "devcontainer_json_ghr_token",
+			files: map[string]string{
+				"devcontainer.json": `{"image":"alpine:3.20","containerEnv":{"REFRESH":"ghr_1234567890abcdefghij"}}`,
+			},
+			code: contracts.ErrConfigValidation,
+		},
+		{
+			name: "script_pem_key",
+			files: map[string]string{
+				"devcontainer.json": `{"image":"alpine:3.20"}`,
+				"scripts/setup.sh":  "#!/bin/sh\ncat <<'EOF'\n-----BEGIN RSA PRIVATE KEY-----\nABC\nEOF\n",
+			},
+			code: contracts.ErrConfigValidation,
+		},
+		{
+			name: "forbidden_agent_env",
+			files: map[string]string{
+				"devcontainer.json":              `{"image":"alpine:3.20"}`,
+				"agent-devcontainer/agent.env":   "FORGE_AUTH=token\n",
+			},
+			code: contracts.ErrConfigValidation,
+		},
+		{
+			name: "path_traversal",
+			files: map[string]string{
+				"devcontainer.json": `{"image":"alpine:3.20"}`,
+				"../escape.sh":      "echo evil\n",
+			},
+			code: contracts.ErrPathEscape,
+		},
+	}
+
+	for _, tc := range badMaps {
+		t.Run(tc.name, func(t *testing.T) {
+			err := v.ValidateDevcontainerFiles(tc.files)
+			if !contracts.IsCode(err, tc.code) {
+				t.Fatalf("%s: expected %s, got %v", tc.name, tc.code, err)
+			}
+		})
+	}
+
+	// 2. ValidateStatic scans unpacked non-JSON/YAML files in .devcontainer/ while ignoring daemon-side agent.env.
+	root := t.TempDir()
+	agentDir := filepath.Join(root, ".devcontainer", "agent-devcontainer")
+	if err := os.MkdirAll(agentDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".devcontainer", "devcontainer.json"), []byte(`{"build":{"dockerfile":"Dockerfile","context":".."}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(agentDir, "agent.env"), []byte("GH_TOKEN=ghp_1234567890abcdefghij\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dockerfilePath := filepath.Join(root, ".devcontainer", "Dockerfile")
+	if err := os.WriteFile(dockerfilePath, []byte("FROM alpine:3.20\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	loader := config.NewLoader()
+	disc, err := loader.Discover(context.Background(), root, "")
+	if err != nil {
+		t.Fatalf("Discover failed: %v", err)
+	}
+	if rep, err := v.ValidateStatic(context.Background(), disc); err != nil || !rep.Valid {
+		t.Fatalf("expected clean Dockerfile + stripped agent.env to pass ValidateStatic, got err=%v issues=%+v", err, rep.Issues)
+	}
+
+	// Add token to Dockerfile -> ValidateStatic must fail with ERR_CONFIG_VALIDATION and line 2.
+	if err := os.WriteFile(dockerfilePath, []byte("FROM alpine:3.20\nENV TOKEN=github_pat_1234567890abcdefghij\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := v.ValidateStatic(context.Background(), disc)
+	if !contracts.IsCode(err, contracts.ErrConfigValidation) || rep.Valid {
+		t.Fatalf("expected ERR_CONFIG_VALIDATION for token in Dockerfile, got err=%v rep=%+v", err, rep)
+	}
+	if rep.Issues[0].Line != 2 {
+		t.Fatalf("expected line 2 in Dockerfile issue, got %+v", rep.Issues[0])
+	}
+
+	// ghr_ refresh token in Dockerfile and devcontainer.json must also be blocked by ValidateStatic.
+	if err := os.WriteFile(dockerfilePath, []byte("FROM alpine:3.20\nENV TOKEN=ghr_1234567890abcdefghij\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if rep, err := v.ValidateStatic(context.Background(), disc); !contracts.IsCode(err, contracts.ErrConfigValidation) || rep.Valid {
+		t.Fatalf("expected ERR_CONFIG_VALIDATION for ghr_ token in Dockerfile, got err=%v rep=%+v", err, rep)
+	}
+	inlineDisc, err := loader.Discover(context.Background(), "", `{"image":"alpine:3.20","containerEnv":{"REFRESH":"ghr_1234567890abcdefghij"}}`)
+	if err != nil {
+		t.Fatalf("Discover inline failed: %v", err)
+	}
+	if rep, err := v.ValidateStatic(context.Background(), inlineDisc); !contracts.IsCode(err, contracts.ErrConfigValidation) || rep.Valid {
+		t.Fatalf("expected ERR_CONFIG_VALIDATION for ghr_ token in devcontainer.json, got err=%v rep=%+v", err, rep)
+	}
+}
+
+func TestValidatorBlocksBuildPathEscapesInValidateStatic(t *testing.T) {
+	v := NewValidator()
+	loader := config.NewLoader()
+
+	root := t.TempDir()
+	dcDir := filepath.Join(root, ".devcontainer")
+	if err := os.MkdirAll(dcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dcDir, "devcontainer.json"), []byte(`{"build":{"context":"../..","dockerfile":"Dockerfile"}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	disc, err := loader.Discover(context.Background(), root, "")
+	if err != nil {
+		t.Fatalf("Discover failed: %v", err)
+	}
+	rep, err := v.ValidateStatic(context.Background(), disc)
+	if !contracts.IsCode(err, contracts.ErrPathEscape) || rep.Valid {
+		t.Fatalf("expected ERR_PATH_ESCAPE for build.context '../..', got err=%v rep=%+v", err, rep)
+	}
+}

@@ -16,7 +16,10 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - /sys/fs/cgroup:/sys/fs/cgroup:rw
-      - ${PROJECTS_ROOT:-./projects}:/projects
+      - ${PROJECTS_ROOT:-ado-projects}:/projects
       - ${STATE_DIR:-./state}:/state
     tmpfs:
       - /run/devcontainer-orchestrator:mode=0700,uid=0,gid=0
+
+volumes:
+  ado-projects:

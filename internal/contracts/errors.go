@@ -3,6 +3,7 @@ package contracts
 import (
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // ErrorCode identifies structured failure classes across CLI, daemon IPC, and MCP.
@@ -21,9 +22,11 @@ const (
 	ErrLeaseTokenInvalid  ErrorCode = "ERR_LEASE_TOKEN_INVALID"
 	ErrDirtyWorkspace     ErrorCode = "ERR_DIRTY_WORKSPACE"
 	ErrUndeliveredCommits ErrorCode = "ERR_UNDELIVERED_COMMITS"
-	ErrAuthLocked         ErrorCode = "ERR_AUTH_LOCKED"
-	ErrAuthFailed         ErrorCode = "ERR_AUTH_FAILED"
-	ErrIdentityMissing    ErrorCode = "ERR_IDENTITY_MISSING"
+	ErrAuthLocked          ErrorCode = "ERR_AUTH_LOCKED"
+	ErrRAMLocked           ErrorCode = "ERR_RAM_LOCKED"
+	ErrAuthFailed          ErrorCode = "ERR_AUTH_FAILED"
+	ErrIdentityMissing     ErrorCode = "ERR_IDENTITY_MISSING"
+	ErrDevcontainerMissing ErrorCode = "ERR_DEVCONTAINER_MISSING"
 	ErrPathEscape         ErrorCode = "ERR_PATH_ESCAPE"
 	ErrCASMismatch        ErrorCode = "ERR_CAS_MISMATCH"
 	ErrReadOnlyRepo       ErrorCode = "ERR_READONLY_REPO"
@@ -69,11 +72,24 @@ func (e *EngineError) Unwrap() error {
 	return e.Cause
 }
 
+// DefaultHint returns the default self-documenting remediation hint for known error codes.
+func DefaultHint(code ErrorCode) string {
+	switch code {
+	case ErrDevcontainerMissing:
+		return "Create .devcontainer/devcontainer.json (or run 'init'), or pass inline_json or devcontainer_files to acquire."
+	case ErrRAMLocked:
+		return "Run 'devcontainer-orchestrator auth-unlock --key <key>' (or add '--kind signing' for signing keys)."
+	default:
+		return ""
+	}
+}
+
 // NewError builds a new EngineError with the given code and message.
 func NewError(code ErrorCode, message string) *EngineError {
 	return &EngineError{
 		Code:    code,
 		Message: message,
+		Hint:    DefaultHint(code),
 	}
 }
 
@@ -82,7 +98,48 @@ func WrapError(code ErrorCode, message string, cause error) *EngineError {
 	return &EngineError{
 		Code:    code,
 		Message: message,
+		Hint:    DefaultHint(code),
 		Cause:   cause,
+	}
+}
+
+// NewDevcontainerMissingError constructs an ERR_DEVCONTAINER_MISSING error with a self-documenting remediation hint.
+func NewDevcontainerMissingError(message string) *EngineError {
+	msg := strings.TrimSpace(message)
+	if msg == "" {
+		msg = "no devcontainer.json configuration found"
+	}
+	return &EngineError{
+		Code:    ErrDevcontainerMissing,
+		Message: msg,
+		Hint:    DefaultHint(ErrDevcontainerMissing),
+	}
+}
+
+// NewRAMLockedError constructs an ERR_RAM_LOCKED error with key metadata and an exact auth-unlock remediation hint.
+func NewRAMLockedError(key string, kind SecretKind, message string) *EngineError {
+	trimmedKey := strings.TrimSpace(key)
+	msg := strings.TrimSpace(message)
+	if msg == "" {
+		if trimmedKey != "" {
+			msg = fmt.Sprintf("RAM secret %q is locked", trimmedKey)
+		} else {
+			msg = "RAM secret is locked"
+		}
+	}
+	hint := DefaultHint(ErrRAMLocked)
+	if trimmedKey != "" {
+		if kind == SecretKindSigning {
+			hint = fmt.Sprintf("Run 'devcontainer-orchestrator auth-unlock --key %s --kind signing'.", trimmedKey)
+		} else {
+			hint = fmt.Sprintf("Run 'devcontainer-orchestrator auth-unlock --key %s'.", trimmedKey)
+		}
+	}
+	return &EngineError{
+		Code:    ErrRAMLocked,
+		Message: msg,
+		Key:     trimmedKey,
+		Hint:    hint,
 	}
 }
 

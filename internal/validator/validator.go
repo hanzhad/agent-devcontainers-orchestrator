@@ -3,7 +3,10 @@ package validator
 import (
 	"context"
 	"fmt"
+	"path"
+	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -13,7 +16,7 @@ import (
 )
 
 var (
-	tokenPrefixRe = regexp.MustCompile(`(?i)\b(ghp_[A-Za-z0-9_]{10,}|github_pat_[A-Za-z0-9_]{10,}|gho_[A-Za-z0-9_]{10,}|ghu_[A-Za-z0-9_]{10,}|ghs_[A-Za-z0-9_]{10,}|xox[bp]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b`)
+	tokenPrefixRe = regexp.MustCompile(`(?i)\b(ghp_[A-Za-z0-9_]{10,}|github_pat_[A-Za-z0-9_]{10,}|gho_[A-Za-z0-9_]{10,}|ghu_[A-Za-z0-9_]{10,}|ghs_[A-Za-z0-9_]{10,}|ghr_[A-Za-z0-9_]{10,}|xox[bp]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b`)
 	pemHeaderRe   = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----`)
 	envVarRefRe   = regexp.MustCompile(`^\$\{[^}]+\}$`)
 )
@@ -46,11 +49,47 @@ func (v *Validator) ValidateStatic(_ context.Context, discovered *contracts.Disc
 		}
 	}
 
+	if strings.TrimSpace(discovered.ProjectRoot) != "" {
+		dcDir := filepath.Join(discovered.ProjectRoot, ".devcontainer")
+		if err := config.ValidateDevcontainerBuildPaths(dcDir, discovered.ProjectRoot); err != nil {
+			addErrorAsIssue(report, err)
+		}
+		filteredFiles, err := config.ReadFilteredDevcontainerDir(discovered.ProjectRoot)
+		if err != nil {
+			addErrorAsIssue(report, err)
+		} else {
+			scanExtraDevcontainerFiles(filteredFiles, dcDir, report)
+		}
+	}
+
 	report.Valid = len(report.Issues) == 0
 	if !report.Valid {
 		return report, reportToError(report)
 	}
 	return report, nil
+}
+
+// ValidateDevcontainerFiles validates devcontainer_files path/size/secret-filename constraints
+// and scans file contents (including Dockerfiles and scripts) for embedded token prefixes and PEM private keys.
+func (v *Validator) ValidateDevcontainerFiles(files map[string]string) error {
+	sanitized, err := config.ValidateAndSanitizeDevcontainerFiles(files)
+	if err != nil {
+		return err
+	}
+	report := &contracts.ValidationReport{Valid: true}
+	keys := make([]string, 0, len(sanitized))
+	for k := range sanitized {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, rel := range keys {
+		scanRawTextForTokensAndPEM(sanitized[rel], rel, report)
+	}
+	report.Valid = len(report.Issues) == 0
+	if !report.Valid {
+		return reportToError(report)
+	}
+	return nil
 }
 
 // ValidatePostRead validates the resolved DevcontainerConfig returned by devcontainer read-configuration.
@@ -859,6 +898,67 @@ func looksLikeHostPath(p string) bool {
 	return false
 }
 
+func scanExtraDevcontainerFiles(files map[string]string, dcDir string, report *contracts.ValidationReport) {
+	if len(files) == 0 {
+		return
+	}
+	keys := make([]string, 0, len(files))
+	for k := range files {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, rel := range keys {
+		if isStructuredConfigExt(rel) {
+			continue
+		}
+		filePath := rel
+		if dcDir != "" {
+			filePath = filepath.Join(dcDir, filepath.FromSlash(rel))
+		}
+		scanRawTextForTokensAndPEM(files[rel], filePath, report)
+	}
+}
+
+func isStructuredConfigExt(rel string) bool {
+	ext := strings.ToLower(path.Ext(rel))
+	return ext == ".json" || ext == ".jsonc" || ext == ".yml" || ext == ".yaml"
+}
+
+func scanRawTextForTokensAndPEM(content, filePath string, report *contracts.ValidationReport) {
+	lines := strings.Split(content, "\n")
+	for idx, line := range lines {
+		if pemHeaderRe.MatchString(line) {
+			addIssue(report, filePath, idx+1, "",
+				"plaintext private key material is forbidden in devcontainer files",
+				"Remove private keys from .devcontainer files; use RAM pin-vault or agent.env on the daemon.")
+		}
+		if tokenPrefixRe.MatchString(line) {
+			addIssue(report, filePath, idx+1, "",
+				"plaintext token literal is forbidden in devcontainer files",
+				"Remove plaintext tokens from .devcontainer files; use RAM pin-vault or agent.env on the daemon.")
+		}
+	}
+}
+
+func addErrorAsIssue(report *contracts.ValidationReport, err error) {
+	if err == nil {
+		return
+	}
+	if ee, ok := contracts.AsEngineError(err); ok {
+		report.Issues = append(report.Issues, contracts.ValidationIssue{
+			Code:     ee.Code,
+			Severity: "error",
+			File:     ee.File,
+			Line:     ee.Line,
+			Key:      ee.Key,
+			Message:  ee.Message,
+			Hint:     ee.Hint,
+		})
+		return
+	}
+	addIssue(report, "", 0, "", err.Error(), "")
+}
+
 func addIssue(report *contracts.ValidationReport, file string, line int, key, msg, hint string) {
 	report.Issues = append(report.Issues, contracts.ValidationIssue{
 		Code:     contracts.ErrConfigValidation,
@@ -876,8 +976,12 @@ func reportToError(report *contracts.ValidationReport) error {
 		return nil
 	}
 	first := report.Issues[0]
+	code := first.Code
+	if code == "" {
+		code = contracts.ErrConfigValidation
+	}
 	msg := fmt.Sprintf("configuration failed security validation (%d issue(s)): %s", len(report.Issues), first.Message)
-	return contracts.NewError(contracts.ErrConfigValidation, msg).
+	return contracts.NewError(code, msg).
 		WithLocation(first.File, first.Line, first.Key).
 		WithHint(first.Hint)
 }

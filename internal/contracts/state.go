@@ -113,6 +113,29 @@ type ProjectAuthConfig struct {
 	SigningKey    string        `json:"signing_key,omitempty"`
 }
 
+// IdentityProfile defines pattern-matched Git identity, forge auth, and signing defaults in STATE_DIR/profiles.json.
+type IdentityProfile struct {
+	Pattern                string        `json:"pattern"`
+	GitUserName            string        `json:"git_user_name,omitempty"`
+	GitUserEmail           string        `json:"git_user_email,omitempty"`
+	ForgeAuth              AuthMode      `json:"forge_auth,omitempty"`
+	ForgeSecretSource      SecretSource  `json:"forge_secret_source,omitempty"`
+	ForgeSecretKey         string        `json:"forge_secret_key,omitempty"`
+	ForgeAppID             string        `json:"forge_app_id,omitempty"`
+	ForgeAppInstallationID string        `json:"forge_app_installation_id,omitempty"`
+	ForgeAppKeyFile        string        `json:"forge_app_key_file,omitempty"`
+	ForgeAppRepos          string        `json:"forge_app_repos,omitempty"`
+	GitSigningSource       SigningSource `json:"git_signing_source,omitempty"`
+	GitSigningKey          string        `json:"git_signing_key,omitempty"`
+	GitSigningKeyFile      string        `json:"git_signing_key_file,omitempty"`
+}
+
+// IdentityProfilesFile represents the versioned identity profile store in STATE_DIR/profiles.json.
+type IdentityProfilesFile struct {
+	Version  int               `json:"version"`
+	Profiles []IdentityProfile `json:"profiles"`
+}
+
 // ProjectIdentity uniquely identifies a repository root and its collision-free sticky label.
 type ProjectIdentity struct {
 	ProjectKey    string `json:"project_key"`
@@ -162,6 +185,9 @@ type LeaseRecord struct {
 	LastActivityAt     time.Time         `json:"last_activity_at"`
 	InlineConfig       bool              `json:"inline_config,omitempty"`
 	InlineConfigJSON   string            `json:"inline_config_json,omitempty"`
+	DevcontainerSource string            `json:"devcontainer_source,omitempty"`
+	DevcontainerSHA256 string            `json:"devcontainer_sha256,omitempty"`
+	DiffersFromRemote  *bool             `json:"differs_from_remote,omitempty"`
 	AllowedHosts       []string          `json:"allowed_hosts,omitempty"`
 	DataVolumes        []string          `json:"data_volumes,omitempty"`
 	WorkspaceVolume    string            `json:"workspace_volume"`

@@ -20,6 +20,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/contracts"
@@ -45,9 +46,17 @@ var (
 
 // Manager implements contracts.ProjectManager for project identity, sticky labels, init, create, sync, and set_remote.
 type Manager struct {
-	projectsRoot string
-	stateDir     string
-	gitExec      func(ctx context.Context, dir string, args ...string) error
+	projectsRoot      string
+	stateDir          string
+	gitExec           func(ctx context.Context, dir string, args ...string) error
+	gitCmd            func(ctx context.Context, dir string, env []string, args ...string) (string, string, error)
+	cloneBaseURL      string
+	tokenResolverMu   sync.RWMutex
+	tokenResolver     func(ctx context.Context, remoteOrSlug string) (token string, ramKey string, ramLocked bool, err error)
+	repoTokenResolver func(ctx context.Context, repoRoot string, remoteOrSlug string) (token string, ramKey string, ramLocked bool, err error)
+	repoLocksMu       sync.Mutex
+	repoLocks         map[string]*sync.Mutex
+	warnWriter        io.Writer
 }
 
 type labelClaim struct {
@@ -537,7 +546,15 @@ func tryClaimLabelFile(claimPath string, claim labelClaim) (bool, error) {
 func (m *Manager) Init(ctx context.Context, req contracts.InitRequest) (*contracts.InitResponse, error) {
 	id, err := m.ResolveIdentity(ctx, req.Project)
 	if err != nil {
-		return nil, err
+		if contracts.IsCode(err, contracts.ErrProjectNotFound) {
+			norm := strings.ReplaceAll(strings.TrimSpace(req.Project), "\\", "/")
+			if _, _, ok := parseOwnerRepoSlug(norm); ok {
+				id, err = m.EnsureRepo(ctx, req.Project, "")
+			}
+		}
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	uid, gid, applyOwner := resolveTargetOwner(id.CanonicalRoot, "")

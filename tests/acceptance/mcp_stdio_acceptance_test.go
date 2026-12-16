@@ -261,6 +261,15 @@ func TestAgentMCP_StdioPipes_RO_RW_HolderPrefix_Main_CAS(t *testing.T) {
 	if initResp["error"] != nil {
 		t.Fatalf("initialize failed: %v", initResp["error"])
 	}
+	if initRes, ok := initResp["result"].(map[string]any); ok {
+		instr, _ := initRes["instructions"].(string)
+		if strings.TrimSpace(instr) == "" {
+			t.Fatalf("expected non-empty initialize instructions")
+		}
+		if lines := strings.Split(strings.TrimSpace(instr), "\n"); len(lines) > 15 {
+			t.Fatalf("expected initialize instructions <= 15 lines, got %d", len(lines))
+		}
+	}
 	listResp := roProc.rpc(t, 2, "tools/list", map[string]any{})
 	resMap := listResp["result"].(map[string]any)
 	tools := resMap["tools"].([]any)
@@ -301,14 +310,27 @@ func TestAgentMCP_StdioPipes_RO_RW_HolderPrefix_Main_CAS(t *testing.T) {
 	_ = aliceProc.rpc(t, 1, "initialize", map[string]any{})
 	rwList := aliceProc.rpc(t, 2, "tools/list", map[string]any{})
 	rwTools := rwList["result"].(map[string]any)["tools"].([]any)
-	if len(rwTools) < 20 {
-		t.Fatalf("expected full --rw toolset, got %d tools", len(rwTools))
+	if len(rwTools) != 28 {
+		t.Fatalf("expected 28 --rw tools, got %d tools", len(rwTools))
 	}
 
-	// Verify slot_exec InputSchema omits lease_token
+	// Verify slot_exec InputSchema omits lease_token, project_clone exists, and acquire documents config_source
+	foundProjectClone := false
 	for _, rawTool := range rwTools {
 		tm := rawTool.(map[string]any)
-		if tm["name"] == "slot_exec" {
+		switch tm["name"] {
+		case "project_clone":
+			foundProjectClone = true
+		case "acquire":
+			schema := tm["inputSchema"].(map[string]any)
+			props := schema["properties"].(map[string]any)
+			if _, ok := props["config_source"]; !ok {
+				t.Fatalf("acquire InputSchema missing config_source: %+v", props)
+			}
+			if _, ok := props["devcontainer_files"]; !ok {
+				t.Fatalf("acquire InputSchema missing devcontainer_files: %+v", props)
+			}
+		case "slot_exec":
 			schema := tm["inputSchema"].(map[string]any)
 			props := schema["properties"].(map[string]any)
 			if _, hasTok := props["lease_token"]; hasTok {
@@ -322,6 +344,9 @@ func TestAgentMCP_StdioPipes_RO_RW_HolderPrefix_Main_CAS(t *testing.T) {
 				}
 			}
 		}
+	}
+	if !foundProjectClone {
+		t.Fatalf("expected project_clone in --rw tools/list")
 	}
 
 	// Acquire an inline slot -> holder becomes "alice/chat-1"; lease_token MUST be stripped from MCP response

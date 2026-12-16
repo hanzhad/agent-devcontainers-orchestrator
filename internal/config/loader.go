@@ -27,6 +27,9 @@ func (l *Loader) Discover(_ context.Context, projectRoot string, inlineJSON stri
 	if strings.TrimSpace(inlineJSON) != "" {
 		return l.discoverInline(inlineJSON)
 	}
+	if strings.TrimSpace(projectRoot) == "" {
+		return nil, contracts.NewDevcontainerMissingError("no devcontainer.json found: project root is empty")
+	}
 
 	absRoot, err := filepath.Abs(projectRoot)
 	if err != nil {
@@ -43,10 +46,9 @@ func (l *Loader) Discover(_ context.Context, projectRoot string, inlineJSON stri
 	hasOverlay := overlayErr == nil
 
 	if !hasBase && !hasOverlay {
-		return nil, contracts.NewError(
-			contracts.ErrConfigValidation,
+		return nil, contracts.NewDevcontainerMissingError(
 			fmt.Sprintf("no devcontainer.json found in %s", filepath.Join(absRoot, ".devcontainer")),
-		).WithLocation(overlayPath, 0, "").WithHint("Run `devcontainer-orchestrator init --project " + absRoot + "` to generate .devcontainer/agent-devcontainer/")
+		).WithLocation(overlayPath, 0, "")
 	}
 
 	out := &contracts.DiscoveredConfig{
@@ -94,6 +96,9 @@ func (l *Loader) Discover(_ context.Context, projectRoot string, inlineJSON stri
 	out.AdditionalRepos = extractAdditionalRepos(cfg)
 
 	for _, composePath := range out.ComposeFiles {
+		if err := validateDiscoveredComposePath(absRoot, composePath); err != nil {
+			return nil, err
+		}
 		rawYAML, err := os.ReadFile(composePath)
 		if err != nil {
 			return nil, contracts.WrapError(
@@ -110,6 +115,38 @@ func (l *Loader) Discover(_ context.Context, projectRoot string, inlineJSON stri
 	}
 
 	return out, nil
+}
+
+func validateDiscoveredComposePath(absRoot, composePath string) error {
+	if strings.Contains(composePath, "$") || !filepath.IsAbs(composePath) {
+		return contracts.NewError(
+			contracts.ErrPathEscape,
+			fmt.Sprintf("dockerComposeFile %q must be a resolved path inside project root", composePath),
+		).WithLocation(composePath, 0, "dockerComposeFile")
+	}
+	cleanCompose := filepath.Clean(composePath)
+	rel, err := filepath.Rel(absRoot, cleanCompose)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return contracts.NewError(
+			contracts.ErrPathEscape,
+			fmt.Sprintf("dockerComposeFile %q escapes project root", composePath),
+		).WithLocation(composePath, 0, "dockerComposeFile")
+	}
+	cur := absRoot
+	for _, seg := range strings.Split(rel, string(filepath.Separator)) {
+		if seg == "" || seg == "." {
+			continue
+		}
+		cur = filepath.Join(cur, seg)
+		info, lerr := os.Lstat(cur)
+		if lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+			return contracts.NewError(
+				contracts.ErrPathEscape,
+				fmt.Sprintf("dockerComposeFile %q traverses or targets a symlink", composePath),
+			).WithLocation(composePath, 0, "dockerComposeFile")
+		}
+	}
+	return nil
 }
 
 func (l *Loader) discoverInline(inlineJSON string) (*contracts.DiscoveredConfig, error) {

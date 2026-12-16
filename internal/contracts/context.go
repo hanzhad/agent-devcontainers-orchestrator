@@ -7,6 +7,13 @@ import (
 
 type remoteUserContextKey struct{}
 
+type gitIdentityContextKey struct{}
+
+type gitIdentityContextValue struct {
+	name  string
+	email string
+}
+
 // WithRemoteUser attaches the resolved container remoteUser to ctx.
 func WithRemoteUser(ctx context.Context, user string) context.Context {
 	trimmed := strings.TrimSpace(user)
@@ -25,4 +32,31 @@ func RemoteUserFromContext(ctx context.Context) string {
 		return strings.TrimSpace(v)
 	}
 	return ""
+}
+
+// WithGitIdentity attaches the resolved Git author name and email to ctx.
+func WithGitIdentity(ctx context.Context, name, email string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	trimmedName := strings.TrimSpace(name)
+	trimmedEmail := strings.TrimSpace(email)
+	if trimmedName == "" && trimmedEmail == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, gitIdentityContextKey{}, gitIdentityContextValue{
+		name:  trimmedName,
+		email: trimmedEmail,
+	})
+}
+
+// GitIdentityFromContext returns the resolved Git author name and email from ctx, if any.
+func GitIdentityFromContext(ctx context.Context) (string, string) {
+	if ctx == nil {
+		return "", ""
+	}
+	if v, ok := ctx.Value(gitIdentityContextKey{}).(gitIdentityContextValue); ok {
+		return strings.TrimSpace(v.name), strings.TrimSpace(v.email)
+	}
+	return "", ""
 }

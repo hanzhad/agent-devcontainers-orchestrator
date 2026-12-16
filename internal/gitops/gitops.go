@@ -141,9 +141,16 @@ func (m *Manager) SetupSlotRepos(
 		mainName = "workspace"
 	}
 
-	userName, userEmail, err := readProjectIdentity(repoRoot)
+	userName, userEmail := contracts.GitIdentityFromContext(ctx)
+	envName, envEmail, err := readProjectIdentity(repoRoot)
 	if err != nil {
 		return nil, err
+	}
+	if strings.TrimSpace(envName) != "" {
+		userName = strings.TrimSpace(envName)
+	}
+	if strings.TrimSpace(envEmail) != "" {
+		userEmail = strings.TrimSpace(envEmail)
 	}
 
 	hostEnv := []string{"GIT_TERMINAL_PROMPT=0"}
@@ -688,6 +695,9 @@ func readProjectIdentity(repoRoot string) (string, string, error) {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
+		}
+		if strings.HasPrefix(line, "export ") {
+			line = strings.TrimSpace(strings.TrimPrefix(line, "export "))
 		}
 		idx := strings.IndexByte(line, '=')
 		if idx <= 0 {

@@ -17,10 +17,10 @@ import (
 )
 
 type slotSim struct {
-	root       string
-	home       string
-	seenEnv    [][]string
-	seenArgs   [][]string
+	root     string
+	home     string
+	seenEnv  [][]string
+	seenArgs [][]string
 }
 
 func newSlotSim(t *testing.T) *slotSim {
@@ -492,7 +492,6 @@ func TestExecInSlotUsesRootWorkdirAndCloneScriptsCDRootBeforeRm(t *testing.T) {
 	}
 }
 
-
 func TestGitOpsPassesSafeDirectory(t *testing.T) {
 	ctx := context.Background()
 	_, hostRepo := setupBareAndClone(t)
@@ -714,5 +713,88 @@ func TestExecInSlotFallbackUsesShellEntrypoint(t *testing.T) {
 	}
 	if imgIdx+2 >= len(runArgs) || runArgs[imgIdx+1] != "-c" {
 		t.Fatalf("expected -c <script> immediately after engine image %q (without extra sh arg), got %v", engineImg, runArgs)
+	}
+}
+
+func TestSetupSlotReposContextIdentityAndPartialAgentEnvMerge(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Profile-only repo (no agent.env): GitIdentityFromContext populates user.name and user.email.
+	_, hostRepo := setupBareAndClone(t)
+	sim1 := newSlotSim(t)
+	mgr1 := gitops.New(gitops.Config{DockerExec: sim1.dockerExec})
+
+	ctxProfile := contracts.WithGitIdentity(ctx, "Profile Agent", "profile-agent@example.com")
+	if _, err := mgr1.SetupSlotRepos(ctxProfile, "slot-prof-1", hostRepo, nil, ""); err != nil {
+		t.Fatalf("SetupSlotRepos profile-only failed: %v", err)
+	}
+	slotMain1 := filepath.Join(sim1.root, "my-app")
+	if got := runHostGit(t, slotMain1, "config", "user.name"); got != "Profile Agent" {
+		t.Fatalf("profile-only user.name = %q, want Profile Agent", got)
+	}
+	if got := runHostGit(t, slotMain1, "config", "user.email"); got != "profile-agent@example.com" {
+		t.Fatalf("profile-only user.email = %q, want profile-agent@example.com", got)
+	}
+
+	// 2. Partial agent.env override (GIT_USER_NAME only) preserves context email.
+	agentDir := filepath.Join(hostRepo, ".devcontainer", "agent-devcontainer")
+	if err := os.MkdirAll(agentDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	envPath := filepath.Join(agentDir, "agent.env")
+	if err := os.WriteFile(envPath, []byte("GIT_USER_NAME=Override Name\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod(envPath, 0o600)
+
+	sim2 := newSlotSim(t)
+	mgr2 := gitops.New(gitops.Config{DockerExec: sim2.dockerExec})
+	if _, err := mgr2.SetupSlotRepos(ctxProfile, "slot-prof-2", hostRepo, nil, ""); err != nil {
+		t.Fatalf("SetupSlotRepos partial name override failed: %v", err)
+	}
+	slotMain2 := filepath.Join(sim2.root, "my-app")
+	if got := runHostGit(t, slotMain2, "config", "user.name"); got != "Override Name" {
+		t.Fatalf("partial override user.name = %q, want Override Name", got)
+	}
+	if got := runHostGit(t, slotMain2, "config", "user.email"); got != "profile-agent@example.com" {
+		t.Fatalf("partial override user.email = %q, want profile-agent@example.com", got)
+	}
+
+	// 3. Partial agent.env override (GIT_USER_EMAIL only) preserves context name.
+	if err := os.WriteFile(envPath, []byte("GIT_USER_EMAIL=override@example.com\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod(envPath, 0o600)
+
+	sim3 := newSlotSim(t)
+	mgr3 := gitops.New(gitops.Config{DockerExec: sim3.dockerExec})
+	if _, err := mgr3.SetupSlotRepos(ctxProfile, "slot-prof-3", hostRepo, nil, ""); err != nil {
+		t.Fatalf("SetupSlotRepos partial email override failed: %v", err)
+	}
+	slotMain3 := filepath.Join(sim3.root, "my-app")
+	if got := runHostGit(t, slotMain3, "config", "user.name"); got != "Profile Agent" {
+		t.Fatalf("partial email override user.name = %q, want Profile Agent", got)
+	}
+	if got := runHostGit(t, slotMain3, "config", "user.email"); got != "override@example.com" {
+		t.Fatalf("partial email override user.email = %q, want override@example.com", got)
+	}
+
+	// 4. agent.env lines with leading "export " prefix are parsed cleanly.
+	if err := os.WriteFile(envPath, []byte("export GIT_USER_NAME=\"Exported Agent\"\n  export   GIT_USER_EMAIL='exported@example.com'\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod(envPath, 0o600)
+
+	sim4 := newSlotSim(t)
+	mgr4 := gitops.New(gitops.Config{DockerExec: sim4.dockerExec})
+	if _, err := mgr4.SetupSlotRepos(ctxProfile, "slot-prof-4", hostRepo, nil, ""); err != nil {
+		t.Fatalf("SetupSlotRepos export-prefixed agent.env failed: %v", err)
+	}
+	slotMain4 := filepath.Join(sim4.root, "my-app")
+	if got := runHostGit(t, slotMain4, "config", "user.name"); got != "Exported Agent" {
+		t.Fatalf("export-prefixed user.name = %q, want Exported Agent", got)
+	}
+	if got := runHostGit(t, slotMain4, "config", "user.email"); got != "exported@example.com" {
+		t.Fatalf("export-prefixed user.email = %q, want exported@example.com", got)
 	}
 }

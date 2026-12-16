@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -8,9 +9,11 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/contracts"
@@ -85,6 +88,8 @@ func runCLIWithClient(ctx context.Context, args []string, client contracts.Engin
 		return cliLeaseCheck(ctx, rest, getClient, stdout)
 	case "status":
 		return cliStatus(ctx, rest, getClient, stdout)
+	case "ipc":
+		return cliIPC(ctx, rest, stdin, stdout)
 	case "operator":
 		return cliOperator(ctx, rest, getClient, stdin, stdout, stderr)
 	case "rescue":
@@ -220,11 +225,11 @@ func cliInit(ctx context.Context, args []string, getClient func(string) contract
 
 func cliProject(ctx context.Context, args []string, getClient func(string) contracts.EngineClient, stdin io.Reader, stdout io.Writer) (int, error) {
 	if len(args) > 0 && isHelpFlag(args[0]) {
-		_, _ = fmt.Fprintln(stdout, "Usage: devcontainer-orchestrator project <create|sync> [flags]\n\nSubcommands:\n  create   Create a new project repository in PROJECTS_ROOT\n  sync     Import or sync a project repository archive")
+		_, _ = fmt.Fprintln(stdout, "Usage: devcontainer-orchestrator project <create|clone|sync> [flags]\n\nSubcommands:\n  create   Create a new project repository in PROJECTS_ROOT\n  clone    Clone or update a repository mirror in PROJECTS_ROOT\n  sync     Import or sync a project repository archive")
 		return 0, nil
 	}
 	if len(args) == 0 {
-		return 1, contracts.NewError(contracts.ErrInvalidArgument, "project subcommand required (create|sync)")
+		return 1, contracts.NewError(contracts.ErrInvalidArgument, "project subcommand required (create|clone|sync)")
 	}
 	action := args[0]
 	rest := args[1:]
@@ -246,6 +251,26 @@ func cliProject(ctx context.Context, args []string, getClient func(string) contr
 		if err := getClient(*socket).Call(ctx, contracts.MethodProjectCreate, contracts.ProjectCreateRequest{
 			Name:   fsFlags.Arg(0),
 			Holder: *holder,
+		}, &resp); err != nil {
+			return 1, err
+		}
+		return 0, writeResult(stdout, *jsonOut, resp)
+
+	case "clone":
+		fsFlags := newFlagSet("project clone")
+		socket := fsFlags.String("socket", defaultSocket(), "daemon socket path")
+		jsonOut := fsFlags.Bool("json", false, "output JSON")
+		if helped, err := parseFlexibleFlags(fsFlags, rest, map[string]bool{"socket": true}, stdout, "Usage: devcontainer-orchestrator project clone <owner/repo|url> [flags]"); err != nil {
+			return 1, err
+		} else if helped {
+			return 0, nil
+		}
+		if fsFlags.NArg() < 1 || strings.TrimSpace(fsFlags.Arg(0)) == "" {
+			return 1, contracts.NewError(contracts.ErrInvalidArgument, "repository slug or URL is required")
+		}
+		var resp contracts.ProjectCloneResponse
+		if err := getClient(*socket).Call(ctx, contracts.MethodProjectClone, contracts.ProjectCloneRequest{
+			Repo: fsFlags.Arg(0),
 		}, &resp); err != nil {
 			return 1, err
 		}
@@ -329,6 +354,8 @@ func cliAcquire(ctx context.Context, args []string, getClient func(string) contr
 	freshDB := fsFlags.Bool("fresh-db", false, "recreate dataVolumes")
 	refresh := fsFlags.Bool("refresh", false, "rebuild with --build-no-cache")
 	inlineJSON := fsFlags.String("inline-json", "", "raw devcontainer.json string")
+	configSource := fsFlags.String("config-source", "", "devcontainer config source (auto|local|remote)")
+	remoteHint := fsFlags.String("remote-hint", "", "optional remote URL or owner/repo hint")
 	jsonOut := fsFlags.Bool("json", false, "output JSON")
 	var allowHosts stringListFlag
 	fsFlags.Var(&allowHosts, "allow-host", "extra allowed domain (repeatable)")
@@ -336,6 +363,7 @@ func cliAcquire(ctx context.Context, args []string, getClient func(string) contr
 	if helped, err := parseFlexibleFlags(fsFlags, args, map[string]bool{
 		"socket": true, "project": true, "holder": true, "session": true,
 		"slot": true, "timeout": true, "allow-host": true, "inline-json": true,
+		"config-source": true, "remote-hint": true,
 	}, stdout, "Usage: devcontainer-orchestrator acquire --holder <id> [flags]"); err != nil {
 		return 1, err
 	} else if helped {
@@ -344,6 +372,12 @@ func cliAcquire(ctx context.Context, args []string, getClient func(string) contr
 	if strings.TrimSpace(*holder) == "" {
 		return 1, contracts.NewError(contracts.ErrInvalidArgument, "--holder is required")
 	}
+	normConfigSource := contracts.ConfigSourceMode(strings.ToLower(strings.TrimSpace(*configSource)))
+	switch normConfigSource {
+	case "", contracts.ConfigSourceAuto, contracts.ConfigSourceLocal, contracts.ConfigSourceRemote:
+	default:
+		return 1, contracts.NewError(contracts.ErrInvalidArgument, fmt.Sprintf("invalid --config-source %q (must be auto, local, or remote)", *configSource))
+	}
 	timeoutSec, err := parseDurationSeconds(*timeoutStr)
 	if err != nil {
 		return 1, err
@@ -351,17 +385,19 @@ func cliAcquire(ctx context.Context, args []string, getClient func(string) contr
 
 	var resp contracts.AcquireResponse
 	if err := getClient(*socket).Call(ctx, contracts.MethodAcquire, contracts.AcquireRequest{
-		Project:    *project,
-		Holder:     *holder,
-		SessionID:  *session,
-		SlotID:     *slotID,
-		Ephemeral:  *ephemeral,
-		Wait:       *wait,
-		TimeoutSec: timeoutSec,
-		FreshDB:    *freshDB,
-		Refresh:    *refresh,
-		AllowHosts: allowHosts,
-		InlineJSON: *inlineJSON,
+		Project:           *project,
+		Holder:            *holder,
+		SessionID:         *session,
+		SlotID:            *slotID,
+		Ephemeral:         *ephemeral,
+		Wait:              *wait,
+		TimeoutSec:        timeoutSec,
+		FreshDB:           *freshDB,
+		Refresh:           *refresh,
+		AllowHosts:        allowHosts,
+		InlineJSON:        *inlineJSON,
+		ConfigSource:      normConfigSource,
+		ProjectRemoteHint: strings.TrimSpace(*remoteHint),
 	}, &resp); err != nil {
 		return 1, err
 	}
@@ -621,6 +657,149 @@ func cliStatus(ctx context.Context, args []string, getClient func(string) contra
 		return 1, err
 	}
 	return 0, writeResult(stdout, *jsonOut, resp)
+}
+
+func cliIPC(ctx context.Context, args []string, stdin io.Reader, stdout io.Writer) (int, error) {
+	fsFlags := newFlagSet("ipc")
+	socket := fsFlags.String("socket", defaultSocket(), "daemon socket path")
+	if helped, err := parseFlexibleFlags(fsFlags, args, map[string]bool{"socket": true}, stdout, "Usage: devcontainer-orchestrator ipc [--socket <path>]"); err != nil {
+		return 1, err
+	} else if helped {
+		return 0, nil
+	}
+
+	sockPath := strings.TrimSpace(*socket)
+	if sockPath == "" {
+		sockPath = defaultSocket()
+	}
+
+	type lineResult struct {
+		line []byte
+		err  error
+	}
+	stdinReader := bufio.NewReader(stdin)
+	lineCh := make(chan lineResult, 1)
+	go func() {
+		line, err := stdinReader.ReadBytes('\n')
+		lineCh <- lineResult{line: line, err: err}
+	}()
+
+	var res lineResult
+	select {
+	case <-ctx.Done():
+		writeIPCError(stdout, "", contracts.WrapError(contracts.ErrCallerCancelled, "IPC bridge cancelled", ctx.Err()))
+		return 1, nil
+	case res = <-lineCh:
+	}
+
+	trimmed := bytes.TrimSpace(bytes.TrimPrefix(res.line, utf8BOM))
+	if len(trimmed) == 0 {
+		if res.err != nil && !errors.Is(res.err, io.EOF) {
+			writeIPCError(stdout, "", contracts.WrapError(contracts.ErrInvalidArgument, "read IPC request from stdin", res.err))
+		} else {
+			writeIPCError(stdout, "", contracts.NewError(contracts.ErrInvalidArgument, "empty IPC request on stdin"))
+		}
+		return 1, nil
+	}
+	if res.err != nil && !errors.Is(res.err, io.EOF) {
+		writeIPCError(stdout, "", contracts.WrapError(contracts.ErrInvalidArgument, "read IPC request from stdin", res.err))
+		return 1, nil
+	}
+
+	var req contracts.IPCRequest
+	if err := json.Unmarshal(trimmed, &req); err != nil {
+		writeIPCError(stdout, "", contracts.WrapError(contracts.ErrInvalidArgument, "decode IPC request", err))
+		return 1, nil
+	}
+
+	var dialer net.Dialer
+	conn, err := dialer.DialContext(ctx, "unix", sockPath)
+	if err != nil {
+		var ee *contracts.EngineError
+		if ctx.Err() != nil {
+			ee = contracts.WrapError(contracts.ErrCallerCancelled, "request cancelled while connecting to daemon", ctx.Err())
+		} else {
+			ee = contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("connect to devcontainer-orchestrator daemon at %s", sockPath), err).
+				WithHint("Ensure devcontainer-orchestrator daemon is running and " + sockPath + " is accessible.")
+		}
+		writeIPCError(stdout, req.RequestID, ee)
+		return 1, nil
+	}
+	defer conn.Close()
+
+	done := make(chan struct{})
+	var lifelineClosed atomic.Bool
+
+	// Caller Lifeline: close Unix socket immediately on signal/context cancel or stdin EOF.
+	go func() {
+		select {
+		case <-ctx.Done():
+			lifelineClosed.Store(true)
+			_ = conn.Close()
+		case <-done:
+		}
+	}()
+
+	wireReq := append([]byte(nil), trimmed...)
+	wireReq = append(wireReq, '\n')
+	if _, err := conn.Write(wireReq); err != nil {
+		close(done)
+		if ctx.Err() != nil {
+			writeIPCError(stdout, req.RequestID, contracts.WrapError(contracts.ErrCallerCancelled, "request cancelled while writing IPC request", ctx.Err()))
+		} else if lifelineClosed.Load() {
+			writeIPCError(stdout, req.RequestID, contracts.NewError(contracts.ErrCallerCancelled, "caller disconnected (stdin EOF)"))
+		} else {
+			writeIPCError(stdout, req.RequestID, contracts.WrapError(contracts.ErrInternal, "write IPC request to daemon", err))
+		}
+		return 1, nil
+	}
+
+	if errors.Is(res.err, io.EOF) {
+		lifelineClosed.Store(true)
+		_ = conn.Close()
+	} else {
+		go func() {
+			var buf [1]byte
+			for {
+				_, rErr := stdinReader.Read(buf[:])
+				if rErr != nil {
+					select {
+					case <-done:
+					default:
+						lifelineClosed.Store(true)
+						_ = conn.Close()
+					}
+					return
+				}
+			}
+		}()
+	}
+
+	connReader := bufio.NewReader(conn)
+	respLine, err := connReader.ReadBytes('\n')
+	close(done)
+	if err != nil && (len(bytes.TrimSpace(respLine)) == 0 || !errors.Is(err, io.EOF)) {
+		if ctx.Err() != nil {
+			writeIPCError(stdout, req.RequestID, contracts.WrapError(contracts.ErrCallerCancelled, "request cancelled while awaiting IPC response", ctx.Err()))
+		} else if lifelineClosed.Load() {
+			writeIPCError(stdout, req.RequestID, contracts.NewError(contracts.ErrCallerCancelled, "caller disconnected (stdin EOF)"))
+		} else {
+			writeIPCError(stdout, req.RequestID, contracts.WrapError(contracts.ErrInternal, "read IPC response from daemon", err))
+		}
+		return 1, nil
+	}
+
+	trimmedResp := bytes.TrimSpace(respLine)
+	var ipcResp contracts.IPCResponse
+	if err := json.Unmarshal(trimmedResp, &ipcResp); err != nil {
+		writeIPCError(stdout, req.RequestID, contracts.WrapError(contracts.ErrInternal, "decode IPC response from daemon", err))
+		return 1, nil
+	}
+	_, _ = stdout.Write(append(trimmedResp, '\n'))
+	if !ipcResp.OK {
+		return 1, nil
+	}
+	return 0, nil
 }
 
 func cliOperator(ctx context.Context, args []string, getClient func(string) contracts.EngineClient, stdin io.Reader, stdout, stderr io.Writer) (int, error) {

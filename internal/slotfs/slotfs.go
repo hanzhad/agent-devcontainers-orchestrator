@@ -132,9 +132,17 @@ func (m *Manager) Execute(ctx context.Context, req contracts.SlotFSRequest) (*co
 		if strings.TrimSpace(req.Project) == "" {
 			return nil, contracts.NewError(contracts.ErrInvalidArgument, "project is required when targeting @main")
 		}
-		id, err := m.cfg.ProjectResolver.ResolveIdentity(ctx, req.Project)
+		var (
+			id  *contracts.ProjectIdentity
+			err error
+		)
+		if cloner, ok := m.cfg.ProjectResolver.(contracts.ProjectCloner); ok {
+			id, err = cloner.EnsureRepo(ctx, req.Project, "")
+		} else {
+			id, err = m.cfg.ProjectResolver.ResolveIdentity(ctx, req.Project)
+		}
 		if err != nil {
-			return nil, err
+			return nil, mapAuthLockedToRAMLocked(err)
 		}
 		mountSrc, helperRoot = m.resolveMainMount(ctx, id.CanonicalRoot)
 	} else {
@@ -1234,4 +1242,15 @@ func matchSegs(pat, tgt []string) bool {
 		tgt = tgt[1:]
 	}
 	return len(tgt) == 0
+}
+
+func mapAuthLockedToRAMLocked(err error) error {
+	if err == nil {
+		return nil
+	}
+	ee, ok := contracts.AsEngineError(err)
+	if !ok || ee.Code != contracts.ErrAuthLocked {
+		return err
+	}
+	return contracts.NewRAMLockedError(ee.Key, contracts.SecretKindForge, ee.Message)
 }

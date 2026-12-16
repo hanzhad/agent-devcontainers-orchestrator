@@ -156,17 +156,18 @@ Daemon & Helpers:
 CLI Commands (via Unix socket IPC):
   auth-unlock          Read RAM forge or signing secret from stdin for a key or project
   doctor               Verify engine and project configuration health
-  init                 Generate .devcontainer/agent-devcontainer/ templates
-  project create|sync  Create or import a project repository in PROJECTS_ROOT
-  set-remote           Configure origin remote URL on a project
-  acquire              Acquire or create an isolated active slot
-  release              Release or discard a slot lease
-  park                 Park an active slot while preserving its workspace
-  resume               Resume a slot, rescue archive, or branch
-  exec                 Execute a command in an active slot via Admission Queue
-  fs                   Execute slotfs operations on a slot or @main
-  lease-check          Verify active session lease ownership
-  status               Show versioned v1 pool and slot status
+  init                        Generate .devcontainer/agent-devcontainer/ templates
+  project create|clone|sync   Create, clone, or import a project repository in PROJECTS_ROOT
+  set-remote                  Configure origin remote URL on a project
+  acquire                     Acquire or create an isolated active slot
+  release                     Release or discard a slot lease
+  park                        Park an active slot while preserving its workspace
+  resume                      Resume a slot, rescue archive, or branch
+  exec                        Execute a command in an active slot via Admission Queue
+  fs                          Execute slotfs operations on a slot or @main
+  lease-check                 Verify active session lease ownership
+  status                      Show versioned v1 pool and slot status
+  ipc                         Bridge one JSON IPC request/response between stdio and Unix socket
   operator             Operator controls and neutral v1 lifecycle API (pool, status, fs, acquire, resume, park, release, exec, lease-check, logs, pause, quota, cache, rescue)
   rescue               Inspect, annotate, list, or purge rescue archives`)
 }

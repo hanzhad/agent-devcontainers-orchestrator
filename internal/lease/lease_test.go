@@ -5,8 +5,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -2088,5 +2092,979 @@ func TestAcquireRemoteUserFallbackTokenMintAndGatewayGitPolicy(t *testing.T) {
 	tok, err := provider(ctx, resp.SlotID)
 	if err != nil || tok != "ghp_freshMintToken12345" {
 		t.Fatalf("provider(%s) = (%q, %v), want ghp_freshMintToken12345", resp.SlotID, tok, err)
+	}
+}
+
+func runLeaseGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func TestM3AConflictConfigSourceMissingAndSecurityPreflight(t *testing.T) {
+	ctx := context.Background()
+	stateDir := t.TempDir()
+	gw := &fakeGateway{}
+	dc := &fakeDevcontainer{}
+	sched := scheduler.New(scheduler.Config{
+		PoolLimitBytes: 8 << 30,
+		PoolCPULimit:   2.0,
+		CgroupRoot:     t.TempDir(),
+	})
+
+	mgr := lease.New(lease.Dependencies{
+		StateDir:     stateDir,
+		Scheduler:    sched,
+		Gateway:      gw,
+		Devcontainer: dc,
+	})
+
+	// 1. Simultaneous inline_json and devcontainer_files rejected with ErrInvalidArgument.
+	_, err := mgr.Acquire(ctx, contracts.AcquireRequest{
+		Holder:            "h1",
+		InlineJSON:        `{"image":"alpine:3.20"}`,
+		DevcontainerFiles: map[string]string{"devcontainer.json": `{"image":"alpine:3.20"}`},
+	})
+	if !contracts.IsCode(err, contracts.ErrInvalidArgument) {
+		t.Fatalf("expected ERR_INVALID_ARGUMENT for simultaneous inline_json and devcontainer_files, got %v", err)
+	}
+
+	// 2. Invalid config_source rejected with ErrInvalidArgument.
+	_, err = mgr.Acquire(ctx, contracts.AcquireRequest{
+		Holder:       "h1",
+		InlineJSON:   `{"image":"alpine:3.20"}`,
+		ConfigSource: contracts.ConfigSourceMode("bogus"),
+	})
+	if !contracts.IsCode(err, contracts.ErrInvalidArgument) {
+		t.Fatalf("expected ERR_INVALID_ARGUMENT for invalid config_source, got %v", err)
+	}
+
+	// 3. Forbidden secrets, path traversal, and plaintext token in Dockerfile rejected BEFORE gateway/container.
+	badCases := []struct {
+		name  string
+		files map[string]string
+		code  contracts.ErrorCode
+	}{
+		{"agent.env", map[string]string{"devcontainer.json": `{"image":"alpine:3.20"}`, "agent-devcontainer/agent.env": "GH_TOKEN=x"}, contracts.ErrConfigValidation},
+		{"dot.env", map[string]string{"devcontainer.json": `{"image":"alpine:3.20"}`, ".env": "A=1"}, contracts.ErrConfigValidation},
+		{"foo.env", map[string]string{"devcontainer.json": `{"image":"alpine:3.20"}`, "foo.env": "A=1"}, contracts.ErrConfigValidation},
+		{"pem", map[string]string{"devcontainer.json": `{"image":"alpine:3.20"}`, "cert.pem": "x"}, contracts.ErrConfigValidation},
+		{"key", map[string]string{"devcontainer.json": `{"image":"alpine:3.20"}`, "priv.key": "x"}, contracts.ErrConfigValidation},
+		{"traversal", map[string]string{"../escape": "x", "devcontainer.json": `{"image":"alpine:3.20"}`}, contracts.ErrPathEscape},
+		{"absolute", map[string]string{"/abs/file": "x", "devcontainer.json": `{"image":"alpine:3.20"}`}, contracts.ErrPathEscape},
+		{"dockerfile_token", map[string]string{"devcontainer.json": `{"image":"alpine:3.20"}`, "Dockerfile": "ENV TOKEN=ghp_SecretToken1234567890\n"}, contracts.ErrConfigValidation},
+		{"standalone_context_escape", map[string]string{"devcontainer.json": `{"build":{"context":"..","dockerfile":"Dockerfile"}}`, "Dockerfile": "FROM alpine:3.20\n"}, contracts.ErrPathEscape},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, bErr := mgr.Acquire(ctx, contracts.AcquireRequest{
+				Holder:            "h1",
+				DevcontainerFiles: tc.files,
+			})
+			if !contracts.IsCode(bErr, tc.code) {
+				t.Fatalf("%s: expected %s, got %v", tc.name, tc.code, bErr)
+			}
+		})
+	}
+
+	// 4. Missing .devcontainer/ (both local and remote) fails immediately with ERR_DEVCONTAINER_MISSING (no fallback image).
+	emptyProj := t.TempDir()
+	_, err = mgr.Acquire(ctx, contracts.AcquireRequest{
+		Project: emptyProj,
+		Holder:  "h1",
+	})
+	if !contracts.IsCode(err, contracts.ErrDevcontainerMissing) {
+		t.Fatalf("expected ERR_DEVCONTAINER_MISSING for empty repo, got %v", err)
+	}
+	ee, _ := contracts.AsEngineError(err)
+	if ee.Hint == "" {
+		t.Fatal("expected actionable hint on ERR_DEVCONTAINER_MISSING")
+	}
+
+	// config_source=local without local devcontainer_files fails with ERR_DEVCONTAINER_MISSING.
+	projWithRemote := setupTestProject(t, t.TempDir(), stateDir)
+	_, err = mgr.Acquire(ctx, contracts.AcquireRequest{
+		Project:      projWithRemote,
+		Holder:       "h1",
+		ConfigSource: contracts.ConfigSourceLocal,
+	})
+	if !contracts.IsCode(err, contracts.ErrDevcontainerMissing) {
+		t.Fatalf("expected ERR_DEVCONTAINER_MISSING for config_source=local without devcontainer_files, got %v", err)
+	}
+
+	// 5. Scheduler preflight on local devcontainer_files rejects exceeding CPU BEFORE gateway/Up.
+	_, err = mgr.Acquire(ctx, contracts.AcquireRequest{
+		Holder: "h1",
+		DevcontainerFiles: map[string]string{
+			"devcontainer.json": `{"image":"alpine:3.20","hostRequirements":{"cpus":4}}`,
+		},
+	})
+	if !contracts.IsCode(err, contracts.ErrSlotExceedsPoolCPU) {
+		t.Fatalf("expected ERR_SLOT_EXCEEDS_POOL_CPU, got %v", err)
+	}
+	if len(gw.started) != 0 || len(dc.upWS) != 0 {
+		t.Fatalf("expected zero gateway/container starts on preflight failures, gw=%v up=%v", gw.started, dc.upWS)
+	}
+
+	// 6. Valid standalone devcontainer_files (no project) forces ephemeral=true and local-<sha> label.
+	acqLocal, err := mgr.Acquire(ctx, contracts.AcquireRequest{
+		Holder: "h1",
+		SlotID: "slot-standalone-local",
+		DevcontainerFiles: map[string]string{
+			"devcontainer.json": `{"build":{"context":".","dockerfile":"Dockerfile"}}`,
+			"Dockerfile":        "FROM alpine:3.20\n",
+		},
+	})
+	if err != nil {
+		t.Fatalf("standalone devcontainer_files Acquire failed: %v", err)
+	}
+	if !acqLocal.Ephemeral || !strings.HasPrefix(acqLocal.ProjectLabel, "local-") || acqLocal.DevcontainerSource != "local" || acqLocal.DevcontainerSHA256 == "" || acqLocal.DiffersFromRemote != nil {
+		t.Fatalf("unexpected standalone local AcquireResponse: %+v", acqLocal)
+	}
+}
+
+func TestM3AConfigSourceSelectionDiffersFromRemoteAndWarmSlotReuse(t *testing.T) {
+	ctx := context.Background()
+	stateDir := t.TempDir()
+	projectsRoot := t.TempDir()
+	projRoot := setupTestProject(t, projectsRoot, stateDir)
+
+	// Normalize remote .devcontainer/ so we know exact files (including legacy agent.env which must be ignored in remoteSHA).
+	dcDir := filepath.Join(projRoot, ".devcontainer")
+	_ = os.RemoveAll(dcDir)
+	if err := os.MkdirAll(filepath.Join(dcDir, "agent-devcontainer"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	remoteDCJSON := `{"build":{"context":".","dockerfile":"Dockerfile"}}`
+	remoteDockerfile := "FROM alpine:3.20\nRUN echo remote-v1\n"
+	if err := os.WriteFile(filepath.Join(dcDir, "devcontainer.json"), []byte(remoteDCJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dcDir, "Dockerfile"), []byte(remoteDockerfile), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dcDir, "agent-devcontainer", "agent.env"), []byte("GIT_USER_NAME=Dev\nGIT_USER_EMAIL=dev@example.com\nFORGE_AUTH=token\nFORGE_SECRET_SOURCE=file\nGH_TOKEN=ghp_SecretProjectTok123\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	dc := &fakeDevcontainer{}
+	mgr := lease.New(lease.Dependencies{
+		StateDir:     stateDir,
+		ProjectMgr:   project.NewManager(projectsRoot, stateDir),
+		Gateway:      &fakeGateway{},
+		Devcontainer: dc,
+		Auth:         auth.New(auth.Config{StateDir: stateDir, DockerExec: func(context.Context, []byte, string, ...string) (string, string, error) { return "", "", nil }}),
+	})
+
+	// 1. Auto with identical local files -> differs_from_remote == false (legacy agent.env ignored).
+	acqSame, err := mgr.Acquire(ctx, contracts.AcquireRequest{
+		Project: projRoot,
+		Holder:  "h1",
+		SlotID:  "slot-same",
+		DevcontainerFiles: map[string]string{
+			"devcontainer.json": remoteDCJSON,
+			"Dockerfile":        remoteDockerfile,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Acquire identical local failed: %v", err)
+	}
+	if acqSame.DevcontainerSource != "local" || acqSame.DiffersFromRemote == nil || *acqSame.DiffersFromRemote {
+		t.Fatalf("expected local with differs_from_remote=false, got %+v", acqSame)
+	}
+
+	// 2. Park slot-same, then acquire with edited Dockerfile -> must NOT reuse stale parked slot!
+	if _, err := mgr.Park(ctx, contracts.ParkRequest{SlotID: "slot-same", Holder: "h1"}); err != nil {
+		t.Fatal(err)
+	}
+	acqDiff, err := mgr.Acquire(ctx, contracts.AcquireRequest{
+		Project: projRoot,
+		Holder:  "h1",
+		DevcontainerFiles: map[string]string{
+			"devcontainer.json": remoteDCJSON,
+			"Dockerfile":        "FROM alpine:3.20\nRUN echo local-v2\n",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Acquire modified local failed: %v", err)
+	}
+	if acqDiff.Reused || acqDiff.SlotID == "slot-same" {
+		t.Fatalf("expected stale parked slot NOT to be reused on Dockerfile change, got %+v", acqDiff)
+	}
+	if acqDiff.DevcontainerSource != "local" || acqDiff.DiffersFromRemote == nil || !*acqDiff.DiffersFromRemote {
+		t.Fatalf("expected local with differs_from_remote=true, got %+v", acqDiff)
+	}
+	if acqDiff.DevcontainerSHA256 == acqSame.DevcontainerSHA256 {
+		t.Fatal("expected updated devcontainer_sha256 after Dockerfile edit")
+	}
+
+	// 3. Park acqDiff, update remote Dockerfile to match local-v2, and re-acquire with same local-v2 -> reuses warm slot and updates DiffersFromRemote to false!
+	if _, err := mgr.Park(ctx, contracts.ParkRequest{SlotID: acqDiff.SlotID, Holder: "h1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dcDir, "Dockerfile"), []byte("FROM alpine:3.20\nRUN echo local-v2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	acqReused, err := mgr.Acquire(ctx, contracts.AcquireRequest{
+		Project: projRoot,
+		Holder:  "h1",
+		SlotID:  acqDiff.SlotID,
+		DevcontainerFiles: map[string]string{
+			"devcontainer.json": remoteDCJSON,
+			"Dockerfile":        "FROM alpine:3.20\nRUN echo local-v2\n",
+		},
+	})
+	if err != nil {
+		t.Fatalf("warm reuse Acquire failed: %v", err)
+	}
+	if !acqReused.Reused || acqReused.SlotID != acqDiff.SlotID {
+		t.Fatalf("expected warm slot %s reused, got %+v", acqDiff.SlotID, acqReused)
+	}
+	if acqReused.DiffersFromRemote == nil || *acqReused.DiffersFromRemote {
+		t.Fatalf("expected DiffersFromRemote updated to false on reuse, got %+v", acqReused.DiffersFromRemote)
+	}
+
+	// 4. config_source=remote ignores differing local devcontainer_files and omits DiffersFromRemote.
+	acqRemote, err := mgr.Acquire(ctx, contracts.AcquireRequest{
+		Project:      projRoot,
+		Holder:       "h2",
+		SlotID:       "slot-remote-only",
+		ConfigSource: contracts.ConfigSourceRemote,
+		DevcontainerFiles: map[string]string{
+			"devcontainer.json": remoteDCJSON,
+			"Dockerfile":        "FROM alpine:3.20\nRUN echo ignored-local\n",
+		},
+	})
+	if err != nil {
+		t.Fatalf("config_source=remote Acquire failed: %v", err)
+	}
+	if acqRemote.DevcontainerSource != "remote" || acqRemote.DiffersFromRemote != nil {
+		t.Fatalf("expected remote source with nil DiffersFromRemote, got %+v", acqRemote)
+	}
+}
+
+func TestM3ASnapshotBuildSymlinkStripCleanupAndUnbornHEAD(t *testing.T) {
+	ctx := context.Background()
+	stateDir := t.TempDir()
+	projectsRoot := t.TempDir()
+	projRoot := setupTestProject(t, projectsRoot, stateDir)
+
+	// Commit app.txt and (on POSIX) a symlink escaping to /etc/passwd into HEAD.
+	if err := os.WriteFile(filepath.Join(projRoot, "app.txt"), []byte("from-head\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runLeaseGit(t, projRoot, "add", "app.txt")
+	if runtime.GOOS != "windows" {
+		if err := os.Symlink("/etc/passwd", filepath.Join(projRoot, "escape-link")); err != nil {
+			t.Fatal(err)
+		}
+		runLeaseGit(t, projRoot, "add", "escape-link")
+	}
+	runLeaseGit(t, projRoot, "-c", "user.name=Dev", "-c", "user.email=dev@example.com", "commit", "-m", "add app and symlink")
+
+	snapshotDir := filepath.Join(stateDir, "generated", "slot-snap-ok", "snapshot")
+	sawSnapshotDuringUp := false
+	sawAppTxt := false
+	sawNewDockerfile := false
+	sawSymlink := false
+
+	dc := &fakeDevcontainer{
+		onUp: func(slotID string) {
+			if slotID != "slot-snap-ok" {
+				return
+			}
+			if _, err := os.Stat(snapshotDir); err == nil {
+				sawSnapshotDuringUp = true
+			}
+			if raw, err := os.ReadFile(filepath.Join(snapshotDir, "app.txt")); err == nil && string(raw) == "from-head\n" {
+				sawAppTxt = true
+			}
+			if raw, err := os.ReadFile(filepath.Join(snapshotDir, ".devcontainer", "Dockerfile")); err == nil && strings.Contains(string(raw), "local-context-build") {
+				sawNewDockerfile = true
+			}
+			if _, err := os.Lstat(filepath.Join(snapshotDir, "escape-link")); err == nil {
+				sawSymlink = true
+			}
+		},
+	}
+
+	mgr := lease.New(lease.Dependencies{
+		StateDir:     stateDir,
+		ProjectMgr:   project.NewManager(projectsRoot, stateDir),
+		Gateway:      &fakeGateway{},
+		Devcontainer: dc,
+		Auth:         auth.New(auth.Config{StateDir: stateDir, DockerExec: func(context.Context, []byte, string, ...string) (string, string, error) { return "", "", nil }}),
+	})
+
+	acq, err := mgr.Acquire(ctx, contracts.AcquireRequest{
+		Project: projRoot,
+		Holder:  "snap-holder",
+		SlotID:  "slot-snap-ok",
+		DevcontainerFiles: map[string]string{
+			"devcontainer.json": `{"build":{"context":"..","dockerfile":"Dockerfile"}}`,
+			"Dockerfile":        "FROM alpine:3.20\n# local-context-build\n",
+		},
+	})
+	if err != nil {
+		t.Fatalf("snapshot Acquire failed: %v", err)
+	}
+	if acq.DevcontainerSource != "local" {
+		t.Fatalf("expected devcontainer_source=local, got %q", acq.DevcontainerSource)
+	}
+	if !sawSnapshotDuringUp || !sawAppTxt || !sawNewDockerfile {
+		t.Fatalf("snapshot missing expected contents during Up (exists=%v app=%v df=%v)", sawSnapshotDuringUp, sawAppTxt, sawNewDockerfile)
+	}
+	if sawSymlink {
+		t.Fatal("symlink from HEAD must be skipped and never planted in snapshot/")
+	}
+	if _, err := os.Stat(snapshotDir); !os.IsNotExist(err) {
+		t.Fatalf("snapshot directory must be deleted after Acquire completes, stat err=%v", err)
+	}
+
+	// Verify snapshot/ is also cleaned up when Devcontainer.Up fails.
+	upFailDC := &fakeDevcontainer{upBlockCh: make(chan struct{})}
+	failMgr := lease.New(lease.Dependencies{
+		StateDir:     stateDir,
+		ProjectMgr:   project.NewManager(projectsRoot, stateDir),
+		Gateway:      &fakeGateway{},
+		Devcontainer: upFailDC,
+		Auth:         auth.New(auth.Config{StateDir: stateDir, DockerExec: func(context.Context, []byte, string, ...string) (string, string, error) { return "", "", nil }}),
+	})
+	cctx, cancel := context.WithCancel(ctx)
+	upFailDC.upStartedCh = make(chan struct{}, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		_, aErr := failMgr.Acquire(cctx, contracts.AcquireRequest{
+			Project: projRoot,
+			Holder:  "snap-fail",
+			SlotID:  "slot-snap-fail",
+			DevcontainerFiles: map[string]string{
+				"devcontainer.json": `{"build":{"context":"..","dockerfile":"Dockerfile"}}`,
+				"Dockerfile":        "FROM alpine:3.20\n",
+			},
+		})
+		errCh <- aErr
+	}()
+	<-upFailDC.upStartedCh
+	cancel()
+	<-errCh
+	if _, err := os.Stat(filepath.Join(stateDir, "generated", "slot-snap-fail", "snapshot")); !os.IsNotExist(err) {
+		t.Fatalf("snapshot directory must be deleted on aborted Up, stat err=%v", err)
+	}
+
+	// Verify unborn HEAD (empty git repo with 0 commits) with devcontainer_files succeeds cleanly.
+	unbornDir := filepath.Join(projectsRoot, "unborn-repo")
+	if err := os.MkdirAll(filepath.Join(unbornDir, ".devcontainer", "agent-devcontainer"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runLeaseGit(t, unbornDir, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(unbornDir, ".devcontainer", "agent-devcontainer", "agent.env"), []byte("GIT_USER_NAME=Dev\nGIT_USER_EMAIL=dev@example.com\nFORGE_AUTH=token\nFORGE_SECRET_SOURCE=file\nGH_TOKEN=ghp_SecretProjectTok123\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	unbornAcq, err := mgr.Acquire(ctx, contracts.AcquireRequest{
+		Project: unbornDir,
+		Holder:  "unborn-holder",
+		SlotID:  "slot-unborn",
+		DevcontainerFiles: map[string]string{
+			"devcontainer.json": `{"build":{"context":"..","dockerfile":"Dockerfile"}}`,
+			"Dockerfile":        "FROM alpine:3.20\n",
+		},
+	})
+	if err != nil {
+		t.Fatalf("unborn HEAD Acquire with devcontainer_files failed: %v", err)
+	}
+	if unbornAcq.DevcontainerSource != "local" {
+		t.Fatalf("expected devcontainer_source=local for unborn HEAD, got %+v", unbornAcq)
+	}
+}
+
+type clonerStub struct {
+	id          *contracts.ProjectIdentity
+	ensureErr   error
+	gotRef      string
+	gotHint     string
+	resolveFail error
+}
+
+func (c *clonerStub) ResolveIdentity(context.Context, string) (*contracts.ProjectIdentity, error) {
+	if c.resolveFail != nil {
+		return nil, c.resolveFail
+	}
+	return c.id, nil
+}
+func (c *clonerStub) Init(context.Context, contracts.InitRequest) (*contracts.InitResponse, error) {
+	return nil, nil
+}
+func (c *clonerStub) Create(context.Context, contracts.ProjectCreateRequest) (*contracts.ProjectCreateResponse, error) {
+	return nil, nil
+}
+func (c *clonerStub) Sync(context.Context, contracts.ProjectSyncRequest) (*contracts.ProjectSyncResponse, error) {
+	return nil, nil
+}
+func (c *clonerStub) SetRemote(context.Context, contracts.SetRemoteRequest) (*contracts.SetRemoteResponse, error) {
+	return nil, nil
+}
+func (c *clonerStub) Clone(context.Context, contracts.ProjectCloneRequest) (*contracts.ProjectCloneResponse, error) {
+	return nil, nil
+}
+func (c *clonerStub) EnsureRepo(_ context.Context, projectRef string, remoteHint string) (*contracts.ProjectIdentity, error) {
+	c.gotRef = projectRef
+	c.gotHint = remoteHint
+	if c.ensureErr != nil {
+		return nil, c.ensureErr
+	}
+	return c.id, nil
+}
+
+type gitIdentityCapturingGitOps struct {
+	spyGitOps
+	setupGitName  string
+	setupGitEmail string
+}
+
+func (g *gitIdentityCapturingGitOps) SetupSlotRepos(ctx context.Context, slotID string, repoRoot string, additional []contracts.AdditionalRepoSpec, token string) ([]contracts.RepoStatus, error) {
+	g.mu.Lock()
+	g.setupGitName, g.setupGitEmail = contracts.GitIdentityFromContext(ctx)
+	g.mu.Unlock()
+	return g.spyGitOps.SetupSlotRepos(ctx, slotID, repoRoot, additional, token)
+}
+
+func TestM3AEnsureRepoRAMPreflightGitIdentityAndAuthLockedMapping(t *testing.T) {
+	ctx := context.Background()
+	stateDir := t.TempDir()
+	projRoot := filepath.Join(t.TempDir(), "profile-app")
+	if err := os.MkdirAll(filepath.Join(projRoot, ".devcontainer"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(projRoot, ".devcontainer", "devcontainer.json"), []byte(`{"image":"alpine:3.20"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runLeaseGit(t, projRoot, "init", "-b", "main")
+	runLeaseGit(t, projRoot, "remote", "add", "origin", "https://github.com/acme/profile-app.git")
+
+	// Profile-only identity (no agent.env) with RAM forge + RAM signing keys.
+	profilesJSON := `{
+  "version": 1,
+  "profiles": [
+    {
+      "pattern": "github.com/acme/*",
+      "git_user_name": "Profile Agent",
+      "git_user_email": "profile@example.com",
+      "forge_auth": "token",
+      "forge_secret_source": "ram",
+      "forge_secret_key": "acme-forge",
+      "git_signing_source": "ram",
+      "git_signing_key": "acme-sign"
+    }
+  ]
+}`
+	if err := os.WriteFile(filepath.Join(stateDir, "profiles.json"), []byte(profilesJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	authMgr := auth.New(auth.Config{
+		StateDir:   stateDir,
+		DockerExec: func(context.Context, []byte, string, ...string) (string, string, error) { return "", "", nil },
+	})
+	cloner := &clonerStub{
+		id: &contracts.ProjectIdentity{
+			ProjectKey:    "abcd1234",
+			ProjectLabel:  "profile-app",
+			CanonicalRoot: projRoot,
+			BaseName:      "profile-app",
+		},
+		resolveFail: errors.New("ResolveIdentity must not be called when ProjectCloner is implemented"),
+	}
+	gw := &spyGatewayGitController{}
+	dc := &fakeDevcontainer{}
+	gops := &gitIdentityCapturingGitOps{
+		spyGitOps: spyGitOps{
+			repos: []contracts.RepoStatus{{
+				Name:      "profile-app",
+				Path:      "/workspaces/profile-app",
+				Mode:      contracts.RepoModeRW,
+				Branch:    "main",
+				HasRemote: true,
+				RemoteURL: "https://github.com/acme/profile-app.git",
+			}},
+		},
+	}
+
+	mgr := lease.New(lease.Dependencies{
+		StateDir:     stateDir,
+		ProjectMgr:   cloner,
+		Gateway:      gw,
+		Devcontainer: dc,
+		Auth:         authMgr,
+		GitOps:       gops,
+	})
+
+	// 1. EnsureRepo ErrAuthLocked mapped to ERR_RAM_LOCKED.
+	cloner.ensureErr = contracts.NewError(contracts.ErrAuthLocked, `RAM forge secret "acme-forge" is locked`).WithLocation("", 0, "acme-forge")
+	_, err := mgr.Acquire(ctx, contracts.AcquireRequest{
+		Project:           "acme/profile-app",
+		ProjectRemoteHint: "https://github.com/acme/profile-app.git",
+		Holder:            "h1",
+	})
+	if !contracts.IsCode(err, contracts.ErrRAMLocked) {
+		t.Fatalf("expected ERR_RAM_LOCKED from EnsureRepo, got %v", err)
+	}
+	if cloner.gotRef != "acme/profile-app" || cloner.gotHint != "https://github.com/acme/profile-app.git" {
+		t.Fatalf("EnsureRepo got (%q, %q)", cloner.gotRef, cloner.gotHint)
+	}
+	cloner.ensureErr = nil
+
+	// 2. Forge RAM key locked -> preflight fails BEFORE gateway/Up.
+	_, err = mgr.Acquire(ctx, contracts.AcquireRequest{Project: "acme/profile-app", Holder: "h1"})
+	if !contracts.IsCode(err, contracts.ErrRAMLocked) {
+		t.Fatalf("expected ERR_RAM_LOCKED when forge RAM key locked, got %v", err)
+	}
+	ee, _ := contracts.AsEngineError(err)
+	if ee.Key != "acme-forge" || !strings.Contains(ee.Hint, "auth-unlock --key acme-forge") {
+		t.Fatalf("unexpected forge ERR_RAM_LOCKED metadata: %+v", ee)
+	}
+	if len(gw.started) != 0 || len(dc.upWS) != 0 {
+		t.Fatalf("expected zero gateway/Up calls on locked forge preflight")
+	}
+
+	// 3. Unlock forge, keep signing locked -> preflight fails with signing ERR_RAM_LOCKED BEFORE gateway/Up.
+	if err := authMgr.UnlockRAM(ctx, contracts.SecretKindForge, "acme-forge", "ghp_UnlockedToken123456"); err != nil {
+		t.Fatal(err)
+	}
+	_, err = mgr.Acquire(ctx, contracts.AcquireRequest{Project: "acme/profile-app", Holder: "h1"})
+	if !contracts.IsCode(err, contracts.ErrRAMLocked) {
+		t.Fatalf("expected ERR_RAM_LOCKED when signing RAM key locked, got %v", err)
+	}
+	ee, _ = contracts.AsEngineError(err)
+	if ee.Key != "acme-sign" || !strings.Contains(ee.Hint, "auth-unlock --key acme-sign --kind signing") {
+		t.Fatalf("unexpected signing ERR_RAM_LOCKED metadata: %+v", ee)
+	}
+	if len(gw.started) != 0 || len(dc.upWS) != 0 {
+		t.Fatalf("expected zero gateway/Up calls on locked signing preflight")
+	}
+
+	// 4. Unlock signing key -> Acquire succeeds, propagates GitIdentity to SetupSlotRepos, and mintSlotGitToken works.
+	edPriv := generateTestEd25519PEM(t)
+	if err := authMgr.UnlockRAM(ctx, contracts.SecretKindSigning, "acme-sign", edPriv); err != nil {
+		t.Fatal(err)
+	}
+	acq, err := mgr.Acquire(ctx, contracts.AcquireRequest{
+		Project: "acme/profile-app",
+		Holder:  "h1",
+		SlotID:  "slot-profile-ok",
+	})
+	if err != nil {
+		t.Fatalf("profile Acquire failed: %v", err)
+	}
+	gops.mu.Lock()
+	gotName, gotEmail := gops.setupGitName, gops.setupGitEmail
+	gops.mu.Unlock()
+	if gotName != "Profile Agent" || gotEmail != "profile@example.com" {
+		t.Fatalf("expected GitIdentityFromContext=(Profile Agent, profile@example.com), got (%q, %q)", gotName, gotEmail)
+	}
+
+	gw.mu.Lock()
+	tokProvider := gw.provider
+	gw.mu.Unlock()
+	if tokProvider == nil {
+		t.Fatal("expected GitTokenProvider wired on gateway")
+	}
+	tok, err := tokProvider(ctx, acq.SlotID)
+	if err != nil || tok != "ghp_UnlockedToken123456" {
+		t.Fatalf("mintSlotGitToken returned (%q, %v)", tok, err)
+	}
+
+	// 5. Verify Release, recreateSlotDevcontainer, and mintSlotGitToken map ErrAuthLocked -> ERR_RAM_LOCKED.
+	lockedAuth := &lockInjectingAuth{}
+	lockMgr := lease.New(lease.Dependencies{
+		StateDir:      t.TempDir(),
+		ProjectMgr:    cloner,
+		Gateway:       gw,
+		Devcontainer:  dc,
+		Auth:          lockedAuth,
+		GitOps:        gops,
+		DockerInspect: &lifecycleInspector{fakeInspector: fakeInspector{existingCtrs: map[string]bool{}}, startErrByCtr: map[string]error{"ctr-slot-lock": errors.New("gone")}},
+	})
+	slotAcq, err := lockMgr.Acquire(ctx, contracts.AcquireRequest{
+		Project: "acme/profile-app",
+		Holder:  "h1",
+		SlotID:  "slot-lock",
+	})
+	if err != nil {
+		t.Fatalf("lockMgr Acquire failed: %v", err)
+	}
+
+	lockedAuth.mintErr = contracts.NewError(contracts.ErrAuthLocked, `RAM forge secret "k-forge" is locked`).WithLocation("", 0, "k-forge")
+	gw.mu.Lock()
+	lockProvider := gw.provider
+	gw.mu.Unlock()
+	if _, err := lockProvider(ctx, slotAcq.SlotID); !contracts.IsCode(err, contracts.ErrRAMLocked) {
+		t.Fatalf("expected ERR_RAM_LOCKED from mintSlotGitToken, got %v", err)
+	}
+	if _, err := lockMgr.Release(ctx, contracts.ReleaseRequest{SlotID: slotAcq.SlotID, Holder: "h1"}); !contracts.IsCode(err, contracts.ErrRAMLocked) {
+		t.Fatalf("expected ERR_RAM_LOCKED from Release, got %v", err)
+	}
+	lockedAuth.mintErr = nil
+	lockedAuth.signErr = contracts.NewError(contracts.ErrAuthLocked, `RAM signing key "k-sign" is locked`).WithLocation("", 0, "k-sign")
+	if _, err := lockMgr.Resume(ctx, contracts.ResumeRequest{Target: slotAcq.SlotID, Holder: "h1"}); !contracts.IsCode(err, contracts.ErrRAMLocked) {
+		t.Fatalf("expected ERR_RAM_LOCKED from recreateSlotDevcontainer via Resume, got %v", err)
+	}
+}
+
+type lockInjectingAuth struct {
+	spyAuth
+	mintErr error
+	signErr error
+}
+
+func (l *lockInjectingAuth) MintGitToken(ctx context.Context, root string, key string) (string, error) {
+	if l.mintErr != nil {
+		return "", l.mintErr
+	}
+	return l.spyAuth.MintGitToken(ctx, root, key)
+}
+
+func (l *lockInjectingAuth) ProvisionSigningKey(ctx context.Context, root, key, cid, user string) (string, error) {
+	if l.signErr != nil {
+		return "", l.signErr
+	}
+	return l.spyAuth.ProvisionSigningKey(ctx, root, key, cid, user)
+}
+
+func generateTestEd25519PEM(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	keyPath := filepath.Join(dir, "id_ed25519")
+	cmd := exec.Command("ssh-keygen", "-t", "ed25519", "-N", "", "-f", keyPath)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("ssh-keygen failed: %v\n%s", err, string(out))
+	}
+	raw, err := os.ReadFile(keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
+}
+
+func TestM3AInlineJSONWithProjectGates(t *testing.T) {
+	ctx := context.Background()
+	stateDir := t.TempDir()
+	projectsRoot := t.TempDir()
+	projRoot := setupTestProject(t, projectsRoot, stateDir)
+
+	dc := &fakeDevcontainer{}
+	au := &spyAuth{mintToken: "ghp_inlineToken12345"}
+	gops := &spyGitOps{
+		repos: []contracts.RepoStatus{{
+			Name:      "demo",
+			Path:      "/workspaces/demo",
+			Mode:      contracts.RepoModeRW,
+			Branch:    "main",
+			HasRemote: true,
+			RemoteURL: "https://github.com/acme/demo.git",
+		}},
+	}
+	insp := &lifecycleInspector{
+		fakeInspector: fakeInspector{existingCtrs: map[string]bool{"ctr-slot-inl-proj": false}},
+		startErrByCtr: map[string]error{"ctr-slot-inl-proj": errors.New("gone")},
+	}
+
+	mgr := lease.New(lease.Dependencies{
+		StateDir:      stateDir,
+		ProjectMgr:    project.NewManager(projectsRoot, stateDir),
+		Gateway:       &fakeGateway{},
+		Devcontainer:  dc,
+		Auth:          au,
+		GitOps:        gops,
+		DockerInspect: insp,
+	})
+
+	acq, err := mgr.Acquire(ctx, contracts.AcquireRequest{
+		Project:    projRoot,
+		Holder:     "h1",
+		SlotID:     "slot-inl-proj",
+		InlineJSON: `{"image":"alpine:3.20"}`,
+		Ephemeral:  false,
+	})
+	if err != nil {
+		t.Fatalf("Acquire inline+project failed: %v", err)
+	}
+	if acq.Ephemeral {
+		t.Fatal("expected inline+project to respect Ephemeral=false")
+	}
+	if acq.DevcontainerSource != "inline" || acq.DevcontainerSHA256 == "" || acq.DiffersFromRemote != nil {
+		t.Fatalf("unexpected inline+project AcquireResponse: %+v", acq)
+	}
+	if len(acq.Repos) != 1 || acq.Repos[0].Path != "/workspaces/demo" {
+		t.Fatalf("expected SetupSlotRepos to run for inline+project, got %+v", acq.Repos)
+	}
+	au.mu.Lock()
+	provCount := len(au.provisionedUsers)
+	au.mu.Unlock()
+	if provCount != 1 {
+		t.Fatalf("expected ProvisionSigningKey called once on Acquire, got %d", provCount)
+	}
+
+	// Default Exec cwd wraps with /workspaces/demo because RepoRoot != "".
+	if _, err := mgr.Exec(ctx, contracts.ExecRequest{
+		SlotID:     acq.SlotID,
+		LeaseToken: acq.LeaseToken,
+		Command:    []string{"pwd"},
+	}); err != nil {
+		t.Fatalf("Exec failed: %v", err)
+	}
+	if len(dc.lastExecCmd) < 3 || !strings.Contains(dc.lastExecCmd[2], "/workspaces/demo") {
+		t.Fatalf("expected default Exec cwd to target /workspaces/demo, got %v", dc.lastExecCmd)
+	}
+
+	// recreateSlotDevcontainer (via Resume on vanished container) also provisions signing key.
+	if _, err := mgr.Resume(ctx, contracts.ResumeRequest{Target: acq.SlotID, Holder: "h1"}); err != nil {
+		t.Fatalf("Resume failed: %v", err)
+	}
+	au.mu.Lock()
+	provAfter := len(au.provisionedUsers)
+	au.mu.Unlock()
+	if provAfter != 2 {
+		t.Fatalf("expected ProvisionSigningKey called again in recreateSlotDevcontainer, got %d", provAfter)
+	}
+}
+
+func TestAcquireRejectsDockerComposeFileEscapeWithAndWithoutRepoRoot(t *testing.T) {
+	ctx := context.Background()
+	stateDir := t.TempDir()
+	projectsRoot := t.TempDir()
+	projRoot := setupTestProject(t, projectsRoot, stateDir)
+
+	// Commit a valid root docker-compose.yml in HEAD so ../docker-compose.yml resolves via snapshot.
+	composeYAML := "services:\n  app:\n    image: alpine:3.20\n"
+	if err := os.WriteFile(filepath.Join(projRoot, "docker-compose.yml"), []byte(composeYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runLeaseGit(t, projRoot, "add", "docker-compose.yml", ".devcontainer")
+	runLeaseGit(t, projRoot, "-c", "user.name=Dev", "-c", "user.email=dev@example.com", "commit", "-m", "add compose")
+
+	gw := &fakeGateway{}
+	dc := &fakeDevcontainer{}
+	mgr := lease.New(lease.Dependencies{
+		StateDir:     stateDir,
+		ProjectMgr:   project.NewManager(projectsRoot, stateDir),
+		Gateway:      gw,
+		Devcontainer: dc,
+		Auth:         auth.New(auth.Config{StateDir: stateDir, DockerExec: func(context.Context, []byte, string, ...string) (string, string, error) { return "", "", nil }}),
+	})
+
+	escapeCases := []struct {
+		name        string
+		project     string
+		composeJSON string
+	}{
+		{
+			name:        "standalone_abs_etc_passwd",
+			project:     "",
+			composeJSON: `{"dockerComposeFile":["/etc/passwd"],"service":"app","workspaceFolder":"/workspace"}`,
+		},
+		{
+			name:        "standalone_parent_outside_yml",
+			project:     "",
+			composeJSON: `{"dockerComposeFile":["../../outside.yml"],"service":"app","workspaceFolder":"/workspace"}`,
+		},
+		{
+			name:        "repo_abs_etc_passwd",
+			project:     projRoot,
+			composeJSON: `{"dockerComposeFile":["/etc/passwd"],"service":"app","workspaceFolder":"/workspace"}`,
+		},
+		{
+			name:        "repo_parent_outside_yml",
+			project:     projRoot,
+			composeJSON: `{"dockerComposeFile":["../../outside.yml"],"service":"app","workspaceFolder":"/workspace"}`,
+		},
+	}
+
+	for _, tc := range escapeCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := mgr.Acquire(ctx, contracts.AcquireRequest{
+				Project: tc.project,
+				Holder:  "escape-tester",
+				DevcontainerFiles: map[string]string{
+					"devcontainer.json": tc.composeJSON,
+				},
+			})
+			if !contracts.IsCode(err, contracts.ErrPathEscape) {
+				t.Fatalf("%s: expected ERR_PATH_ESCAPE, got %v", tc.name, err)
+			}
+			if len(gw.started) != 0 || len(dc.upWS) != 0 {
+				t.Fatalf("%s: expected zero gateway/container starts before Discover, gw=%v up=%v", tc.name, gw.started, dc.upWS)
+			}
+		})
+	}
+
+	// HEAD-backed ../docker-compose.yml must still succeed when repoRoot != "".
+	acq, err := mgr.Acquire(ctx, contracts.AcquireRequest{
+		Project: projRoot,
+		Holder:  "compose-ok",
+		SlotID:  "slot-head-compose",
+		DevcontainerFiles: map[string]string{
+			"devcontainer.json": `{"dockerComposeFile":["../docker-compose.yml"],"service":"app","workspaceFolder":"/workspace"}`,
+		},
+	})
+	if err != nil {
+		t.Fatalf("HEAD-backed ../docker-compose.yml Acquire failed: %v", err)
+	}
+	if acq.DevcontainerSource != "local" {
+		t.Fatalf("expected devcontainer_source=local, got %+v", acq)
+	}
+}
+
+func TestAcquireAgentEnvOverridesLockedProfileForgeSecretKey(t *testing.T) {
+	ctx := context.Background()
+	stateDir := t.TempDir()
+	projectsRoot := t.TempDir()
+
+	// Create a local bare repo with one commit so git fetch origin --prune succeeds offline via insteadOf.
+	bareDir := filepath.Join(t.TempDir(), "remote.git")
+	if err := os.MkdirAll(bareDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runLeaseGit(t, bareDir, "init", "--bare", "-b", "main")
+
+	seedDir := filepath.Join(t.TempDir(), "seed")
+	if err := os.MkdirAll(seedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runLeaseGit(t, seedDir, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(seedDir, "README.md"), []byte("seed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runLeaseGit(t, seedDir, "add", "README.md")
+	runLeaseGit(t, seedDir, "-c", "user.name=Dev", "-c", "user.email=dev@example.com", "commit", "-m", "init")
+	runLeaseGit(t, seedDir, "remote", "add", "origin", bareDir)
+	runLeaseGit(t, seedDir, "push", "-u", "origin", "main")
+
+	initExistingRepo := func(name string, remoteURL string) string {
+		repoDir := filepath.Join(projectsRoot, name)
+		if err := os.MkdirAll(filepath.Join(repoDir, ".devcontainer", "agent-devcontainer"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repoDir, ".devcontainer", "devcontainer.json"), []byte(`{"image":"alpine:3.20"}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runLeaseGit(t, repoDir, "init", "-b", "main")
+		if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("local\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runLeaseGit(t, repoDir, "add", "README.md", ".devcontainer/devcontainer.json")
+		runLeaseGit(t, repoDir, "-c", "user.name=Dev", "-c", "user.email=dev@example.com", "commit", "-m", "local init")
+		runLeaseGit(t, repoDir, "remote", "add", "origin", remoteURL)
+		runLeaseGit(t, repoDir, "config", "url."+bareDir+".insteadOf", remoteURL)
+		return repoDir
+	}
+
+	overrideRoot := initExistingRepo("override-app", "https://github.com/acme/override-app.git")
+	lockedRoot := initExistingRepo("locked-app", "https://github.com/acme/locked-app.git")
+
+	// profiles.json specifies a locked forge_secret_key for github.com/acme/*.
+	profilesJSON := `{
+  "version": 1,
+  "profiles": [
+    {
+      "pattern": "github.com/acme/*",
+      "git_user_name": "Org Agent",
+      "git_user_email": "org-agent@example.com",
+      "forge_auth": "token",
+      "forge_secret_source": "ram",
+      "forge_secret_key": "locked-org-key",
+      "git_signing_source": "auto"
+    }
+  ]
+}`
+	if err := os.WriteFile(filepath.Join(stateDir, "profiles.json"), []byte(profilesJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// override-app overrides FORGE_SECRET_KEY in agent.env with an unlocked RAM key.
+	agentEnvPath := filepath.Join(overrideRoot, ".devcontainer", "agent-devcontainer", "agent.env")
+	if err := os.WriteFile(agentEnvPath, []byte("FORGE_SECRET_KEY=unlocked-repo-key\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod(agentEnvPath, 0o600)
+
+	authMgr := auth.New(auth.Config{
+		StateDir:   stateDir,
+		DockerExec: func(context.Context, []byte, string, ...string) (string, string, error) { return "", "", nil },
+	})
+	const unlockedToken = "ghp_RepoOverrideUnlocked12345"
+	if err := authMgr.UnlockRAM(ctx, contracts.SecretKindForge, "unlocked-repo-key", unlockedToken); err != nil {
+		t.Fatal(err)
+	}
+
+	projMgr := project.NewManager(projectsRoot, stateDir)
+	projMgr.SetTokenResolver(authMgr.ResolveForgeTokenForRemote)
+	projMgr.SetRepoTokenResolver(authMgr.ResolveForgeTokenForRepo)
+
+	gw := &spyGatewayGitController{}
+	dc := &fakeDevcontainer{}
+	gops := &gitIdentityCapturingGitOps{
+		spyGitOps: spyGitOps{
+			repos: []contracts.RepoStatus{{
+				Name:      "override-app",
+				Path:      "/workspaces/override-app",
+				Mode:      contracts.RepoModeRW,
+				Branch:    "main",
+				HasRemote: true,
+				RemoteURL: "https://github.com/acme/override-app.git",
+			}},
+		},
+	}
+
+	mgr := lease.New(lease.Dependencies{
+		StateDir:     stateDir,
+		ProjectMgr:   projMgr,
+		Gateway:      gw,
+		Devcontainer: dc,
+		Auth:         authMgr,
+		GitOps:       gops,
+	})
+
+	// 1. Acquire on override-app succeeds using the unlocked per-repo FORGE_SECRET_KEY.
+	acq, err := mgr.Acquire(ctx, contracts.AcquireRequest{
+		Project: overrideRoot,
+		Holder:  "override-holder",
+		SlotID:  "slot-override-ok",
+	})
+	if err != nil {
+		t.Fatalf("Acquire with agent.env FORGE_SECRET_KEY override failed: %v", err)
+	}
+
+	gw.mu.Lock()
+	tokProvider := gw.provider
+	gw.mu.Unlock()
+	if tokProvider == nil {
+		t.Fatal("expected GitTokenProvider wired on gateway")
+	}
+	gotTok, err := tokProvider(ctx, acq.SlotID)
+	if err != nil || gotTok != unlockedToken {
+		t.Fatalf("mintSlotGitToken returned (%q, %v), want %q", gotTok, err, unlockedToken)
+	}
+
+	// 2. Acquire on locked-app (no agent.env override) still fails fast with ERR_RAM_LOCKED on locked-org-key.
+	_, err = mgr.Acquire(ctx, contracts.AcquireRequest{
+		Project: lockedRoot,
+		Holder:  "locked-holder",
+		SlotID:  "slot-locked-fail",
+	})
+	if !contracts.IsCode(err, contracts.ErrRAMLocked) {
+		t.Fatalf("expected ERR_RAM_LOCKED for locked-app without override, got %v", err)
+	}
+	ee, _ := contracts.AsEngineError(err)
+	if ee.Key != "locked-org-key" {
+		t.Fatalf("expected locked key locked-org-key, got %+v", ee)
+	}
+	if len(gw.started) != 1 || len(dc.upWS) != 1 {
+		t.Fatalf("expected locked-app Acquire to fail before gateway/container start, gw=%v up=%v", gw.started, dc.upWS)
 	}
 }

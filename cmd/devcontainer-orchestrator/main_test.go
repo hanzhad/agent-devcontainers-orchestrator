@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/auth"
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/config"
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/contracts"
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/operator"
@@ -647,7 +648,9 @@ func TestCLISubcommandHelp(t *testing.T) {
 		{"lease-check", "--help"},
 		{"project", "--help"},
 		{"project", "create", "--help"},
+		{"project", "clone", "--help"},
 		{"project", "sync", "--help"},
+		{"ipc", "--help"},
 		{"operator", "--help"},
 		{"operator", "pool", "--help"},
 		{"operator", "logs", "--help"},
@@ -797,5 +800,414 @@ func TestResolvePoolCgroupConfig_SystemdVsCgroupfs(t *testing.T) {
 	root, parent = resolvePoolCgroupConfig("custom.slice", "cgroupfs")
 	if filepath.ToSlash(root) != "/sys/fs/cgroup/custom.slice" || parent != "custom.slice" {
 		t.Fatalf("explicit slice: got root=%q parent=%q", root, parent)
+	}
+}
+
+type fakeClonerProj struct {
+	fakeProj
+	lastClone contracts.ProjectCloneRequest
+}
+
+func (f *fakeClonerProj) Clone(_ context.Context, req contracts.ProjectCloneRequest) (*contracts.ProjectCloneResponse, error) {
+	f.lastClone = req
+	return &contracts.ProjectCloneResponse{
+		ProjectKey:   "deadbeef",
+		ProjectLabel: "demo",
+		RepoRoot:     "/projects/acme/demo",
+		RemoteURL:    "https://github.com/acme/demo.git",
+		Branch:       "main",
+		Cloned:       true,
+	}, nil
+}
+
+func (f *fakeClonerProj) EnsureRepo(ctx context.Context, projectRef string, _ string) (*contracts.ProjectIdentity, error) {
+	return f.ResolveIdentity(ctx, projectRef)
+}
+
+func TestWiring_ProjectTokenResolver(t *testing.T) {
+	projectsRoot := t.TempDir()
+	stateDir := t.TempDir()
+	profilesJSON := `{
+  "version": 1,
+  "profiles": [
+    {
+      "pattern": "github.com/acme/*",
+      "git_user_name": "Acme Bot",
+      "git_user_email": "bot@acme.test",
+      "forge_auth": "token",
+      "forge_secret_source": "ram",
+      "forge_secret_key": "acme-ram-key"
+    }
+  ]
+}`
+	if err := os.WriteFile(filepath.Join(stateDir, "profiles.json"), []byte(profilesJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	handlers, err := buildDaemonHandlers(daemonRuntimeConfig{
+		ProjectsRoot: projectsRoot,
+		StateDir:     stateDir,
+	})
+	if err != nil {
+		t.Fatalf("buildDaemonHandlers failed: %v", err)
+	}
+	cloner, ok := handlers.Project.(contracts.ProjectCloner)
+	if !ok {
+		t.Fatalf("expected handlers.Project to implement contracts.ProjectCloner")
+	}
+	_, cloneErr := cloner.Clone(context.Background(), contracts.ProjectCloneRequest{Repo: "acme/private-app"})
+	if !contracts.IsCode(cloneErr, contracts.ErrRAMLocked) {
+		t.Fatalf("expected ERR_RAM_LOCKED from wired token resolver, got %v", cloneErr)
+	}
+	if ee, ok := contracts.AsEngineError(cloneErr); !ok || ee.Key != "acme-ram-key" {
+		t.Fatalf("expected Key=acme-ram-key on ERR_RAM_LOCKED, got %+v", ee)
+	}
+
+	// Verify SetRepoTokenResolver respects per-repo agent.env overrides on existing repos.
+	overrideRepo := filepath.Join(projectsRoot, "acme", "override-repo")
+	if err := os.MkdirAll(filepath.Join(overrideRepo, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(
+		filepath.Join(overrideRepo, ".git", "config"),
+		[]byte("[remote \"origin\"]\n\turl = https://github.com/acme/override-repo.git\n"),
+		0o644,
+	); err != nil {
+		t.Fatal(err)
+	}
+	agentDir := filepath.Join(overrideRepo, ".devcontainer", "agent-devcontainer")
+	if err := os.MkdirAll(agentDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	agentEnv := "FORGE_SECRET_KEY=repo-override-key\n"
+	if err := os.WriteFile(filepath.Join(agentDir, "agent.env"), []byte(agentEnv), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	_, ensureErr := cloner.EnsureRepo(context.Background(), "acme/override-repo", "")
+	if !contracts.IsCode(ensureErr, contracts.ErrRAMLocked) {
+		t.Fatalf("expected ERR_RAM_LOCKED from wired repo token resolver, got %v", ensureErr)
+	}
+	if ee, ok := contracts.AsEngineError(ensureErr); !ok || ee.Key != "repo-override-key" {
+		t.Fatalf("expected Key=repo-override-key from agent.env override, got %+v", ee)
+	}
+}
+
+func TestIPCSubcommand_ForwardingAndSocketFlag(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix domain sockets tested in Linux container")
+	}
+
+	opMock := &fakeOpSvc{quotas: map[string]int{"alice": 2}}
+	handlers := &DaemonHandlers{
+		Operator: opMock,
+		Project:  fakeProj{},
+	}
+	sockPath := startTestIPCServer(t, handlers)
+
+	pr, pw := io.Pipe()
+	type result struct {
+		code int
+		err  error
+	}
+	resCh := make(chan result, 1)
+	var out, errOut bytes.Buffer
+	go func() {
+		code, err := runCLIWithClient(context.Background(), []string{
+			"ipc", "--socket", sockPath,
+		}, nil, pr, &out, &errOut)
+		resCh <- result{code: code, err: err}
+	}()
+
+	if _, err := io.WriteString(pw, `{"method":"status","request_id":"req-42","payload":{"project":"acme/demo"}}`+"\n"); err != nil {
+		t.Fatal(err)
+	}
+
+	var res result
+	select {
+	case res = <-resCh:
+	case <-time.After(2 * time.Second):
+		_ = pw.Close()
+		t.Fatal("timed out waiting for ipc subcommand response")
+	}
+	_ = pw.Close()
+
+	if res.err != nil || res.code != 0 {
+		t.Fatalf("ipc forwarding failed: code=%d err=%v stderr=%q stdout=%q", res.code, res.err, errOut.String(), out.String())
+	}
+	if opMock.lastFilter != "deadbeef" {
+		t.Fatalf("expected resolved project filter deadbeef, got %q", opMock.lastFilter)
+	}
+	var ipcResp contracts.IPCResponse
+	if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &ipcResp); err != nil {
+		t.Fatalf("unmarshal IPCResponse failed: %v (raw=%q)", err, out.String())
+	}
+	if !ipcResp.OK || ipcResp.RequestID != "req-42" {
+		t.Fatalf("unexpected IPCResponse: %+v", ipcResp)
+	}
+	var pool contracts.PoolStatusV1
+	if err := json.Unmarshal(ipcResp.Payload, &pool); err != nil {
+		t.Fatalf("unmarshal PoolStatusV1 payload failed: %v", err)
+	}
+	if pool.HolderQuotas["alice"] != 2 {
+		t.Fatalf("unexpected pool payload: %+v", pool)
+	}
+}
+
+func TestIPCSubcommand_StructuredErrors(t *testing.T) {
+	missingSock := filepath.Join(t.TempDir(), "does-not-exist.sock")
+
+	// 1. Missing socket -> structured JSON IPCResponse with OK: false
+	var out, errOut bytes.Buffer
+	code, err := runCLIWithClient(context.Background(), []string{
+		"ipc", "--socket", missingSock,
+	}, nil, strings.NewReader(`{"method":"status","request_id":"req-missing"}`+"\n"), &out, &errOut)
+	if err != nil || code != 1 {
+		t.Fatalf("expected code=1 err=nil on missing socket, got code=%d err=%v", code, err)
+	}
+	var resp contracts.IPCResponse
+	if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &resp); err != nil {
+		t.Fatalf("expected structured JSON IPCResponse on stdout, got %q (err=%v)", out.String(), err)
+	}
+	if resp.OK || resp.RequestID != "req-missing" || resp.Error == nil || resp.Error.Code != contracts.ErrInternal {
+		t.Fatalf("unexpected missing socket IPCResponse: %+v", resp)
+	}
+
+	// 2. Invalid JSON on stdin -> structured JSON IPCResponse with ErrInvalidArgument
+	out.Reset()
+	code, err = runCLIWithClient(context.Background(), []string{
+		"ipc", "--socket", missingSock,
+	}, nil, strings.NewReader("{not-json\n"), &out, &errOut)
+	if err != nil || code != 1 {
+		t.Fatalf("expected code=1 err=nil on decode error, got code=%d err=%v", code, err)
+	}
+	resp = contracts.IPCResponse{}
+	if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &resp); err != nil {
+		t.Fatalf("expected structured JSON IPCResponse on decode error, got %q (err=%v)", out.String(), err)
+	}
+	if resp.OK || resp.Error == nil || resp.Error.Code != contracts.ErrInvalidArgument {
+		t.Fatalf("unexpected decode error IPCResponse: %+v", resp)
+	}
+
+	// 3. Empty stdin -> structured JSON IPCResponse with ErrInvalidArgument
+	out.Reset()
+	code, err = runCLIWithClient(context.Background(), []string{
+		"ipc", "--socket", missingSock,
+	}, nil, strings.NewReader(""), &out, &errOut)
+	if err != nil || code != 1 {
+		t.Fatalf("expected code=1 err=nil on empty stdin, got code=%d err=%v", code, err)
+	}
+	resp = contracts.IPCResponse{}
+	if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &resp); err != nil {
+		t.Fatalf("expected structured JSON IPCResponse on empty stdin, got %q (err=%v)", out.String(), err)
+	}
+	if resp.OK || resp.Error == nil || resp.Error.Code != contracts.ErrInvalidArgument {
+		t.Fatalf("unexpected empty stdin IPCResponse: %+v", resp)
+	}
+}
+
+func TestIPCSubcommand_CallerLifelineStdinEOF(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix domain sockets tested in Linux container")
+	}
+
+	leaseMock := &fakeLeaseMgr{
+		blockAcquire: make(chan struct{}),
+		acquireCtxCh: make(chan context.Context, 1),
+	}
+	sockPath := startTestIPCServer(t, &DaemonHandlers{Lease: leaseMock})
+
+	pr, pw := io.Pipe()
+	type result struct {
+		code int
+		err  error
+	}
+	resCh := make(chan result, 1)
+	var out, errOut bytes.Buffer
+	go func() {
+		code, err := runCLIWithClient(context.Background(), []string{
+			"ipc", "--socket", sockPath,
+		}, nil, pr, &out, &errOut)
+		resCh <- result{code: code, err: err}
+	}()
+
+	if _, err := io.WriteString(pw, `{"method":"acquire","request_id":"req-life","payload":{"holder":"h1","wait":true}}`+"\n"); err != nil {
+		t.Fatal(err)
+	}
+
+	var serverReqCtx context.Context
+	select {
+	case serverReqCtx = <-leaseMock.acquireCtxCh:
+	case <-time.After(2 * time.Second):
+		_ = pw.Close()
+		t.Fatal("timed out waiting for daemon acquire handler")
+	}
+
+	// Closing stdin must immediately close the Unix socket and cancel the daemon request context.
+	_ = pw.Close()
+
+	select {
+	case <-serverReqCtx.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected daemon request context to cancel immediately on ipc stdin EOF")
+	}
+
+	var res result
+	select {
+	case res = <-resCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected ipc subcommand to return after stdin EOF")
+	}
+	if res.err != nil || res.code != 1 {
+		t.Fatalf("expected code=1 err=nil on Caller Lifeline EOF, got code=%d err=%v", res.code, res.err)
+	}
+	var resp contracts.IPCResponse
+	if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &resp); err != nil {
+		t.Fatalf("expected structured JSON IPCResponse on EOF cancel, got %q (err=%v)", out.String(), err)
+	}
+	if resp.OK || resp.RequestID != "req-life" || resp.Error == nil || resp.Error.Code != contracts.ErrCallerCancelled {
+		t.Fatalf("unexpected Caller Lifeline IPCResponse: %+v", resp)
+	}
+}
+
+func TestProjectClone_DaemonAndCLI(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix domain sockets tested in Linux container")
+	}
+
+	projMock := &fakeClonerProj{}
+	sockPath := startTestIPCServer(t, &DaemonHandlers{
+		Project: projMock,
+	})
+
+	var out, errOut bytes.Buffer
+	code, err := runCLIWithClient(context.Background(), []string{
+		"project", "clone", "acme/demo", "--socket", sockPath, "--json",
+	}, nil, strings.NewReader(""), &out, &errOut)
+	if err != nil || code != 0 {
+		t.Fatalf("project clone failed: code=%d err=%v", code, err)
+	}
+	if projMock.lastClone.Repo != "acme/demo" {
+		t.Fatalf("unexpected ProjectCloneRequest: %+v", projMock.lastClone)
+	}
+	var resp contracts.ProjectCloneResponse
+	if err := json.Unmarshal(out.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal ProjectCloneResponse failed: %v (raw=%q)", err, out.String())
+	}
+	if !resp.Cloned || resp.RepoRoot != "/projects/acme/demo" || resp.Branch != "main" {
+		t.Fatalf("unexpected ProjectCloneResponse: %+v", resp)
+	}
+}
+
+func TestAcquireCLI_ConfigSourceAndRemoteHint(t *testing.T) {
+	client := &noopEngineClient{}
+	ctx := context.Background()
+
+	for _, mode := range []contracts.ConfigSourceMode{
+		contracts.ConfigSourceAuto,
+		contracts.ConfigSourceLocal,
+		contracts.ConfigSourceRemote,
+	} {
+		var out, errOut bytes.Buffer
+		code, err := runCLIWithClient(ctx, []string{
+			"acquire", "--holder", "alice/chat-1", "--project", "acme/demo",
+			"--config-source", strings.ToUpper(string(mode)),
+			"--remote-hint", "https://github.com/acme/demo.git",
+		}, client, strings.NewReader(""), &out, &errOut)
+		if err != nil || code != 0 {
+			t.Fatalf("acquire --config-source=%s failed: code=%d err=%v", mode, code, err)
+		}
+		if client.lastMethod != contracts.MethodAcquire {
+			t.Fatalf("expected MethodAcquire, got %q", client.lastMethod)
+		}
+		req, ok := client.lastReq.(contracts.AcquireRequest)
+		if !ok {
+			t.Fatalf("expected AcquireRequest, got %T", client.lastReq)
+		}
+		if req.ConfigSource != mode || req.ProjectRemoteHint != "https://github.com/acme/demo.git" {
+			t.Fatalf("unexpected AcquireRequest for mode=%s: %+v", mode, req)
+		}
+	}
+
+	var out, errOut bytes.Buffer
+	code, err := runCLIWithClient(ctx, []string{
+		"acquire", "--holder", "alice/chat-1", "--config-source", "invalid-mode",
+	}, client, strings.NewReader(""), &out, &errOut)
+	if code == 0 || !contracts.IsCode(err, contracts.ErrInvalidArgument) {
+		t.Fatalf("expected ErrInvalidArgument for invalid --config-source, got code=%d err=%v", code, err)
+	}
+}
+
+func TestDoctorChecks_ProfileBackedRepo(t *testing.T) {
+	stateDir := t.TempDir()
+	projDir := t.TempDir()
+
+	if err := os.MkdirAll(filepath.Join(projDir, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitCfg := "[remote \"origin\"]\n\turl = https://github.com/acme/demo.git\n"
+	if err := os.WriteFile(filepath.Join(projDir, ".git", "config"), []byte(gitCfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	profilesJSON := `{
+  "version": 1,
+  "profiles": [
+    {
+      "pattern": "github.com/acme/*",
+      "git_user_name": "Acme Agent",
+      "git_user_email": "agent@acme.test",
+      "forge_auth": "token",
+      "forge_secret_source": "ram",
+      "forge_secret_key": "acme-key"
+    }
+  ]
+}`
+	if err := os.WriteFile(filepath.Join(stateDir, "profiles.json"), []byte(profilesJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	authMgr := auth.New(auth.Config{StateDir: stateDir})
+	h := &DaemonHandlers{
+		StateDir: stateDir,
+		Project:  fakeProj{},
+		Auth:     authMgr,
+	}
+
+	findCheck := func(resp *contracts.DoctorResponse, name string) (contracts.DoctorCheck, bool) {
+		for _, c := range resp.Checks {
+			if c.Name == name {
+				return c, true
+			}
+		}
+		return contracts.DoctorCheck{}, false
+	}
+
+	// 1. Profile-backed repo without agent.env succeeds auth_identity and warns on locked RAM key
+	resp := runDoctorChecks(context.Background(), h, contracts.DoctorRequest{Project: projDir})
+	idChk, ok := findCheck(resp, "auth_identity")
+	if !ok || idChk.Status != "ok" {
+		t.Fatalf("expected auth_identity ok for profile-backed repo without agent.env, got ok=%v chk=%+v", ok, idChk)
+	}
+	ramChk, ok := findCheck(resp, "auth_ram")
+	if !ok || ramChk.Status != "warn" {
+		t.Fatalf("expected auth_ram warn when RAM key locked, got ok=%v chk=%+v", ok, ramChk)
+	}
+
+	// 2. After UnlockRAM, auth_ram warn disappears
+	if err := authMgr.UnlockRAM(context.Background(), contracts.SecretKindForge, "acme-key", "ghp_test12345678"); err != nil {
+		t.Fatal(err)
+	}
+	resp = runDoctorChecks(context.Background(), h, contracts.DoctorRequest{Project: projDir})
+	if ramChk, ok := findCheck(resp, "auth_ram"); ok {
+		t.Fatalf("expected no auth_ram warn after UnlockRAM, got %+v", ramChk)
+	}
+
+	// 3. Unmatched repo without profile or agent.env fails with hint mentioning profiles.json
+	unmatchedDir := t.TempDir()
+	resp = runDoctorChecks(context.Background(), h, contracts.DoctorRequest{Project: unmatchedDir})
+	idChk, ok = findCheck(resp, "auth_identity")
+	if !ok || idChk.Status != "fail" || !strings.Contains(idChk.Hint, "profiles.json") {
+		t.Fatalf("expected auth_identity fail with profiles.json hint, got ok=%v chk=%+v", ok, idChk)
 	}
 }

@@ -843,3 +843,150 @@ func TestRunOpOnRoot_GlobAndGrepHideAdoRepos(t *testing.T) {
 		t.Fatalf("expected 0 grep matches inside .ado-repos, got %v", grepSubResp.Matches)
 	}
 }
+
+type stubProjectCloner struct {
+	stubProjectResolver
+	ensureCalls []struct {
+		ref  string
+		hint string
+	}
+	ensureID  *contracts.ProjectIdentity
+	ensureErr error
+}
+
+func (s *stubProjectCloner) Clone(context.Context, contracts.ProjectCloneRequest) (*contracts.ProjectCloneResponse, error) {
+	return nil, nil
+}
+
+func (s *stubProjectCloner) EnsureRepo(_ context.Context, projectRef string, remoteHint string) (*contracts.ProjectIdentity, error) {
+	s.ensureCalls = append(s.ensureCalls, struct {
+		ref  string
+		hint string
+	}{ref: projectRef, hint: remoteHint})
+	if s.ensureErr != nil {
+		return nil, s.ensureErr
+	}
+	if s.ensureID != nil {
+		return s.ensureID, nil
+	}
+	return s.id, s.err
+}
+
+func TestManagerExecute_MainUsesEnsureRepoAndMapsRAMLocked(t *testing.T) {
+	ctx := context.Background()
+	workDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(workDir, "HELLO.md"), []byte("auto-cloned\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cloner := &stubProjectCloner{
+		stubProjectResolver: stubProjectResolver{
+			err: errors.New("ResolveIdentity should not be called when ProjectCloner is implemented"),
+		},
+		ensureID: &contracts.ProjectIdentity{
+			ProjectKey:    "11223344",
+			ProjectLabel:  "app",
+			CanonicalRoot: workDir,
+			BaseName:      "app",
+		},
+	}
+	runner := &fakeRunner{workDir: workDir}
+	mgr := New(Config{
+		EngineImage:     "devcontainer-orchestrator:test",
+		DockerBin:       "docker",
+		ProjectResolver: cloner,
+		Runner:          runner,
+	})
+
+	resp, err := mgr.Execute(ctx, contracts.SlotFSRequest{
+		Op:      contracts.FSOpRead,
+		Target:  "@main",
+		Project: "acme/app",
+		Path:    "HELLO.md",
+	})
+	if err != nil {
+		t.Fatalf("@main read with ProjectCloner failed: %v", err)
+	}
+	if resp.Content != "auto-cloned\n" {
+		t.Fatalf("unexpected content: %q", resp.Content)
+	}
+	if len(cloner.ensureCalls) != 1 || cloner.ensureCalls[0].ref != "acme/app" || cloner.ensureCalls[0].hint != "" {
+		t.Fatalf("expected 1 EnsureRepo call with acme/app, got %+v", cloner.ensureCalls)
+	}
+
+	// ErrAuthLocked from EnsureRepo must be mapped to ERR_RAM_LOCKED with Key and auth-unlock hint.
+	cloner.ensureErr = contracts.NewError(contracts.ErrAuthLocked, `RAM forge secret "acme-key" is locked`).
+		WithLocation("", 0, "acme-key")
+	_, err = mgr.Execute(ctx, contracts.SlotFSRequest{
+		Op:      contracts.FSOpRead,
+		Target:  "@main",
+		Project: "acme/app",
+		Path:    "HELLO.md",
+	})
+	if !contracts.IsCode(err, contracts.ErrRAMLocked) {
+		t.Fatalf("expected ERR_RAM_LOCKED, got %v", err)
+	}
+	ee, _ := contracts.AsEngineError(err)
+	if ee.Key != "acme-key" || !strings.Contains(ee.Hint, "auth-unlock --key acme-key") {
+		t.Fatalf("unexpected ERR_RAM_LOCKED metadata: %+v", ee)
+	}
+}
+
+func TestManagerExecute_MainAutoFetchLocalOrigin(t *testing.T) {
+	ctx := context.Background()
+	bareDir := filepath.Join(t.TempDir(), "origin.git")
+	runGit(t, filepath.Dir(bareDir), "init", "--bare", "-b", "main", bareDir)
+
+	seedDir := t.TempDir()
+	runGit(t, seedDir, "init", "-b", "main")
+	runGit(t, seedDir, "config", "user.name", "Seed")
+	runGit(t, seedDir, "config", "user.email", "seed@example.com")
+	if err := os.WriteFile(filepath.Join(seedDir, "VER.txt"), []byte("v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, seedDir, "add", "VER.txt")
+	runGit(t, seedDir, "commit", "-m", "v1")
+	runGit(t, seedDir, "remote", "add", "origin", bareDir)
+	runGit(t, seedDir, "push", "-u", "origin", "main")
+
+	projectsRoot := t.TempDir()
+	stateDir := t.TempDir()
+	mirrorDir := filepath.Join(projectsRoot, "acme", "demo")
+	if err := os.MkdirAll(filepath.Dir(mirrorDir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, filepath.Dir(mirrorDir), "clone", bareDir, mirrorDir)
+	if err := os.WriteFile(filepath.Join(mirrorDir, ".git", "ado-mirror"), []byte("true\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Push v2 to bare origin after initial clone.
+	if err := os.WriteFile(filepath.Join(seedDir, "VER.txt"), []byte("v2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, seedDir, "add", "VER.txt")
+	runGit(t, seedDir, "commit", "-m", "v2")
+	runGit(t, seedDir, "push", "origin", "main")
+
+	runner := &fakeRunner{workDir: mirrorDir}
+	mgr := New(Config{
+		EngineImage:     "devcontainer-orchestrator:test",
+		DockerBin:       "docker",
+		ProjectsRoot:    projectsRoot,
+		ProjectResolver: project.NewManager(projectsRoot, stateDir),
+		Runner:          runner,
+	})
+
+	resp, err := mgr.Execute(ctx, contracts.SlotFSRequest{
+		Op:      contracts.FSOpRead,
+		Target:  "@main",
+		Project: "acme/demo",
+		Path:    "VER.txt",
+	})
+	if err != nil {
+		t.Fatalf("@main read after remote update failed: %v", err)
+	}
+	if resp.Content != "v2\n" {
+		t.Fatalf("expected @main EnsureRepo fetch to pull v2, got %q", resp.Content)
+	}
+}

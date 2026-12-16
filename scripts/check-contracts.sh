@@ -6,7 +6,9 @@ cd "${ROOT_DIR}"
 
 BANNED_LEGACY_PATTERN='(engine\.Dockerfile|engine-entrypoint\.sh|project\.env|repos\.json|install\.sh|SLOT_REPOS_FILE|SLOT_COPY_FILES|LIVE_SERVICE|LIVE_ENV_FILE|machine_max|session_max|--toolbox|detect_project_stack|run --live)'
 BANNED_OLD_NAMES_PATTERN='(dev-engine|DEV_ENGINE_|ENGINE_SOCKET|ENGINE_IMAGE|/run/dev-engine|engine\.sock)'
-BANNED_COUPLING_PATTERN='(delivery-gate|pr-gate|ops-console|slot-watch|handbook|visual[ _-]?studio[ _-]?code|vs[ _-]code|customizations\.vscode|cursor|windsurf|antigravity|jetbrains|intellij)'
+BANNED_ECOSYSTEM_PATTERN='(delivery-gate|pr-gate|ops-console|slot-watch|handbook)'
+BANNED_IDE_PATTERN='(visual[ _-]?studio[ _-]?code|vs[ _-]code|customizations\.vscode|cursor|windsurf|antigravity|jetbrains|intellij)'
+IDE_ALLOWED_PATH_REGEX='^\./(deploy/install-mcp\.sh|deploy/install-mcp\.ps1|README\.md|docs/HOW_TO_USE\.md):'
 
 echo "Scanning repository for banned legacy symbols and external coupling..."
 FAIL=0
@@ -14,12 +16,16 @@ FAIL=0
 scan_pattern() {
   local label="$1"
   local pattern="$2"
+  local exclude_regex="${3:-}"
   local matches
   matches=$(grep -rnEI \
     --exclude-dir='.git' \
     --exclude-dir='tests' \
     --exclude='check-contracts.sh' \
     -- "${pattern}" . || true)
+  if [[ -n "${exclude_regex}" && -n "${matches}" ]]; then
+    matches=$(printf '%s\n' "${matches}" | grep -Ev -- "${exclude_regex}" || true)
+  fi
   if [[ -n "${matches}" ]]; then
     echo "ERROR: Found banned ${label}:"
     echo "${matches}"
@@ -29,7 +35,8 @@ scan_pattern() {
 
 scan_pattern "legacy symbols" "${BANNED_LEGACY_PATTERN}"
 scan_pattern "renamed dev-engine symbols" "${BANNED_OLD_NAMES_PATTERN}"
-scan_pattern "external system or IDE references" "${BANNED_COUPLING_PATTERN}"
+scan_pattern "external ecosystem references" "${BANNED_ECOSYSTEM_PATTERN}"
+scan_pattern "IDE or harness references outside allowlisted installer/docs" "${BANNED_IDE_PATTERN}" "${IDE_ALLOWED_PATH_REGEX}"
 
 if [[ "${FAIL}" -ne 0 ]]; then
   exit 1

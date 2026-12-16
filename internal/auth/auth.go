@@ -66,7 +66,12 @@ type Manager struct {
 	signingMu sync.Mutex
 }
 
-// New constructs an Auth Manager implementing contracts.AuthProvider.
+var (
+	_ contracts.AuthProvider        = (*Manager)(nil)
+	_ contracts.ProfileAuthProvider = (*Manager)(nil)
+)
+
+// New constructs an Auth Manager implementing contracts.AuthProvider and contracts.ProfileAuthProvider.
 func New(cfg Config) *Manager {
 	client := cfg.HTTPClient
 	if client == nil {
@@ -147,25 +152,154 @@ func ensureTrailingNewline(data []byte) []byte {
 	return out
 }
 
-// ResolveAuthConfig reads agent.env, enforces mode 0600, validates GIT_USER_NAME, GIT_USER_EMAIL,
-// 2-axis forge auth (FORGE_AUTH, FORGE_SECRET_SOURCE, FORGE_SECRET_KEY), and SSH commit signing settings.
+// ResolveAuthConfig resolves Git identity, 2-axis forge auth, and commit signing settings
+// by matching STATE_DIR/profiles.json against .git/config origin and merging non-empty keys
+// from optional .devcontainer/agent-devcontainer/agent.env (enforcing mode 0600 when present).
 func (m *Manager) ResolveAuthConfig(_ context.Context, projectRoot string, projectKey string) (*contracts.ProjectAuthConfig, error) {
-	envMap, envPath, err := readValidatedAgentEnv(projectRoot)
+	envMap, sourcePath, err := m.resolveProjectAuthEnv(projectRoot)
 	if err != nil {
 		return nil, err
 	}
-	return parseAuthConfig(envMap, envPath, projectKey)
+	return parseAuthConfig(envMap, sourcePath, projectKey)
+}
+
+// ResolveAuthForRemote resolves ProjectAuthConfig strictly from STATE_DIR/profiles.json
+// for a remote URL or owner/repo slug.
+func (m *Manager) ResolveAuthForRemote(_ context.Context, remoteOrSlug string, projectKey string) (*contracts.ProjectAuthConfig, error) {
+	envMap, profilesPath, _, err := m.resolveRemoteProfileEnv(remoteOrSlug)
+	if err != nil {
+		return nil, err
+	}
+	pk := strings.TrimSpace(projectKey)
+	if pk == "" {
+		pk = deriveRemoteFallbackKey(remoteOrSlug)
+	}
+	return parseAuthConfig(envMap, profilesPath, pk)
+}
+
+func (m *Manager) resolveRemoteProfileEnv(remoteOrSlug string) (map[string]string, string, contracts.IdentityProfile, error) {
+	profiles, profilesPath, err := m.loadProfiles()
+	if err != nil {
+		return nil, profilesPath, contracts.IdentityProfile{}, err
+	}
+	prof, matched := matchIdentityProfile(profiles, remoteOrSlug)
+	if !matched {
+		pPath := profilesPath
+		if pPath == "" {
+			pPath = "STATE_DIR/profiles.json"
+		}
+		return nil, pPath, contracts.IdentityProfile{}, contracts.NewError(
+			contracts.ErrIdentityMissing,
+			fmt.Sprintf("no matching identity profile in %s (STATE_DIR/profiles.json) for %q", pPath, remoteOrSlug),
+		).WithLocation(pPath, 0, "profiles").
+			WithHint("Add a matching profile in STATE_DIR/profiles.json or create optional .devcontainer/agent-devcontainer/agent.env (chmod 0600).")
+	}
+	envMap := make(map[string]string)
+	applyProfileToEnvMap(envMap, prof)
+	return envMap, profilesPath, prof, nil
+}
+
+func (m *Manager) resolveProjectAuthEnv(projectRoot string) (map[string]string, string, error) {
+	envMap, sourcePath, _, _, err := m.resolveProjectAuthEnvDetail(projectRoot, "")
+	return envMap, sourcePath, err
+}
+
+func (m *Manager) resolveProjectAuthEnvDetail(projectRoot string, fallbackRemote string) (map[string]string, string, *contracts.IdentityProfile, bool, error) {
+	profiles, profilesPath, err := m.loadProfiles()
+	if err != nil {
+		return nil, profilesPath, nil, false, err
+	}
+
+	var matchedProfile *contracts.IdentityProfile
+	if len(profiles) > 0 {
+		originURL := ""
+		if strings.TrimSpace(projectRoot) != "" {
+			originURL = readGitOriginURL(projectRoot)
+		}
+		if originURL != "" {
+			if _, ok := NormalizeRemoteTarget(originURL); ok {
+				if prof, matched := matchIdentityProfile(profiles, originURL); matched {
+					matchedProfile = &prof
+				}
+			} else if strings.TrimSpace(fallbackRemote) != "" {
+				if prof, matched := matchIdentityProfile(profiles, fallbackRemote); matched {
+					matchedProfile = &prof
+				}
+			}
+		} else if strings.TrimSpace(fallbackRemote) != "" {
+			if prof, matched := matchIdentityProfile(profiles, fallbackRemote); matched {
+				matchedProfile = &prof
+			}
+		}
+	}
+
+	var agentEnvMap map[string]string
+	var agentEnvPath string
+	var hasAgentEnv bool
+
+	if strings.TrimSpace(projectRoot) != "" {
+		agentEnvPath = AgentEnvPath(projectRoot)
+		if _, statErr := os.Stat(agentEnvPath); statErr == nil {
+			envMap, p, readErr := readValidatedAgentEnv(projectRoot)
+			if readErr != nil {
+				return nil, p, nil, false, readErr
+			}
+			agentEnvMap = envMap
+			agentEnvPath = p
+			hasAgentEnv = true
+		} else if !os.IsNotExist(statErr) {
+			return nil, agentEnvPath, nil, false, contracts.WrapError(contracts.ErrAuthFailed, "stat agent.env", statErr).WithLocation(agentEnvPath, 0, "")
+		}
+	}
+
+	if matchedProfile == nil && !hasAgentEnv {
+		pPath := profilesPath
+		if pPath == "" {
+			pPath = "STATE_DIR/profiles.json"
+		}
+		ePath := agentEnvPath
+		if ePath == "" {
+			ePath = ".devcontainer/agent-devcontainer/agent.env"
+		}
+		return nil, ePath, nil, false, contracts.NewError(
+			contracts.ErrIdentityMissing,
+			fmt.Sprintf("no matching identity profile in %s (STATE_DIR/profiles.json) and missing optional %s", pPath, ePath),
+		).WithLocation(ePath, 0, "").
+			WithHint("Add a matching profile in STATE_DIR/profiles.json or create optional .devcontainer/agent-devcontainer/agent.env with chmod 0600.")
+	}
+
+	merged := make(map[string]string)
+	sourcePath := profilesPath
+	if matchedProfile != nil {
+		applyProfileToEnvMap(merged, *matchedProfile)
+	}
+	if hasAgentEnv {
+		sourcePath = agentEnvPath
+		for k, v := range agentEnvMap {
+			if strings.TrimSpace(v) != "" {
+				merged[k] = v
+			} else if matchedProfile == nil {
+				merged[k] = v
+			}
+		}
+	}
+
+	return merged, sourcePath, matchedProfile, hasAgentEnv, nil
 }
 
 func parseAuthConfig(envMap map[string]string, envPath string, projectKey string) (*contracts.ProjectAuthConfig, error) {
+	sourceName := filepath.Base(envPath)
+	if sourceName == "" || sourceName == "." {
+		sourceName = "identity config"
+	}
 	name := strings.TrimSpace(envMap["GIT_USER_NAME"])
 	email := strings.TrimSpace(envMap["GIT_USER_EMAIL"])
 	if name == "" || email == "" {
 		return nil, contracts.NewError(
 			contracts.ErrIdentityMissing,
-			"GIT_USER_NAME and GIT_USER_EMAIL must both be non-empty in agent.env",
+			fmt.Sprintf("GIT_USER_NAME and GIT_USER_EMAIL must both be non-empty in %s", sourceName),
 		).WithLocation(envPath, 0, "GIT_USER_NAME/GIT_USER_EMAIL").
-			WithHint("Set GIT_USER_NAME and GIT_USER_EMAIL in .devcontainer/agent-devcontainer/agent.env (chmod 0600).")
+			WithHint("Set git_user_name/git_user_email in STATE_DIR/profiles.json or GIT_USER_NAME/GIT_USER_EMAIL in optional .devcontainer/agent-devcontainer/agent.env (chmod 0600).")
 	}
 
 	rawMode := strings.ToLower(strings.TrimSpace(envMap["FORGE_AUTH"]))
@@ -184,9 +318,9 @@ func parseAuthConfig(envMap map[string]string, envPath string, projectKey string
 	default:
 		return nil, contracts.NewError(
 			contracts.ErrAuthFailed,
-			fmt.Sprintf("invalid or missing FORGE_AUTH=%q in agent.env", rawMode),
+			fmt.Sprintf("invalid or missing FORGE_AUTH=%q in %s", rawMode, sourceName),
 		).WithLocation(envPath, 0, "FORGE_AUTH").
-			WithHint("Set FORGE_AUTH to token or app in agent.env.")
+			WithHint("Set forge_auth (profiles.json) or FORGE_AUTH (agent.env) to token or app.")
 	}
 
 	rawSecretSource := strings.ToLower(strings.TrimSpace(envMap["FORGE_SECRET_SOURCE"]))
@@ -199,16 +333,16 @@ func parseAuthConfig(envMap map[string]string, envPath string, projectKey string
 	default:
 		return nil, contracts.NewError(
 			contracts.ErrAuthFailed,
-			fmt.Sprintf("invalid FORGE_SECRET_SOURCE=%q in agent.env", rawSecretSource),
+			fmt.Sprintf("invalid FORGE_SECRET_SOURCE=%q in %s", rawSecretSource, sourceName),
 		).WithLocation(envPath, 0, "FORGE_SECRET_SOURCE").
-			WithHint("Set FORGE_SECRET_SOURCE to ram or file in agent.env.")
+			WithHint("Set FORGE_SECRET_SOURCE to ram or file.")
 	}
 
 	rawSecretKey := strings.TrimSpace(envMap["FORGE_SECRET_KEY"])
 	if rawSecretKey != "" && !isValidSecretKey(rawSecretKey) {
 		return nil, contracts.NewError(
 			contracts.ErrAuthFailed,
-			fmt.Sprintf("invalid FORGE_SECRET_KEY=%q in agent.env", rawSecretKey),
+			fmt.Sprintf("invalid FORGE_SECRET_KEY=%q in %s", rawSecretKey, sourceName),
 		).WithLocation(envPath, 0, "FORGE_SECRET_KEY").
 			WithHint("FORGE_SECRET_KEY must match ^[a-zA-Z0-9._-]+$ without path traversal.")
 	}
@@ -226,7 +360,7 @@ func parseAuthConfig(envMap map[string]string, envPath string, projectKey string
 	if rawSigningKey != "" && !isValidSecretKey(rawSigningKey) {
 		return nil, contracts.NewError(
 			contracts.ErrAuthFailed,
-			fmt.Sprintf("invalid GIT_SIGNING_KEY=%q in agent.env", rawSigningKey),
+			fmt.Sprintf("invalid GIT_SIGNING_KEY=%q in %s", rawSigningKey, sourceName),
 		).WithLocation(envPath, 0, "GIT_SIGNING_KEY").
 			WithHint("GIT_SIGNING_KEY must match ^[a-zA-Z0-9._-]+$ without path traversal.")
 	}
@@ -252,9 +386,9 @@ func parseAuthConfig(envMap map[string]string, envPath string, projectKey string
 	default:
 		return nil, contracts.NewError(
 			contracts.ErrAuthFailed,
-			fmt.Sprintf("invalid GIT_SIGNING_SOURCE=%q in agent.env", rawSigningSource),
+			fmt.Sprintf("invalid GIT_SIGNING_SOURCE=%q in %s", rawSigningSource, sourceName),
 		).WithLocation(envPath, 0, "GIT_SIGNING_SOURCE").
-			WithHint("Set GIT_SIGNING_SOURCE to ram, file, or auto in agent.env.")
+			WithHint("Set GIT_SIGNING_SOURCE to ram, file, or auto.")
 	}
 
 	resolvedSigningKey := ""
@@ -373,15 +507,144 @@ func (m *Manager) IsRAMUnlocked(kind contracts.SecretKind, secretKey string) boo
 
 // MintGitToken returns a short-lived or project-scoped Git/Forge token strictly for engine operations.
 func (m *Manager) MintGitToken(ctx context.Context, projectRoot string, projectKey string) (string, error) {
-	envMap, envPath, err := readValidatedAgentEnv(projectRoot)
+	envMap, sourcePath, err := m.resolveProjectAuthEnv(projectRoot)
 	if err != nil {
 		return "", err
 	}
-	cfg, err := parseAuthConfig(envMap, envPath, projectKey)
+	cfg, err := parseAuthConfig(envMap, sourcePath, projectKey)
 	if err != nil {
 		return "", err
 	}
+	return m.mintTokenFromConfig(ctx, projectRoot, envMap, sourcePath, cfg)
+}
 
+// MintGitTokenForRemote resolves a matching profile in STATE_DIR/profiles.json for remoteOrSlug
+// and mints a Git/Forge token without requiring a local checkout or agent.env.
+func (m *Manager) MintGitTokenForRemote(ctx context.Context, remoteOrSlug string, projectKey string) (string, error) {
+	envMap, profilesPath, _, err := m.resolveRemoteProfileEnv(remoteOrSlug)
+	if err != nil {
+		return "", err
+	}
+	pk := strings.TrimSpace(projectKey)
+	if pk == "" {
+		pk = deriveRemoteFallbackKey(remoteOrSlug)
+	}
+	cfg, err := parseAuthConfig(envMap, profilesPath, pk)
+	if err != nil {
+		return "", err
+	}
+	return m.mintTokenFromConfig(ctx, "", envMap, profilesPath, cfg)
+}
+
+// ResolveForgeTokenForRemote resolves an optional forge token for project.Manager auto-clone/fetch.
+// If no profile matches (or the profile has no forge_auth), it returns empty token with ramLocked=false, err=nil.
+// If a matching profile requires a locked RAM secret, it returns ramKey with ramLocked=true, err=nil.
+func (m *Manager) ResolveForgeTokenForRemote(ctx context.Context, remoteOrSlug string) (token string, ramKey string, ramLocked bool, err error) {
+	profiles, profilesPath, err := m.loadProfiles()
+	if err != nil {
+		return "", "", false, err
+	}
+	prof, matched := matchIdentityProfile(profiles, remoteOrSlug)
+	if !matched {
+		return "", "", false, nil
+	}
+	if strings.TrimSpace(string(prof.ForgeAuth)) == "" {
+		return "", "", false, nil
+	}
+	envMap := make(map[string]string)
+	applyProfileToEnvMap(envMap, prof)
+	fallbackKey := deriveRemoteFallbackKey(remoteOrSlug)
+	cfg, err := parseAuthConfig(envMap, profilesPath, fallbackKey)
+	if err != nil {
+		return "", "", false, err
+	}
+	tok, mintErr := m.mintTokenFromConfig(ctx, "", envMap, profilesPath, cfg)
+	if mintErr != nil {
+		if contracts.IsCode(mintErr, contracts.ErrAuthLocked) {
+			return "", cfg.SecretKey, true, nil
+		}
+		return "", cfg.SecretKey, false, mintErr
+	}
+	return tok, cfg.SecretKey, false, nil
+}
+
+// ResolveForgeTokenForRepo resolves an optional forge token for an existing repoRoot (merging
+// STATE_DIR/profiles.json with per-repo agent.env overrides) or falls back to ResolveForgeTokenForRemote
+// when repoRoot is empty.
+func (m *Manager) ResolveForgeTokenForRepo(ctx context.Context, repoRoot string, remoteOrSlug string) (token string, ramKey string, ramLocked bool, err error) {
+	if strings.TrimSpace(repoRoot) == "" {
+		return m.ResolveForgeTokenForRemote(ctx, remoteOrSlug)
+	}
+	envMap, sourcePath, matchedProfile, hasAgentEnv, err := m.resolveProjectAuthEnvDetail(repoRoot, remoteOrSlug)
+	if err != nil {
+		if contracts.IsCode(err, contracts.ErrIdentityMissing) {
+			return "", "", false, nil
+		}
+		return "", "", false, err
+	}
+	if matchedProfile != nil && !hasAgentEnv && strings.TrimSpace(envMap["FORGE_AUTH"]) == "" {
+		return "", "", false, nil
+	}
+	fallbackKey := deriveRepoProjectKey(repoRoot, remoteOrSlug)
+	cfg, err := parseAuthConfig(envMap, sourcePath, fallbackKey)
+	if err != nil {
+		if contracts.IsCode(err, contracts.ErrIdentityMissing) {
+			return "", "", false, nil
+		}
+		return "", "", false, err
+	}
+	tok, mintErr := m.mintTokenFromConfig(ctx, repoRoot, envMap, sourcePath, cfg)
+	if mintErr != nil {
+		if contracts.IsCode(mintErr, contracts.ErrAuthLocked) {
+			return "", cfg.SecretKey, true, nil
+		}
+		return "", cfg.SecretKey, false, mintErr
+	}
+	return tok, cfg.SecretKey, false, nil
+}
+
+func deriveRemoteFallbackKey(remoteOrSlug string) string {
+	norm, ok := NormalizeRemoteTarget(remoteOrSlug)
+	if !ok || norm == "" {
+		return ""
+	}
+	parts := strings.Split(norm, "/")
+	var raw string
+	if len(parts) >= 3 && parts[0] == "github.com" {
+		raw = strings.Join(parts[1:], "-")
+	} else {
+		raw = strings.ReplaceAll(norm, "/", "-")
+	}
+	var b strings.Builder
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	key := strings.Trim(b.String(), ".-")
+	if !isValidSecretKey(key) {
+		return ""
+	}
+	return key
+}
+
+func deriveRepoProjectKey(repoRoot, remoteOrSlug string) string {
+	if trimmed := strings.TrimSpace(repoRoot); trimmed != "" {
+		if abs, err := filepath.Abs(trimmed); err == nil {
+			if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+				abs = resolved
+			}
+			sum := sha256.Sum256([]byte(filepath.Clean(abs)))
+			return fmt.Sprintf("%x", sum[:4])
+		}
+	}
+	return deriveRemoteFallbackKey(remoteOrSlug)
+}
+
+func (m *Manager) mintTokenFromConfig(ctx context.Context, projectRoot string, envMap map[string]string, sourcePath string, cfg *contracts.ProjectAuthConfig) (string, error) {
 	switch cfg.AuthMode {
 	case contracts.AuthModeToken:
 		if cfg.SecretSource == contracts.SecretSourceRAM {
@@ -394,7 +657,8 @@ func (m *Manager) MintGitToken(ctx context.Context, projectRoot string, projectK
 				return "", contracts.NewError(
 					contracts.ErrAuthLocked,
 					fmt.Sprintf("RAM forge secret %q is locked", secretKey),
-				).WithHint("Run `devcontainer-orchestrator auth-unlock --key " + secretKey + "` (or `pin-vault unlock`).")
+				).WithLocation("", 0, secretKey).
+					WithHint("Run `devcontainer-orchestrator auth-unlock --key " + secretKey + "` (or `pin-vault unlock`).")
 			}
 			return tok, nil
 		}
@@ -404,13 +668,13 @@ func (m *Manager) MintGitToken(ctx context.Context, projectRoot string, projectK
 			return "", contracts.NewError(
 				contracts.ErrAuthFailed,
 				"GH_TOKEN is missing or empty in agent.env",
-			).WithLocation(envPath, 0, "GH_TOKEN").
+			).WithLocation(sourcePath, 0, "GH_TOKEN").
 				WithHint("Set GH_TOKEN in agent.env or switch to FORGE_SECRET_SOURCE=ram.")
 		}
 		return tok, nil
 
 	case contracts.AuthModeApp:
-		jwtToken, instID, repos, err := m.buildAppJWT(projectRoot, envMap, envPath, cfg)
+		jwtToken, instID, repos, err := m.buildAppJWT(projectRoot, envMap, sourcePath, cfg)
 		if err != nil {
 			return "", err
 		}
@@ -436,7 +700,7 @@ func (m *Manager) ProvisionSigningKey(ctx context.Context, projectRoot string, p
 	envPath := ""
 
 	if strings.TrimSpace(projectRoot) != "" {
-		envMap, p, err := readValidatedAgentEnv(projectRoot)
+		envMap, p, err := m.resolveProjectAuthEnv(projectRoot)
 		if err != nil {
 			return "", err
 		}
@@ -464,7 +728,8 @@ func (m *Manager) ProvisionSigningKey(ctx context.Context, projectRoot string, p
 			return "", contracts.NewError(
 				contracts.ErrAuthLocked,
 				fmt.Sprintf("RAM signing key %q is locked", signingKey),
-			).WithHint("Run `devcontainer-orchestrator auth-unlock --key " + signingKey + " --kind signing` (or `pin-vault unlock`).")
+			).WithLocation("", 0, signingKey).
+				WithHint("Run `devcontainer-orchestrator auth-unlock --key " + signingKey + " --kind signing` (or `pin-vault unlock`).")
 		}
 		privBytes = ensureTrailingNewline([]byte(raw))
 		var err error
@@ -635,9 +900,22 @@ func (m *Manager) ProvisionSigningKey(ctx context.Context, projectRoot string, p
 // DoctorLive validates the project's live GitHub credential against /user or /app
 // and redacts all token material from error messages.
 func (m *Manager) DoctorLive(ctx context.Context, projectRoot string, projectKey string) (*contracts.DoctorCheck, error) {
-	cfg, err := m.ResolveAuthConfig(ctx, projectRoot, projectKey)
+	envMap, sourcePath, err := m.resolveProjectAuthEnv(projectRoot)
 	if err != nil {
-		hint := "Fix .devcontainer/agent-devcontainer/agent.env identity and permissions (0600)."
+		hint := "Configure STATE_DIR/profiles.json or optional .devcontainer/agent-devcontainer/agent.env (0600)."
+		if ee, ok := contracts.AsEngineError(err); ok && ee.Hint != "" {
+			hint = ee.Hint
+		}
+		return &contracts.DoctorCheck{
+			Name:    "auth_live",
+			Status:  "fail",
+			Message: RedactSecrets(err.Error()),
+			Hint:    hint,
+		}, err
+	}
+	cfg, err := parseAuthConfig(envMap, sourcePath, projectKey)
+	if err != nil {
+		hint := "Configure STATE_DIR/profiles.json or optional .devcontainer/agent-devcontainer/agent.env (0600)."
 		if ee, ok := contracts.AsEngineError(err); ok && ee.Hint != "" {
 			hint = ee.Hint
 		}
@@ -649,7 +927,7 @@ func (m *Manager) DoctorLive(ctx context.Context, projectRoot string, projectKey
 		}, err
 	}
 
-	tok, err := m.MintGitToken(ctx, projectRoot, projectKey)
+	tok, err := m.mintTokenFromConfig(ctx, projectRoot, envMap, sourcePath, cfg)
 	if err != nil {
 		hint := "Ensure credentials are unlocked or configured correctly."
 		if ee, ok := contracts.AsEngineError(err); ok && ee.Hint != "" {
@@ -669,15 +947,7 @@ func (m *Manager) DoctorLive(ctx context.Context, projectRoot string, projectKey
 	secretsToRedact = append(secretsToRedact, tok)
 
 	if cfg.AuthMode == contracts.AuthModeApp {
-		envMap, envPath, envErr := readValidatedAgentEnv(projectRoot)
-		if envErr != nil {
-			return &contracts.DoctorCheck{
-				Name:    "auth_live",
-				Status:  "fail",
-				Message: RedactSecrets(envErr.Error()),
-			}, envErr
-		}
-		jwtToken, _, _, jwtErr := m.buildAppJWT(projectRoot, envMap, envPath, cfg)
+		jwtToken, _, _, jwtErr := m.buildAppJWT(projectRoot, envMap, sourcePath, cfg)
 		if jwtErr != nil {
 			return &contracts.DoctorCheck{
 				Name:    "auth_live",
@@ -832,7 +1102,8 @@ func (m *Manager) buildAppJWT(projectRoot string, envMap map[string]string, envP
 			return "", "", nil, contracts.NewError(
 				contracts.ErrAuthLocked,
 				fmt.Sprintf("RAM GitHub App key %q is locked", secretKey),
-			).WithHint("Run `devcontainer-orchestrator auth-unlock --key " + secretKey + "` (or `pin-vault unlock`).")
+			).WithLocation("", 0, secretKey).
+				WithHint("Run `devcontainer-orchestrator auth-unlock --key " + secretKey + "` (or `pin-vault unlock`).")
 		}
 		pemRaw = []byte(raw)
 	} else {
@@ -844,6 +1115,12 @@ func (m *Manager) buildAppJWT(projectRoot string, envMap map[string]string, envP
 				WithHint("Set FORGE_APP_KEY_FILE in agent.env (chmod 0600) or switch to FORGE_SECRET_SOURCE=ram.")
 		}
 
+		if !filepath.IsAbs(keyFile) && strings.TrimSpace(projectRoot) == "" {
+			return "", "", nil, contracts.NewError(
+				contracts.ErrAuthFailed,
+				"FORGE_APP_KEY_FILE must be an absolute path when projectRoot is empty",
+			).WithLocation(envPath, 0, "FORGE_APP_KEY_FILE")
+		}
 		resolvedKey := resolveProjectSecretPath(projectRoot, keyFile)
 		keyLocation = resolvedKey
 		lowerExt := strings.ToLower(filepath.Ext(resolvedKey))

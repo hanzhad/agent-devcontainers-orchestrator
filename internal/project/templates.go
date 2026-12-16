@@ -57,9 +57,10 @@ Do not sum memory requirements of every tool in the repository.
 
 Example: if integration tests run a database, a dev server, and a browser runner concurrently at 3.2 GiB total, set `+"`\"4gb\"`"+`.
 
-## 2. Project Git Identity and Auth (`+"`agent.env`"+`)
+## 2. Git Identity and Auth (`+"`profiles.json`"+` and Optional `+"`agent.env`"+`)
 
-Create `+"`.devcontainer/agent-devcontainer/agent.env`"+` with mode `+"`0600`"+`:
+Configure default Git identity, forge auth, and signing rules by remote pattern in `+"`STATE_DIR/profiles.json`"+` on the daemon host.
+Create `+"`.devcontainer/agent-devcontainer/agent.env`"+` (mode `+"`0600`"+`) only when a repository needs per-project overrides:
 
 `+"```env"+`
 GIT_USER_NAME=Your Name
@@ -92,7 +93,7 @@ Unlock after host reboot with `+"`pin-vault unlock`"+`.
 
 ## 3. Verified Commit Signing
 
-Configure SSH commit signing in `+"`agent.env`"+` with `+"`GIT_SIGNING_SOURCE`"+` (`+"`ram`"+`, `+"`file`"+`, or `+"`auto`"+`):
+Configure SSH commit signing in `+"`STATE_DIR/profiles.json`"+` or optional `+"`agent.env`"+` with `+"`GIT_SIGNING_SOURCE`"+` (`+"`ram`"+`, `+"`file`"+`, or `+"`auto`"+`):
 - `+"`ram`"+`: reads an OpenSSH private key from daemon RAM (`+"`GIT_SIGNING_KEY`"+` defaults to `+"`%s`"+`). Unlock with `+"`devcontainer-orchestrator auth-unlock --key <name> --kind signing`"+`.
 - `+"`file`"+`: reads `+"`GIT_SIGNING_KEY_FILE`"+` (mode `+"`0600`"+`).
 - `+"`auto`"+` (default when neither `+"`GIT_SIGNING_KEY`"+` nor `+"`GIT_SIGNING_KEY_FILE`"+` is set): generates and reuses an ed25519 key per project.

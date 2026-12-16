@@ -26,6 +26,12 @@ type ProjectManager interface {
 	SetRemote(ctx context.Context, req SetRemoteRequest) (*SetRemoteResponse, error)
 }
 
+// ProjectCloner is an optional extension interface for cloning and updating project mirrors.
+type ProjectCloner interface {
+	Clone(ctx context.Context, req ProjectCloneRequest) (*ProjectCloneResponse, error)
+	EnsureRepo(ctx context.Context, projectRef string, remoteHint string) (*ProjectIdentity, error)
+}
+
 // RAMScheduler enforces the 3-layer RAM budget, Admission Queue, and cgroups v2 pool limits.
 type RAMScheduler interface {
 	EnsurePoolCgroup(ctx context.Context) error
@@ -70,6 +76,12 @@ type AuthProvider interface {
 	MintGitToken(ctx context.Context, projectRoot string, projectKey string) (token string, err error)
 	ProvisionSigningKey(ctx context.Context, projectRoot string, projectKey string, containerID string, remoteUser string) (pubKey string, err error)
 	DoctorLive(ctx context.Context, projectRoot string, projectKey string) (*DoctorCheck, error)
+}
+
+// ProfileAuthProvider is an optional extension interface for resolving profile-backed auth by remote URL or owner/repo slug.
+type ProfileAuthProvider interface {
+	ResolveAuthForRemote(ctx context.Context, remoteOrSlug string, projectKey string) (*ProjectAuthConfig, error)
+	MintGitTokenForRemote(ctx context.Context, remoteOrSlug string, projectKey string) (string, error)
 }
 
 // GitOps manages slot repository clones, status inspection, delivery checks, and Squash & Merge detection.

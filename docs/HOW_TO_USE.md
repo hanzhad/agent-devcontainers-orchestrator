@@ -22,11 +22,12 @@ The container image is `ghcr.io/hanzhad/agent-devcontainers-orchestrator:latest`
    ```
 4. Create a `.env` file next to `docker-compose.yml` to set host paths and pool limits:
    ```env
-   PROJECTS_ROOT=/home/you/Projects
    STATE_DIR=/home/you/.local/state/devcontainer-orchestrator
    POOL_RAM_LIMIT=12gb
    CACHE_MAX_GB=10
    BUILDKIT_MAX_GB=20
+   # Optional bind-mount override (leave unset to use the managed ado-projects volume):
+   # PROJECTS_ROOT=/home/you/Projects
    ```
 
 **Warning:** `POOL_CPU_LIMIT` is commented out in `docker-compose.yml` without `.env` interpolation, so `.env` alone does not enable it.
@@ -42,34 +43,33 @@ To cap pool CPU cores, uncomment `POOL_CPU_LIMIT: "10"` in `docker-compose.yml` 
    ./devcontainer-orchestrator.sh down
    ```
 
-The Compose file mounts `/var/run/docker.sock`, `${PROJECTS_ROOT:-./projects}:/projects`, and `${STATE_DIR:-./state}:/state`.
+The Compose file mounts `/var/run/docker.sock`, `${PROJECTS_ROOT:-ado-projects}:/projects`, and `${STATE_DIR:-./state}:/state`.
 It also mounts `/run/devcontainer-orchestrator` as `tmpfs` (`mode=0700,uid=0,gid=0`) for the socket and RAM tokens.
 Use `DEVCONTAINER_ORCHESTRATOR_COMPOSE_FILE` or `DEVCONTAINER_ORCHESTRATOR_CONTAINER` to override the default Compose path or container name (`devcontainer-orchestrator`).
 
-## 2. Topologies and `PROJECTS_ROOT` vs Slot Volumes
+## 2. Topologies, `ado-projects`, and Slot Volumes
 
-`PROJECTS_ROOT` holds clean Git checkouts and `.devcontainer/` configurations on your host or server.
-The daemon reads configs, creates Git bundles, and inspects `@main` from `PROJECTS_ROOT`.
+By default, `/projects` uses the isolated `ado-projects` Docker named volume.
+You do not need to clone repositories manually into `PROJECTS_ROOT`: `acquire`, `project_clone`, `init`, and `@main` reads auto-clone and fetch `owner/repo` repositories inside `/projects`.
+Set `PROJECTS_ROOT=/host/path` in `.env` only when you want an optional host bind-mount instead of `ado-projects`.
 Each active slot mounts an isolated named Docker volume (`ado-ws-<slot_id>`) at `/workspaces`, with `workspaceFolder` at `/workspaces/<main_repo_name>`.
 Slot containers never mount `PROJECTS_ROOT`, `STATE_DIR`, or `/var/run/docker.sock`.
 
-| Topology | `PROJECTS_ROOT` Location | Editor / Client Checkout | MCP Transport |
+| Topology | Daemon `/projects` Storage | Editor / Client Checkout | Thin Host MCP Transport |
 | :--- | :--- | :--- | :--- |
-| macOS / Linux | Local folder (for example `~/Projects`) | Same local folder | `docker exec -i` |
-| Windows + WSL2 | WSL2 ext4 folder (for example `/home/<user>/Projects`) | `C:\Users\<user>\IdeaProjects\<repo>` | `wsl.exe -e docker exec -i` or `docker exec -i` |
-| Remote VPS | VPS disk (for example `/srv/projects`) | Local laptop folder | `ssh -T user@<vps-ip> docker exec -i` |
+| macOS / Linux | `ado-projects` volume (or `~/Projects`) | Local folder | `agent-devcontainers-orchestrator-mcp --transport docker` (or `unix`) |
+| Windows + WSL2 | `ado-projects` volume (or WSL2 ext4 folder) | `C:\Users\<user>\IdeaProjects\<repo>` | `agent-devcontainers-orchestrator-mcp --transport wsl` (or `docker`) |
+| Remote VPS | `ado-projects` volume (or VPS disk) | Local laptop folder | `agent-devcontainers-orchestrator-mcp --transport ssh --ssh-target user@<vps-ip>` |
 
-- **macOS / Linux:** Point `PROJECTS_ROOT` in `.env` to your single local workspace folder.
-  Your editor and `devcontainer-orchestrator` share the same directory.
-- **Windows + WSL2:**
+- **Default (`ado-projects` volume):** Keep `PROJECTS_ROOT` unset in `.env`.
+  Run `agent-devcontainers-orchestrator-mcp` on your host so it reads local `.devcontainer/` changes and sends them to the daemon over `docker`, `wsl`, or `ssh`.
+- **Optional `PROJECTS_ROOT` bind-mount:**
   **Warning:** Do not place `PROJECTS_ROOT` under `/mnt/c/...` on Windows + WSL2.
-  The daemon runs in a Linux container and rejects `agent.env`, `*.pem`, or `*.key` files without POSIX `0600` permissions.
-  Keep `PROJECTS_ROOT` on the WSL2 ext4 filesystem, such as `/home/<user>/Projects`, for fast Git bundling and real `chmod 0600`.
-  Keep your Windows IDE checkouts under `C:\Users\<user>\IdeaProjects\<repo>` (or `Projects`, `Repos`, `Workspace`, `Workspaces`).
+  The daemon runs in a Linux container and rejects optional `agent.env`, `*.pem`, or `*.key` files without POSIX `0600` permissions.
+  When using `PROJECTS_ROOT` on WSL2, keep it on ext4 (such as `/home/<user>/Projects`) while keeping Windows IDE checkouts under `C:\Users\<user>\IdeaProjects\<repo>` (or `Projects`, `Repos`, `Workspace`, `Workspaces`).
   CLI commands and `agent-devcontainers-orchestrator-mcp` accept `owner/repo`, client host paths (`C:\...`, `//wsl.localhost/...`, `/Users/...`, `/opt/...`), sticky `project_label`, 8-hex `project_key`, or relative `PROJECTS_ROOT` paths.
-  The daemon automatically maps `owner/repo` and path tails after `/ideaprojects/`, `/projects/`, `/repos/`, `/workspace/`, or `/workspaces/` to `PROJECTS_ROOT`.
-- **Remote VPS:** Run `docker-compose.yml` on the VPS with `PROJECTS_ROOT` and `STATE_DIR` on VPS storage.
-  Connect your MCP client over `ssh -T` with zero open TCP ports.
+- **Remote VPS:** Run `docker-compose.yml` on the VPS with `STATE_DIR` on VPS storage.
+  Connect your local host MCP client over `--transport ssh` (`ssh -T`) with zero open TCP ports.
 
 ## 3. Configure `.devcontainer/agent-devcontainer/` and Sync Changes
 
@@ -115,19 +115,58 @@ For two-level `PROJECTS_ROOT/<owner>/<repo>` directories, edit directly on WSL2 
 
 The patterns `*.env`, `*.pem`, and `*.key` stay ignored permanently, so `agent.env` and private keys never enter Git.
 
-### Folderless Sandbox (`acquire --inline-json` / `inline_json`)
+### Local `.devcontainer/` Transfer and `config_source`
 
-You can start a disposable slot from raw `devcontainer.json` text without any `PROJECTS_ROOT` directory.
+When `agent-devcontainers-orchestrator-mcp` runs on the host, `acquire` scans your local `.devcontainer/` directory automatically (skipping symlinks, `.git/`, `.env`, `*.env`, `.env.*`, `*.pem`, and `*.key`) and sends `devcontainer_files` to the daemon.
+The daemon builds from a temporary slot-scoped `snapshot/` directory without mutating `/projects`.
+Control config selection with `config_source`:
+
+- `"auto"` (default): uses local `devcontainer_files` if present, else falls back to the remote repository `.devcontainer/`.
+- `"local"`: requires local `devcontainer_files` and fails with `ERR_DEVCONTAINER_MISSING` when absent.
+- `"remote"`: ignores local `.devcontainer/` edits and reads strictly from the remote repository `.devcontainer/`.
+
+When both local and remote `.devcontainer/` configs exist, `acquire` reports `differs_from_remote` and skips stale parked-slot reuse if `.devcontainer/` hashes change.
+If neither local nor remote `.devcontainer/` exists, `acquire` fails immediately with `ERR_DEVCONTAINER_MISSING` instead of using a fallback image.
+
+### Inline Sandbox (`acquire --inline-json` / `inline_json`)
+
+You can start a slot from raw `devcontainer.json` text alone or combined with `project`:
 Run `devcontainer-orchestrator acquire --holder <id> --inline-json '<json>'` or call MCP `acquire` with `holder` and `inline_json`.
-Inline mode forces `ephemeral=true` (`15m` idle limit, no `rescue` archive) and skips `PROJECTS_ROOT`, `agent.env`, and repository cloning.
-It sets `project_label` to `inline-<key>` and blocks local references (`build.*`, `dockerComposeFile`, `env_file`, `initializeCommand`, `./`, `../`).
+Without `project`, inline mode forces `ephemeral=true` (`15m` idle limit, no `rescue` archive) and sets `project_label` to `inline-<key>`.
+With `project` (such as `owner/repo`), the daemon mounts the repository at `/workspaces/<repo>` and keeps commit signing active.
+Inline mode blocks local references (`build.*`, `dockerComposeFile`, `env_file`, `initializeCommand`, `./`, `../`).
 
-## 4. Configure Git Identity, Auth Modes, and Signing
+## 4. Configure Identity Profiles (`profiles.json`), Auth Modes, and Signing
+
+Create `STATE_DIR/profiles.json` on the daemon host to assign Git identity, forge auth, and signing defaults across repositories by remote URL or `owner/repo` pattern:
+
+```json
+{
+  "version": 1,
+  "profiles": [
+    {
+      "pattern": "github.com/your-org/*",
+      "git_user_name": "Your Name",
+      "git_user_email": "you@example.com",
+      "forge_auth": "token",
+      "forge_secret_source": "ram",
+      "forge_secret_key": "your-org-agent",
+      "git_signing_source": "ram",
+      "git_signing_key": "your-org-agent"
+    }
+  ]
+}
+```
+
+Do not put plaintext tokens (`ghp_*`, `github_pat_*`), `gh_token` fields, or PEM keys inside `profiles.json`.
+Shorthand patterns like `your-org/*` automatically expand to match `github.com/your-org/*`.
+
+### Optional Per-Repository Override (`agent.env`)
 
 **Warning:** The daemon runs in Linux and rejects auth or key files whose POSIX mode is not `0600`.
 Set POSIX mode `0600` (`chmod 0600`) on `agent.env`, `*.pem`, and `*.key` files on Linux, WSL2, and VPS hosts.
 
-Create `.devcontainer/agent-devcontainer/agent.env` with your Git identity, forge auth mode, and secret source:
+Create `.devcontainer/agent-devcontainer/agent.env` only when a single repository must override `STATE_DIR/profiles.json` (or when no profile matches):
 
 ```env
 GIT_USER_NAME=Your Name
@@ -202,32 +241,121 @@ Requests above pool limits fail immediately with `ERR_SLOT_EXCEEDS_POOL_RAM` or 
 ## 6. Configure `agent-devcontainers-orchestrator-mcp` in Your MCP Client
 
 Neither `devcontainer-orchestrator` nor worker slots open public TCP ports.
-Configure your MCP client to spawn `agent-devcontainers-orchestrator-mcp` over `stdio`:
+Use the one-command installer to register `agent-devcontainers-orchestrator-mcp` over `stdio`, or run the thin binary directly on your host.
 
-| Host Environment | MCP `stdio` Command |
+### One-Command MCP Installer (`install-mcp.sh` and `install-mcp.ps1`)
+
+The installer auto-detects your host OS and supported AI clients, then prompts before writing files.
+Pass `--yes` to skip confirmation in scripts or automation.
+
+- **Windows (PowerShell 5.1+ / 7+, interactive auto-detect, WSL2 default):**
+  ```powershell
+  irm https://github.com/hanzhad/agent-devcontainers-orchestrator/releases/latest/download/install-mcp.ps1 | iex
+  ```
+- **Windows (PowerShell, unattended or with flags):**
+  ```powershell
+  & ([scriptblock]::Create((irm https://github.com/hanzhad/agent-devcontainers-orchestrator/releases/latest/download/install-mcp.ps1))) --yes
+  ```
+- **Windows + Docker Desktop (`--transport docker`):**
+  ```powershell
+  & ([scriptblock]::Create((irm https://github.com/hanzhad/agent-devcontainers-orchestrator/releases/latest/download/install-mcp.ps1))) --transport docker --yes
+  ```
+- **Windows + specific WSL2 distribution (`--wsl-distro`):**
+  ```powershell
+  & ([scriptblock]::Create((irm https://github.com/hanzhad/agent-devcontainers-orchestrator/releases/latest/download/install-mcp.ps1))) --wsl-distro Ubuntu --yes
+  ```
+- **macOS and Linux (`bash`, interactive auto-detect):**
+  ```bash
+  curl -fsSL https://github.com/hanzhad/agent-devcontainers-orchestrator/releases/latest/download/install-mcp.sh | bash
+  ```
+- **macOS and Linux (`bash`, unattended or with flags):**
+  ```bash
+  curl -fsSL https://github.com/hanzhad/agent-devcontainers-orchestrator/releases/latest/download/install-mcp.sh | bash -s -- --yes
+  ```
+- **Remote VPS over SSH (`--ssh`, optional `--ssh-port`):**
+  ```bash
+  curl -fsSL https://github.com/hanzhad/agent-devcontainers-orchestrator/releases/latest/download/install-mcp.sh | bash -s -- --ssh user@<vps-ip> --yes
+  ```
+  ```powershell
+  & ([scriptblock]::Create((irm https://github.com/hanzhad/agent-devcontainers-orchestrator/releases/latest/download/install-mcp.ps1))) --ssh user@<vps-ip> --yes
+  ```
+
+### Plugin-First Hybrid Mode and Client Registry
+
+The installer uses Plugin-First Hybrid mode by default.
+In `plugin` mode (`antigravity` and `claude-code`), it creates an isolated plugin directory and leaves global `mcp_config.json` and `~/.claude.json` untouched.
+In `config` mode, it merges only the target server entry into the client configuration file.
+
+| Client | Default Mode | Plugin or Config Path | Format / Root Key |
+| :--- | :--- | :--- | :--- |
+| `antigravity` | `plugin` | Plugin: `~/.gemini/config/plugins/agent-devcontainers-orchestrator/`<br>Config (`--mode config`): `~/.gemini/config/mcp_config.json` | Plugin (`plugin.json`, `mcp_config.json`, key `mcp`) / JSON (`mcpServers`) |
+| `claude-code` | `plugin` | Plugin: `~/.claude/plugins/agent-devcontainers-orchestrator/`<br>Config (`--mode config`): `~/.claude.json` | Plugin (`.claude-plugin/plugin.json`, `.mcp.json`) / JSON (`mcpServers`) |
+| `cursor` | `config` | `~/.cursor/mcp.json` | JSON (`mcpServers`) |
+| `windsurf` | `config` | `~/.codeium/windsurf/mcp_config.json` | JSON (`mcpServers`) |
+| `claude-desktop` | `config` | Windows: `%APPDATA%\Claude\claude_desktop_config.json`<br>macOS: `~/Library/Application Support/Claude/claude_desktop_config.json`<br>Linux: `${XDG_CONFIG_HOME:-~/.config}/Claude/claude_desktop_config.json` | JSON (`mcpServers`) |
+| `gemini-cli` | `config` | `~/.gemini/settings.json` | JSON (`mcpServers`) |
+| `vscode` | `config` | Windows: `%APPDATA%\Code\User\mcp.json`<br>macOS: `~/Library/Application Support/Code/User/mcp.json`<br>Linux: `${XDG_CONFIG_HOME:-~/.config}/Code/User/mcp.json` | JSON (`servers`, `"type": "stdio"`) |
+| `codex` | `config` | `~/.codex/config.toml` | TOML (`[mcp_servers.<name>]`) |
+
+### Installer CLI Flags and Safety Rules
+
+Use these flags to customize transport, target clients, output format, or cleanup:
+
+- `--transport <auto|docker|wsl|ssh>`: overrides automatic OS transport detection (`auto` defaults to `wsl` on Windows when `wsl.exe` exists, else `docker`).
+- `--wsl-distro <name>`: targets a specific WSL2 distribution with `wsl.exe -d <name>` and implies `wsl` transport.
+- `--ssh <user@host>` and `--ssh-port <port>`: configures `ssh -T` transport (`--ssh-port` applies only with `ssh` transport).
+- `--container <name>`: sets the daemon container name (default `devcontainer-orchestrator`).
+- `--server-name <name>`: sets the MCP server key (defaults to `mcp` in `antigravity` plugin mode, else `agent-devcontainers-orchestrator-mcp`).
+- `--ro` / `--rw`: appends `--ro` (`6` read-only tools) or `--rw` (`28` tools) to the MCP command.
+- `--holder-prefix <name>`: appends `--holder-prefix <name>` to restrict slot ownership.
+- `--client <name>` (repeatable): targets specific clients instead of auto-detecting all installed clients.
+- `--mode <plugin|config>`: switches between plugin isolation and config-file merge (`plugin` applies only to `antigravity` and `claude-code`).
+- `--target <path>`: writes directly to a custom file such as `.vscode/mcp.json` (disallowed with `--client`, `--print`, or `--mode plugin`).
+- `--format <mcpServers|servers|toml|json|plugin>`: selects the schema for `--target` (`mcpServers`, `servers`, `toml`) or `--print` (`json`, `mcpServers`, `servers`, `toml`, `plugin`).
+- `--print`: prints the generated configuration snippet to `stdout` without writing files.
+- `--dry-run`: validates existing target files and prints planned writes or removals without modifying files.
+- `--yes` / `-y`: skips the confirmation prompt in auto-detect mode.
+- `--uninstall`: removes only the plugin directory in `plugin` mode, or only the `<server-name>` key in `config` and `--target` mode.
+- `--remove-legacy-name`: removes the legacy `agent-mcp` key explicitly in `config` or `--target` mode.
+  In `plugin` mode, global config files stay untouched; run `--mode config --remove-legacy-name` if legacy cleanup is needed.
+
+**Warning:** Existing corrupted JSON or TOML files cause the installer to exit non-zero without overwriting the file.
+Before overwriting an existing config, the installer creates `<file>.bak` and writes UTF-8 without BOM atomically via a temporary file.
+The installer never writes `lease_token`, PATs, or SSH private keys into generated configurations.
+
+### Thin Host Binary Option (Local `.devcontainer/` Scanning)
+
+Run the thin `agent-devcontainers-orchestrator-mcp` binary directly on your host over `stdio` when you want automatic local `.devcontainer/` scanning:
+
+| Host Environment | Host Thin-Client MCP `stdio` Command |
 | :--- | :--- |
-| macOS + Docker | `docker exec -i devcontainer-orchestrator agent-devcontainers-orchestrator-mcp` |
-| Linux + Docker | `docker exec -i devcontainer-orchestrator agent-devcontainers-orchestrator-mcp` |
-| Windows + Docker Desktop | `docker exec -i devcontainer-orchestrator agent-devcontainers-orchestrator-mcp` |
-| Windows + WSL Docker | `wsl.exe -e docker exec -i devcontainer-orchestrator agent-devcontainers-orchestrator-mcp` |
-| Remote VPS | `ssh -T user@<vps-ip> docker exec -i devcontainer-orchestrator agent-devcontainers-orchestrator-mcp` |
+| Local Linux/macOS Unix socket | `agent-devcontainers-orchestrator-mcp --transport unix --socket /run/devcontainer-orchestrator/orchestrator.sock` |
+| macOS / Linux / Windows + Docker | `agent-devcontainers-orchestrator-mcp --transport docker --container devcontainer-orchestrator` |
+| Windows + WSL2 Docker | `agent-devcontainers-orchestrator-mcp --transport wsl --container devcontainer-orchestrator` |
+| Remote VPS over SSH | `agent-devcontainers-orchestrator-mcp --transport ssh --ssh-target user@<vps-ip> --container devcontainer-orchestrator` |
 
 Append these flags after `agent-devcontainers-orchestrator-mcp` as needed:
 
-- `--rw` (default `true`): exposes all 27 orchestration and inspection tools.
-- `--ro`: exposes only 6 read-only tools (`slot_read`, `slot_grep`, `slot_glob`, `slot_diff`, `slot_status`, `doctor`).
+- `--rw` (default `true`): exposes all `28` orchestration and inspection tools (including `project_clone`).
+- `--ro`: exposes only `6` read-only tools (`slot_read`, `slot_grep`, `slot_glob`, `slot_diff`, `slot_status`, `doctor`).
+- `--transport <mode>`: selects `unix` (default), `docker`, `wsl`, or `ssh`.
+- `--container <name>`: daemon container name for `docker`, `wsl`, or `ssh` (default `DEVCONTAINER_ORCHESTRATOR_CONTAINER` or `devcontainer-orchestrator`).
+- `--ssh-target <user@host>` and `--ssh-opt <opt>` (repeatable): SSH destination and options for `--transport ssh`.
+- `--remote-socket <path>` / `--socket <path>`: overrides the daemon Unix socket path.
+- `--workspace-root <dir>`: host directory root used to resolve `owner/repo` or bare repo names when scanning local `.devcontainer/` (defaults to current working directory).
 - `--holder-prefix <name>`: restricts `acquire`, `release`, `park`, `resume`, `slot_exec`, and mutating `slotfs` ops to `<name>` or `<name>/*`.
-- `--socket <path>`: overrides `DEVCONTAINER_ORCHESTRATOR_SOCKET` (default `/run/devcontainer-orchestrator/orchestrator.sock`).
 
-`agent-devcontainers-orchestrator-mcp` keeps `lease_token` inside `stdio` session memory and omits `auth-unlock` from MCP tools.
+`agent-devcontainers-orchestrator-mcp` embeds `instructions.md` in `initialize`, keeps `lease_token` inside `stdio` session memory, and omits `auth-unlock` from MCP tools.
 
 ## 7. Day-to-Day Agent Workflow
 
 Follow this sequence for daily tasks via `agent-devcontainers-orchestrator-mcp` (or the equivalent `devcontainer-orchestrator` CLI subcommands):
 
-1. Run `doctor` (`--project <id>` and optional `--live`) to verify Docker, cgroups v2, `0600` auth files, and config safety.
-2. Prepare a project with `init`, `project_create`, or `project_sync`, and bind a remote with `set_remote` if needed.
-3. Call `acquire` with `holder` and `project` (or `inline_json`) to start or reuse an active slot.
+1. Run `doctor` (`--project <id>` and optional `--live`) to verify Docker, cgroups v2, identity profiles, optional `0600` auth files, and config safety.
+2. Call `acquire(project="owner/repo", holder="<id>")` in one step to auto-clone the repo, transfer local `.devcontainer/` edits (`config_source="auto"`), and start an active slot.
+   Use `config_source="remote"` only when you want to ignore local `.devcontainer/` edits explicitly, or pass `inline_json` for a custom config.
+   If `acquire` returns `ERR_RAM_LOCKED`, unlock the named key with `devcontainer-orchestrator auth-unlock --key <key>`.
+3. Pre-warm or refresh a mirror anytime with `project_clone`, or create/import new projects with `init`, `project_create`, `project_sync`, and `set_remote`.
 4. Inspect and edit `/workspaces` with `slot_read`, `slot_edit`, `slot_write`, `slot_grep`, `slot_glob`, `slot_diff`, `slot_put`, and `slot_get`.
    `slot_edit` uses `expected_sha256` from `slot_read` for compare-and-swap safety.
 5. Run commands inside the slot with `slot_exec` (defaulting to `/workspaces/<main_repo_name>`).
@@ -238,5 +366,6 @@ Follow this sequence for daily tasks via `agent-devcontainers-orchestrator-mcp` 
 ### CLI Differences and Operator Tools
 
 - CLI `exec <slot_id> --lease-token <tok> -- <cmd...>` requires `--lease-token` explicitly, unlike `agent-devcontainers-orchestrator-mcp`.
+- CLI `project clone <owner/repo|url>` mirrors MCP `project_clone`, and `acquire --config-source auto|local|remote` selects config precedence.
 - CLI `fs <op> <slot_id|@main> --stdin-json` maps to the `slot_*` file tools, and `status` maps to `slot_status`.
 - Operators can also run `operator_pool`, `operator_logs`, `operator_pause`, `operator_quota`, `operator_cache_prune`, `rescue_inspect`, `rescue_annotate`, and `rescue_purge` (CLI `operator ...` and `rescue ...`).

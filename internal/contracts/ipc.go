@@ -18,6 +18,7 @@ const (
 	MethodDoctor             = "doctor"
 	MethodInit               = "init"
 	MethodProjectCreate      = "project_create"
+	MethodProjectClone       = "project_clone"
 	MethodProjectSync        = "project_sync"
 	MethodSetRemote          = "set_remote"
 	MethodAuthUnlock         = "auth_unlock"
@@ -48,35 +49,50 @@ type IPCResponse struct {
 	Payload   json.RawMessage `json:"payload,omitempty"`
 }
 
+// ConfigSourceMode controls how acquire chooses between local and remote .devcontainer configurations.
+type ConfigSourceMode string
+
+const (
+	ConfigSourceAuto   ConfigSourceMode = "auto"
+	ConfigSourceLocal  ConfigSourceMode = "local"
+	ConfigSourceRemote ConfigSourceMode = "remote"
+)
+
 // AcquireRequest requests leasing or creating an isolated slot.
 type AcquireRequest struct {
-	Project    string   `json:"project,omitempty"`
-	Holder     string   `json:"holder"`
-	SessionID  string   `json:"session_id,omitempty"`
-	SlotID     string   `json:"slot_id,omitempty"`
-	Ephemeral  bool     `json:"ephemeral,omitempty"`
-	Wait       bool     `json:"wait,omitempty"`
-	TimeoutSec int64    `json:"timeout_sec,omitempty"`
-	FreshDB    bool     `json:"fresh_db,omitempty"`
-	Refresh    bool     `json:"refresh,omitempty"`
-	AllowHosts []string `json:"allow_hosts,omitempty"`
-	InlineJSON string   `json:"inline_json,omitempty"`
+	Project           string            `json:"project,omitempty"`
+	Holder            string            `json:"holder"`
+	SessionID         string            `json:"session_id,omitempty"`
+	SlotID            string            `json:"slot_id,omitempty"`
+	Ephemeral         bool              `json:"ephemeral,omitempty"`
+	Wait              bool              `json:"wait,omitempty"`
+	TimeoutSec        int64             `json:"timeout_sec,omitempty"`
+	FreshDB           bool              `json:"fresh_db,omitempty"`
+	Refresh           bool              `json:"refresh,omitempty"`
+	AllowHosts        []string          `json:"allow_hosts,omitempty"`
+	InlineJSON        string            `json:"inline_json,omitempty"`
+	DevcontainerFiles map[string]string `json:"devcontainer_files,omitempty"`
+	ConfigSource      ConfigSourceMode  `json:"config_source,omitempty"`
+	ProjectRemoteHint string            `json:"project_remote_hint,omitempty"`
 }
 
 // AcquireResponse returns the active slot lease and one-time raw lease token.
 type AcquireResponse struct {
-	SlotID         string            `json:"slot_id"`
-	LeaseToken     string            `json:"lease_token"`
-	ProjectKey     string            `json:"project_key"`
-	ProjectLabel   string            `json:"project_label"`
-	Holder         string            `json:"holder"`
-	State          SlotState         `json:"state"`
-	Ephemeral      bool              `json:"ephemeral"`
-	Reused         bool              `json:"reused"`
-	ForwardPorts   map[string]string `json:"forward_ports,omitempty"`
-	AllowedHosts   []string          `json:"allowed_hosts,omitempty"`
-	Repos          []RepoStatus      `json:"repos,omitempty"`
-	WorkspacePaths map[string]string `json:"workspace_paths,omitempty"`
+	SlotID             string            `json:"slot_id"`
+	LeaseToken         string            `json:"lease_token"`
+	ProjectKey         string            `json:"project_key"`
+	ProjectLabel       string            `json:"project_label"`
+	Holder             string            `json:"holder"`
+	State              SlotState         `json:"state"`
+	Ephemeral          bool              `json:"ephemeral"`
+	Reused             bool              `json:"reused"`
+	DevcontainerSource string            `json:"devcontainer_source"`
+	DevcontainerSHA256 string            `json:"devcontainer_sha256"`
+	DiffersFromRemote  *bool             `json:"differs_from_remote,omitempty"`
+	ForwardPorts       map[string]string `json:"forward_ports,omitempty"`
+	AllowedHosts       []string          `json:"allowed_hosts,omitempty"`
+	Repos              []RepoStatus      `json:"repos,omitempty"`
+	WorkspacePaths     map[string]string `json:"workspace_paths,omitempty"`
 }
 
 // ReleaseRequest requests returning or discarding a slot lease.
@@ -256,6 +272,21 @@ type ProjectCreateResponse struct {
 	ProjectLabel string `json:"project_label"`
 	RepoRoot     string `json:"repo_root"`
 	Branch       string `json:"branch"`
+}
+
+// ProjectCloneRequest requests cloning or updating a repository mirror inside PROJECTS_ROOT.
+type ProjectCloneRequest struct {
+	Repo string `json:"repo"`
+}
+
+// ProjectCloneResponse describes the cloned or updated repository mirror.
+type ProjectCloneResponse struct {
+	ProjectKey   string `json:"project_key"`
+	ProjectLabel string `json:"project_label"`
+	RepoRoot     string `json:"repo_root"`
+	RemoteURL    string `json:"remote_url"`
+	Branch       string `json:"branch"`
+	Cloned       bool   `json:"cloned"`
 }
 
 // ProjectSyncRequest imports an in-memory file map or tar.gz base64 archive into PROJECTS_ROOT.

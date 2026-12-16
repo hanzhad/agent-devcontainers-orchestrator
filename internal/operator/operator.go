@@ -121,6 +121,7 @@ func New(deps Dependencies) *Service {
 
 // PoolStatus returns the full versioned v1 pool telemetry snapshot.
 func (s *Service) PoolStatus(ctx context.Context, projectFilter string) (*contracts.PoolStatusV1, error) {
+	projectFilter = strings.TrimSpace(projectFilter)
 	now := s.deps.Now().UTC()
 
 	var ramTel contracts.RAMTelemetryV1
@@ -163,6 +164,7 @@ func (s *Service) PoolStatus(ctx context.Context, projectFilter string) (*contra
 	}
 
 	projMap := s.loadRegisteredProjects()
+	projRemotes := make(map[string]string)
 	slots := make([]contracts.SlotTelemetryV1, 0, len(leases))
 
 	for _, l := range leases {
@@ -174,6 +176,13 @@ func (s *Service) PoolStatus(ctx context.Context, projectFilter string) (*contra
 					ProjectLabel: l.ProjectLabel,
 					RepoRoot:     l.RepoRoot,
 				}
+			} else {
+				if p.ProjectLabel == "" {
+					p.ProjectLabel = l.ProjectLabel
+				}
+				if p.RepoRoot == "" {
+					p.RepoRoot = l.RepoRoot
+				}
 			}
 			if l.State == contracts.SlotStateActive {
 				p.ActiveSlots++
@@ -181,6 +190,14 @@ func (s *Service) PoolStatus(ctx context.Context, projectFilter string) (*contra
 				p.ParkedSlots++
 			}
 			projMap[l.ProjectKey] = p
+			if projRemotes[l.ProjectKey] == "" {
+				for _, r := range l.Repos {
+					if r.RemoteURL != "" {
+						projRemotes[l.ProjectKey] = r.RemoteURL
+						break
+					}
+				}
+			}
 		}
 
 		if l.State == contracts.SlotStateRemoved {
@@ -247,15 +264,30 @@ func (s *Service) PoolStatus(ctx context.Context, projectFilter string) (*contra
 			continue
 		}
 		if s.deps.Auth != nil {
+			var cfg *contracts.ProjectAuthConfig
 			if p.RepoRoot != "" {
-				if cfg, err := s.deps.Auth.ResolveAuthConfig(ctx, p.RepoRoot, p.ProjectKey); err == nil && cfg != nil {
-					p.AuthMode = cfg.AuthMode
-					p.SecretSource = cfg.SecretSource
-					p.SecretKey = cfg.SecretKey
-					p.SigningSource = cfg.SigningSource
-					p.SigningKey = cfg.SigningKey
+				if resolved, err := s.deps.Auth.ResolveAuthConfig(ctx, p.RepoRoot, p.ProjectKey); err == nil {
+					cfg = resolved
+				}
+			} else if remote := projRemotes[p.ProjectKey]; remote != "" {
+				if pa, ok := s.deps.Auth.(contracts.ProfileAuthProvider); ok {
+					if resolved, err := pa.ResolveAuthForRemote(ctx, remote, p.ProjectKey); err == nil {
+						cfg = resolved
+					}
 				}
 			}
+			if cfg != nil {
+				p.AuthMode = cfg.AuthMode
+				p.SecretSource = cfg.SecretSource
+				p.SecretKey = cfg.SecretKey
+				p.SigningSource = cfg.SigningSource
+				p.SigningKey = cfg.SigningKey
+			}
+		}
+		if p.AuthMode == "" && p.RepoRoot != "" {
+			populateAuthTelemetryFromAgentEnv(&p)
+		}
+		if s.deps.Auth != nil {
 			forgeKey := p.SecretKey
 			if forgeKey == "" {
 				forgeKey = p.ProjectKey
@@ -271,12 +303,12 @@ func (s *Service) PoolStatus(ctx context.Context, projectFilter string) (*contra
 				p.SigningUnlocked = s.deps.Auth.IsRAMUnlocked(contracts.SecretKindSigning, signingKey)
 			}
 		}
-		if p.AuthMode == "" && p.RepoRoot != "" {
-			populateAuthTelemetryFromAgentEnv(&p)
-		}
 		projects = append(projects, p)
 	}
 	sort.Slice(projects, func(i, j int) bool {
+		if projects[i].ProjectLabel == projects[j].ProjectLabel {
+			return projects[i].ProjectKey < projects[j].ProjectKey
+		}
 		return projects[i].ProjectLabel < projects[j].ProjectLabel
 	})
 
