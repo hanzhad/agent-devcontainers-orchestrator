@@ -18,8 +18,8 @@ services:
       - /sys/fs/cgroup:/sys/fs/cgroup:rw
       - ${PROJECTS_ROOT:-ado-projects}:/projects
       - ${STATE_DIR:-./state}:/state
-    tmpfs:
-      - /run/devcontainer-orchestrator:mode=0700,uid=0,gid=0
+      # Host /run is kernel tmpfs: RAM-only (wiped on reboot) and preserved across container updates/restarts.
+      - ${ADO_RUNTIME_DIR:-/run/devcontainer-orchestrator}:/run/devcontainer-orchestrator
 
 volumes:
   ado-projects:
