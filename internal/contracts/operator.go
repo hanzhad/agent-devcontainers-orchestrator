@@ -66,9 +66,10 @@ type SlotTelemetryV1 struct {
 	LeaseAgeSec     int64             `json:"lease_age_sec"`
 	Branch          string            `json:"branch,omitempty"`
 	Branches        map[string]string `json:"branches,omitempty"`
-	RAMCurrentBytes int64             `json:"ram_current_bytes"`
-	RAMPeakBytes    int64             `json:"ram_peak_bytes"`
-	RAMLimitBytes   int64             `json:"ram_limit_bytes"`
+	RAMCurrentBytes      int64             `json:"ram_current_bytes"`
+	RAMObservedPeakBytes int64             `json:"ram_observed_peak_bytes,omitempty"`
+	RAMPeakBytes         int64             `json:"ram_peak_bytes"`
+	RAMLimitBytes        int64             `json:"ram_limit_bytes"`
 	ForwardPorts    map[string]string `json:"forward_ports,omitempty"`
 	AllowedHosts    []string          `json:"allowed_hosts,omitempty"`
 	Repos           []RepoStatus      `json:"repos,omitempty"`

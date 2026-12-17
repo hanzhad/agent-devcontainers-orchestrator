@@ -42,9 +42,10 @@ func (s *stubEngineClient) Call(ctx context.Context, method string, req any, res
 	}
 
 	switch method {
-	case contracts.MethodStatus:
+	case contracts.MethodStatus, contracts.MethodOperatorPool:
 		out := resp.(*contracts.PoolStatusV1)
 		out.Version = contracts.OperatorAPIVersion
+		out.RAM.PoolLimitBytes = 8 << 30
 		out.Slots = append([]contracts.SlotTelemetryV1(nil), s.slots...)
 		return nil
 	case contracts.MethodAcquire:
@@ -954,6 +955,85 @@ func TestAgentMCP_LocalScanWorktreeAndQuotedOrigin(t *testing.T) {
 	}
 	if len(req.DevcontainerFiles) != 0 || req.ProjectRemoteHint != "" {
 		t.Fatalf("expected remote config_source to skip local scan, got %+v", req)
+	}
+}
+
+func TestMCPSlotStatusOmitsOperatorTelemetryAndToolDocsClean(t *testing.T) {
+	client := &stubEngineClient{
+		slots: []contracts.SlotTelemetryV1{
+			{
+				SlotID:               "slot-1",
+				ProjectKey:           "abcd1234",
+				ProjectLabel:         "demo_abcd1234",
+				State:                contracts.SlotStateActive,
+				Holder:               "h1",
+				RAMCurrentBytes:      128 << 20,
+				RAMObservedPeakBytes: 512 << 20,
+				RAMPeakBytes:         4 << 30,
+				RAMLimitBytes:        4 << 30,
+			},
+		},
+	}
+	srv := newMCPServer(serverConfig{ReadOnly: false}, client)
+	resps := runStdioSession(t, srv,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"slot_status","arguments":{}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"operator_pool","arguments":{}}}`,
+	)
+
+	// Verify tool descriptions do not leak RAM Admission Queue or capacity hints.
+	listBytes, _ := json.Marshal(resps["1"].Result)
+	var listRes struct {
+		Tools []mcpTool `json:"tools"`
+	}
+	if err := json.Unmarshal(listBytes, &listRes); err != nil {
+		t.Fatal(err)
+	}
+	for _, tl := range listRes.Tools {
+		if tl.Name == "slot_exec" && strings.Contains(tl.Description, "RAM Admission Queue") {
+			t.Fatalf("slot_exec description still mentions RAM Admission Queue: %q", tl.Description)
+		}
+		if tl.Name == "acquire" {
+			b, _ := json.Marshal(tl.InputSchema)
+			if strings.Contains(string(b), "quota/capacity") {
+				t.Fatalf("acquire.wait schema still mentions quota/capacity: %s", string(b))
+			}
+		}
+	}
+
+	// Verify slot_status omits operator telemetry fields.
+	var statusRes mcpCallResult
+	b2, _ := json.Marshal(resps["2"].Result)
+	_ = json.Unmarshal(b2, &statusRes)
+	if statusRes.IsError || len(statusRes.Content) == 0 {
+		t.Fatalf("slot_status failed: %+v", statusRes)
+	}
+	statusText := statusRes.Content[0].Text
+	for _, forbidden := range []string{
+		`"ram"`, `"pool_limit_bytes"`, `"pool_cpu_limit"`, `"exec_queue_depth"`,
+		`"caches"`, `"cleaners"`, `"holder_quotas"`,
+		`"ram_current_bytes"`, `"ram_peak_bytes"`, `"ram_limit_bytes"`, `"ram_observed_peak_bytes"`,
+	} {
+		if strings.Contains(statusText, forbidden) {
+			t.Fatalf("slot_status must not expose operator field %s:\n%s", forbidden, statusText)
+		}
+	}
+	if !strings.Contains(statusText, `"slot-1"`) {
+		t.Fatalf("slot_status missing slot-1:\n%s", statusText)
+	}
+
+	// Verify operator_pool retains full PoolStatusV1 telemetry including ram_observed_peak_bytes.
+	var poolRes mcpCallResult
+	b3, _ := json.Marshal(resps["3"].Result)
+	_ = json.Unmarshal(b3, &poolRes)
+	if poolRes.IsError || len(poolRes.Content) == 0 {
+		t.Fatalf("operator_pool failed: %+v", poolRes)
+	}
+	poolText := poolRes.Content[0].Text
+	for _, required := range []string{`"pool_limit_bytes"`, `"ram_observed_peak_bytes"`, `"ram_peak_bytes"`} {
+		if !strings.Contains(poolText, required) {
+			t.Fatalf("operator_pool missing %s:\n%s", required, poolText)
+		}
 	}
 }
 

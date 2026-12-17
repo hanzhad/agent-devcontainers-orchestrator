@@ -78,6 +78,93 @@ func parseMemoryStatInactiveFile(statContent string) int64 {
 	return 0
 }
 
+// ReadCgroupMemoryPeak reads Linux cgroups v2 memory.peak in bytes from cgroupDir.
+// It returns ok=false when the cgroup file does not exist.
+func ReadCgroupMemoryPeak(cgroupDir string) (peak int64, ok bool, err error) {
+	if strings.TrimSpace(cgroupDir) == "" {
+		return 0, false, nil
+	}
+	raw, err := os.ReadFile(filepath.Join(cgroupDir, "memory.peak"))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, false, nil
+		}
+		return 0, false, err
+	}
+	v, err := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64)
+	if err != nil {
+		return 0, false, fmt.Errorf("parse memory.peak: %w", err)
+	}
+	if v < 0 {
+		v = 0
+	}
+	return v, true, nil
+}
+
+// ReadCgroupOOMKills reads the oom_kill counter from Linux cgroups v2 memory.events.
+// It returns ok=false when memory.events does not exist.
+func ReadCgroupOOMKills(cgroupDir string) (kills int64, ok bool, err error) {
+	if strings.TrimSpace(cgroupDir) == "" {
+		return 0, false, nil
+	}
+	raw, err := os.ReadFile(filepath.Join(cgroupDir, "memory.events"))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, false, nil
+		}
+		return 0, false, err
+	}
+	scanner := bufio.NewScanner(strings.NewReader(string(raw)))
+	for scanner.Scan() {
+		fields := strings.Fields(scanner.Text())
+		if len(fields) == 2 && fields[0] == "oom_kill" {
+			v, pErr := strconv.ParseInt(fields[1], 10, 64)
+			if pErr != nil {
+				return 0, false, fmt.Errorf("parse memory.events oom_kill: %w", pErr)
+			}
+			return v, true, nil
+		}
+	}
+	return 0, true, nil
+}
+
+// ResolveContainerCgroupDir returns the first existing Linux cgroups v2 directory
+// for a slot container, checking an explicit cgroupPath first and then common
+// Docker cgroupfs and systemd layouts under cgroupRoot and /sys/fs/cgroup.
+func ResolveContainerCgroupDir(cgroupRoot, cgroupPath, containerID string) string {
+	var candidates []string
+	if cp := strings.TrimSpace(cgroupPath); cp != "" {
+		if filepath.IsAbs(cp) {
+			candidates = append(candidates, cp)
+		}
+		candidates = append(candidates, filepath.Join("/sys/fs/cgroup", strings.TrimPrefix(cp, "/")))
+	}
+	if cid := strings.TrimSpace(containerID); cid != "" {
+		root := strings.TrimSpace(cgroupRoot)
+		if root == "" {
+			root = DefaultCgroupRoot
+		}
+		candidates = append(candidates,
+			filepath.Join(root, cid),
+			filepath.Join(root, "docker-"+cid+".scope"),
+			filepath.Join("/sys/fs/cgroup/docker", cid),
+			filepath.Join("/sys/fs/cgroup/system.slice", "docker-"+cid+".scope"),
+		)
+	}
+	for _, dir := range candidates {
+		if _, err := os.Stat(filepath.Join(dir, "memory.current")); err == nil {
+			return dir
+		}
+		if _, err := os.Stat(filepath.Join(dir, "memory.peak")); err == nil {
+			return dir
+		}
+		if _, err := os.Stat(filepath.Join(dir, "memory.events")); err == nil {
+			return dir
+		}
+	}
+	return ""
+}
+
 // ProcMeminfo holds parsed byte values from /proc/meminfo.
 type ProcMeminfo struct {
 	MemTotalBytes     int64

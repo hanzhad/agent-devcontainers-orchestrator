@@ -359,6 +359,34 @@ func TestEnsurePoolCgroupWritesCPUMax(t *testing.T) {
 	}
 }
 
+func TestReadCgroupMemoryPeakAndOOMKills(t *testing.T) {
+	cgRoot := t.TempDir()
+	ctrID := "abcdef1234567890"
+	ctrDir := filepath.Join(cgRoot, "docker-"+ctrID+".scope")
+	if err := os.MkdirAll(ctrDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ctrDir, "memory.peak"), []byte("3221225472\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ctrDir, "memory.events"), []byte("low 0\nhigh 1\nmax 2\noom 1\noom_kill 3\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	resolved := ResolveContainerCgroupDir(cgRoot, "", ctrID)
+	if resolved != ctrDir {
+		t.Fatalf("ResolveContainerCgroupDir = %q, want %q", resolved, ctrDir)
+	}
+	peak, ok, err := ReadCgroupMemoryPeak(resolved)
+	if err != nil || !ok || peak != 3221225472 {
+		t.Fatalf("ReadCgroupMemoryPeak = (%d, %v, %v), want (3221225472, true, nil)", peak, ok, err)
+	}
+	kills, ok, err := ReadCgroupOOMKills(resolved)
+	if err != nil || !ok || kills != 3 {
+		t.Fatalf("ReadCgroupOOMKills = (%d, %v, %v), want (3, true, nil)", kills, ok, err)
+	}
+}
+
 func TestEnsurePoolCgroupEnablesSubtreeControllers(t *testing.T) {
 	parentDir := t.TempDir()
 	subtreeFile := filepath.Join(parentDir, "cgroup.subtree_control")

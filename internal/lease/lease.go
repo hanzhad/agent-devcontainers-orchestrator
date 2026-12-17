@@ -27,6 +27,7 @@ import (
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/contracts"
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/gateway"
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/gitops"
+	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/scheduler"
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/validator"
 )
 
@@ -1585,6 +1586,12 @@ func (m *Manager) Exec(ctx context.Context, req contracts.ExecRequest) (*contrac
 	if peakBytes <= 0 {
 		peakBytes = defaultSlotMemoryBytes
 	}
+	ramLimitBytes := rec.RAMLimitBytes
+	if ramLimitBytes <= 0 {
+		ramLimitBytes = peakBytes
+	}
+	containerID := rec.PrimaryContainerID
+	cgroupPath := rec.CgroupPath
 	copiedRepos := append([]contracts.RepoStatus(nil), rec.Repos...)
 	mainRepoName := rec.MainRepoName
 	hasRepoRoot := strings.TrimSpace(rec.RepoRoot) != ""
@@ -1663,29 +1670,54 @@ func (m *Manager) Exec(ctx context.Context, req contracts.ExecRequest) (*contrac
 		cmdToRun = append([]string{"sh", "-c", shellCmd, "_"}, req.Command...)
 	}
 
+	cgroupRoot := scheduler.DefaultCgroupRoot
+	if cp := strings.TrimSpace(m.deps.CgroupParent); cp != "" {
+		cgroupRoot = filepath.Join("/sys/fs/cgroup", strings.TrimPrefix(cp, "/"))
+	}
+	cgroupDir := scheduler.ResolveContainerCgroupDir(cgroupRoot, cgroupPath, containerID)
+	beforeOOMKills, _, _ := scheduler.ReadCgroupOOMKills(cgroupDir)
+
 	start := time.Now()
 	code, stdout, stderr, err := m.deps.Devcontainer.Exec(execCtx, req.SlotID, execCwd, cmdToRun, safeEnv)
 	durMs := time.Since(start).Milliseconds()
-	if err != nil {
-		if errors.Is(execCtx.Err(), context.DeadlineExceeded) {
-			return nil, contracts.WrapError(contracts.ErrTimeout, "exec command timed out", err)
-		}
-		return &contracts.ExecResponse{
-			SlotID:     req.SlotID,
-			ExitCode:   code,
-			Stdout:     stdout,
-			Stderr:     stderr,
-			DurationMs: durMs,
-		}, err
-	}
 
-	return &contracts.ExecResponse{
+	resp := &contracts.ExecResponse{
 		SlotID:     req.SlotID,
 		ExitCode:   code,
 		Stdout:     stdout,
 		Stderr:     stderr,
 		DurationMs: durMs,
-	}, nil
+	}
+	if cgroupDir == "" {
+		cgroupDir = scheduler.ResolveContainerCgroupDir(cgroupRoot, cgroupPath, containerID)
+	}
+	if afterOOMKills, oomOK, _ := scheduler.ReadCgroupOOMKills(cgroupDir); oomOK && afterOOMKills > beforeOOMKills {
+		resp.OOMKilled = true
+		resp.RAMLimitBytes = ramLimitBytes
+		if obsPeak, peakOK, _ := scheduler.ReadCgroupMemoryPeak(cgroupDir); peakOK && obsPeak > 0 {
+			resp.RAMObservedPeakBytes = obsPeak
+		}
+		var poolLimit int64
+		if m.deps.Scheduler != nil {
+			if snap, _, snapErr := m.deps.Scheduler.Snapshot(ctx); snapErr == nil && snap.PoolLimitBytes > 0 {
+				poolLimit = snap.PoolLimitBytes
+			}
+		}
+		if poolLimit > 0 {
+			resp.RAMHint = fmt.Sprintf("Command was killed by container OOM (slot limit %d bytes, pool max %d bytes). Raise hostRequirements.memory in .devcontainer/devcontainer.json after measuring /sys/fs/cgroup/memory.peak.", ramLimitBytes, poolLimit)
+		} else {
+			resp.RAMHint = fmt.Sprintf("Command was killed by container OOM (slot limit %d bytes). Raise hostRequirements.memory in .devcontainer/devcontainer.json after measuring /sys/fs/cgroup/memory.peak.", ramLimitBytes)
+		}
+	}
+
+	if err != nil {
+		if errors.Is(execCtx.Err(), context.DeadlineExceeded) {
+			return nil, contracts.WrapError(contracts.ErrTimeout, "exec command timed out", err)
+		}
+		return resp, err
+	}
+
+	return resp, nil
 }
 
 func resolveExecCwd(rawCwd string) (string, error) {
