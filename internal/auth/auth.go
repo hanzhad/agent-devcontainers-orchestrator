@@ -41,12 +41,17 @@ var (
 // CommandRunner executes an external command such as docker exec -i.
 type CommandRunner func(ctx context.Context, stdin []byte, name string, args ...string) (stdout, stderr string, err error)
 
+// TmpfsChecker verifies whether path resides on a tmpfs filesystem.
+type TmpfsChecker func(path string) error
+
 // Config configures the Auth Manager.
 type Config struct {
 	StateDir      string
 	HTTPClient    *http.Client
 	DockerExec    CommandRunner
 	RuntimeDir    string
+	RequireTmpfs  bool
+	TmpfsChecker  TmpfsChecker
 	GitHubAPIBase string
 }
 
@@ -55,6 +60,8 @@ type Config struct {
 type Manager struct {
 	stateDir      string
 	runtimeDir    string
+	requireTmpfs  bool
+	tmpfsChecker  TmpfsChecker
 	httpClient    *http.Client
 	dockerExec    CommandRunner
 	githubAPIBase string
@@ -91,10 +98,21 @@ func New(cfg Config) *Manager {
 			runtimeDir = defaultRuntimeDir
 		}
 	}
+	checker := cfg.TmpfsChecker
+	if checker == nil && cfg.RequireTmpfs {
+		checker = defaultTmpfsChecker
+	}
+	if runtimeDir != "" && checker != nil {
+		if err := checker(runtimeDir); err != nil {
+			runtimeDir = ""
+		}
+	}
 
 	return &Manager{
 		stateDir:       cfg.StateDir,
 		runtimeDir:     runtimeDir,
+		requireTmpfs:   cfg.RequireTmpfs,
+		tmpfsChecker:   checker,
 		httpClient:     client,
 		dockerExec:     runner,
 		githubAPIBase:  apiBase,
@@ -445,14 +463,28 @@ func (m *Manager) UnlockRAM(_ context.Context, kind contracts.SecretKind, secret
 	}
 	m.mu.Unlock()
 
-	if m.runtimeDir != "" {
+	if m.canUseRuntimeDir() {
 		secretDir := filepath.Join(m.runtimeDir, ramSubdirForKind(normKind))
 		if err := os.MkdirAll(secretDir, 0o700); err == nil {
 			secretFile := filepath.Join(secretDir, key)
-			_ = writeSecretFileAtomic(secretFile, []byte(trimmedSecret), 0o600)
+			if info, statErr := os.Lstat(secretFile); statErr != nil || info.Mode()&os.ModeSymlink == 0 {
+				_ = writeSecretFileAtomic(secretFile, []byte(trimmedSecret), 0o600)
+			}
 		}
 	}
 	return nil
+}
+
+func (m *Manager) canUseRuntimeDir() bool {
+	if m.runtimeDir == "" {
+		return false
+	}
+	if m.tmpfsChecker != nil {
+		if err := m.tmpfsChecker(m.runtimeDir); err != nil {
+			return false
+		}
+	}
+	return true
 }
 
 func (m *Manager) loadRAMSecret(kind contracts.SecretKind, secretKey string) (string, bool) {
@@ -477,9 +509,9 @@ func (m *Manager) loadRAMSecret(kind contracts.SecretKind, secretKey string) (st
 		return val, true
 	}
 
-	if m.runtimeDir != "" {
+	if m.canUseRuntimeDir() {
 		secretFile := filepath.Join(m.runtimeDir, ramSubdirForKind(normKind), key)
-		if info, err := os.Stat(secretFile); err == nil && info.Mode().IsRegular() {
+		if info, err := os.Lstat(secretFile); err == nil && info.Mode().IsRegular() {
 			if runtime.GOOS == "windows" || info.Mode().Perm() == 0o600 {
 				if raw, err := os.ReadFile(secretFile); err == nil {
 					if trimmed := strings.TrimSpace(string(raw)); trimmed != "" {

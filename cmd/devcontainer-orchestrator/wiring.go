@@ -145,7 +145,8 @@ func buildDaemonHandlers(cfg daemonRuntimeConfig) (*DaemonHandlers, error) {
 		CgroupParent: cgroupParent,
 	})
 	authMgr := auth.New(auth.Config{
-		StateDir: cfg.StateDir,
+		StateDir:     cfg.StateDir,
+		RequireTmpfs: true,
 	})
 	projMgr.SetTokenResolver(authMgr.ResolveForgeTokenForRemote)
 	projMgr.SetRepoTokenResolver(authMgr.ResolveForgeTokenForRepo)

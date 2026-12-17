@@ -1042,3 +1042,48 @@ func TestResolveForgeTokenForRepoOverridesAndEmptyProfileSecretKey(t *testing.T)
 		t.Fatalf("ResolveForgeTokenForRepo empty forge_secret_key = (%q, %q, %v, %v)", tok, repoRamKey, locked, err)
 	}
 }
+
+func TestRequireTmpfsRejectsDiskAndAcceptsTmpfs(t *testing.T) {
+	ctx := context.Background()
+	stateDir := t.TempDir()
+
+	// 1. Non-tmpfs runtimeDir is rejected: secret stays in process RAM only, zero files written to disk.
+	diskDir := t.TempDir()
+	mgrDisk := auth.New(auth.Config{
+		StateDir:     stateDir,
+		RuntimeDir:   diskDir,
+		RequireTmpfs: true,
+		TmpfsChecker: func(string) error { return os.ErrInvalid },
+	})
+	if err := mgrDisk.UnlockRAM(ctx, contracts.SecretKindForge, "disk-key", "ghp_InMemoryOnly123"); err != nil {
+		t.Fatalf("UnlockRAM failed: %v", err)
+	}
+	if !mgrDisk.IsRAMUnlocked(contracts.SecretKindForge, "disk-key") {
+		t.Fatal("expected secret available in process memory")
+	}
+	if _, err := os.Stat(filepath.Join(diskDir, "ram-tokens", "disk-key")); !os.IsNotExist(err) {
+		t.Fatalf("expected no secret file written to non-tmpfs dir, err=%v", err)
+	}
+
+	// 2. Verified tmpfs runtimeDir persists across manager restarts.
+	tmpfsDir := t.TempDir()
+	okChecker := func(string) error { return nil }
+	mgr1 := auth.New(auth.Config{
+		StateDir:     stateDir,
+		RuntimeDir:   tmpfsDir,
+		RequireTmpfs: true,
+		TmpfsChecker: okChecker,
+	})
+	if err := mgr1.UnlockRAM(ctx, contracts.SecretKindForge, "persist-key", "ghp_TmpfsPersisted456"); err != nil {
+		t.Fatalf("UnlockRAM tmpfs failed: %v", err)
+	}
+	mgr2 := auth.New(auth.Config{
+		StateDir:     stateDir,
+		RuntimeDir:   tmpfsDir,
+		RequireTmpfs: true,
+		TmpfsChecker: okChecker,
+	})
+	if !mgr2.IsRAMUnlocked(contracts.SecretKindForge, "persist-key") {
+		t.Fatal("expected new manager to reload secret from verified tmpfs runtimeDir")
+	}
+}
