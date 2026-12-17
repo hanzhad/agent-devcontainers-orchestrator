@@ -11,6 +11,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/contracts"
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/operator"
@@ -320,7 +321,16 @@ func (s *mcpServer) callTool(ctx context.Context, name string, rawArgs json.RawM
 			return invalidArgs(err)
 		}
 		var out contracts.PoolStatusV1
-		return s.ipcCallJSON(ctx, contracts.MethodStatus, req, &out)
+		if err := s.client.Call(ctx, contracts.MethodStatus, req, &out); err != nil {
+			return toolErrResult(err)
+		}
+		b, err := json.MarshalIndent(projectSlotStatusForAgent(out), "", "  ")
+		if err != nil {
+			return toolErrResult(err)
+		}
+		return mcpCallResult{
+			Content: []mcpContentItem{{Type: "text", Text: string(b)}},
+		}
 	case "doctor":
 		var req contracts.DoctorRequest
 		if err := json.Unmarshal(rawArgs, &req); err != nil {
@@ -611,6 +621,70 @@ func (s *mcpServer) marshalRedactedLeaseResponse(v any) mcpCallResult {
 	}
 }
 
+type mcpSlotStatusResponse struct {
+	Version  string                        `json:"version"`
+	Paused   bool                          `json:"paused"`
+	Slots    []mcpSlotStatusItem           `json:"slots"`
+	Projects []contracts.ProjectTelemetryV1 `json:"projects"`
+}
+
+type mcpSlotStatusItem struct {
+	SlotID         string                 `json:"slot_id"`
+	ProjectKey     string                 `json:"project_key"`
+	ProjectLabel   string                 `json:"project_label"`
+	RepoRoot       string                 `json:"repo_root,omitempty"`
+	State          contracts.SlotState    `json:"state"`
+	Holder         string                 `json:"holder,omitempty"`
+	SessionSHA256  string                 `json:"session_sha256,omitempty"`
+	Ephemeral      bool                   `json:"ephemeral"`
+	CreatedAt      time.Time              `json:"created_at"`
+	LastActivityAt time.Time              `json:"last_activity_at"`
+	LeaseAgeSec    int64                  `json:"lease_age_sec"`
+	Branch         string                 `json:"branch,omitempty"`
+	Branches       map[string]string      `json:"branches,omitempty"`
+	ForwardPorts   map[string]string      `json:"forward_ports,omitempty"`
+	AllowedHosts   []string               `json:"allowed_hosts,omitempty"`
+	Repos          []contracts.RepoStatus `json:"repos,omitempty"`
+}
+
+// projectSlotStatusForAgent strips daemon-internal operator telemetry (RAM/CPU limits,
+// exec queue depth, caches, cleaners, quotas) from slot_status so agents do not
+// self-throttle slot counts against pool_limit_bytes. Operators inspect full
+// PoolStatusV1 via operator_pool.
+func projectSlotStatusForAgent(in contracts.PoolStatusV1) mcpSlotStatusResponse {
+	slots := make([]mcpSlotStatusItem, 0, len(in.Slots))
+	for _, sl := range in.Slots {
+		slots = append(slots, mcpSlotStatusItem{
+			SlotID:         sl.SlotID,
+			ProjectKey:     sl.ProjectKey,
+			ProjectLabel:   sl.ProjectLabel,
+			RepoRoot:       sl.RepoRoot,
+			State:          sl.State,
+			Holder:         sl.Holder,
+			SessionSHA256:  sl.SessionSHA256,
+			Ephemeral:      sl.Ephemeral,
+			CreatedAt:      sl.CreatedAt,
+			LastActivityAt: sl.LastActivityAt,
+			LeaseAgeSec:    sl.LeaseAgeSec,
+			Branch:         sl.Branch,
+			Branches:       sl.Branches,
+			ForwardPorts:   sl.ForwardPorts,
+			AllowedHosts:   sl.AllowedHosts,
+			Repos:          sl.Repos,
+		})
+	}
+	projects := in.Projects
+	if projects == nil {
+		projects = []contracts.ProjectTelemetryV1{}
+	}
+	return mcpSlotStatusResponse{
+		Version:  in.Version,
+		Paused:   in.Paused,
+		Slots:    slots,
+		Projects: projects,
+	}
+}
+
 func (s *mcpServer) verifySlotOwnership(ctx context.Context, slotID string) (string, error) {
 	if strings.TrimSpace(slotID) == "" {
 		return "", contracts.NewError(contracts.ErrInvalidArgument, "slot_id is required")
@@ -807,7 +881,7 @@ func buildTools() []toolSpec {
 			ro: true,
 			tool: mcpTool{
 				Name:        "slot_status",
-				Description: "Return versioned v1 JSON pool and slot telemetry including states, holders, port mappings, allowed hosts, and Git repo cleanliness.",
+				Description: "Return versioned v1 JSON slot and project status including states, holders, port mappings, allowed hosts, and Git repo cleanliness.",
 				InputSchema: schemaObj(map[string]any{
 					"project": strProp("Optional project filter: owner/repo slug, client path, sticky label, or 8-hex project_key"),
 				}),
@@ -891,7 +965,7 @@ func buildTools() []toolSpec {
 					"session_id":  strProp("Optional session ID stored as sha256"),
 					"slot_id":     strProp("Optional specific slot ID to acquire or reuse"),
 					"ephemeral":   boolProp("Use 15m idle limit and skip rescue archive on release/reap"),
-					"wait":        boolProp("Wait on quota/capacity notification channel until timeout_sec"),
+					"wait":        boolProp("Wait on holder quota notification channel until timeout_sec"),
 					"timeout_sec": intProp("Maximum seconds to wait when wait=true"),
 					"fresh_db":    boolProp("Reset customizations.agentDevcontainer.dataVolumes"),
 					"refresh":     boolProp("Rebuild image with --build-no-cache"),
@@ -1004,7 +1078,7 @@ func buildTools() []toolSpec {
 			ro: false,
 			tool: mcpTool{
 				Name:        "slot_exec",
-				Description: "Run a command inside an active slot via the RAM Admission Queue. Uses the lease_token held internally by agent-devcontainers-orchestrator-mcp for this stdio session; forge tokens are never injected.",
+				Description: "Run a command inside an active slot. Uses the lease_token held internally by agent-devcontainers-orchestrator-mcp for this stdio session; forge tokens are never injected.",
 				InputSchema: schemaObj(map[string]any{
 					"slot_id":     strProp("Active slot_id"),
 					"cwd":         strProp("Optional relative working directory inside /workspaces"),

@@ -50,6 +50,11 @@ type ContainerRAMReader interface {
 	ReadContainerMemoryBytes(ctx context.Context, containerID string, cgroupPath string) int64
 }
 
+// ContainerMemoryPeakReader optionally reads the observed historical memory peak (cgroups v2 memory.peak).
+type ContainerMemoryPeakReader interface {
+	ReadContainerMemoryPeakBytes(ctx context.Context, containerID string, cgroupPath string) int64
+}
+
 type dockerLogsReader struct {
 	dockerBin string
 }
@@ -219,8 +224,12 @@ func (s *Service) PoolStatus(ctx context.Context, projectFilter string) (*contra
 		}
 
 		var ramCur int64
+		var ramObservedPeak int64
 		if s.deps.ContainerRAM != nil && l.PrimaryContainerID != "" {
 			ramCur = s.deps.ContainerRAM.ReadContainerMemoryBytes(ctx, l.PrimaryContainerID, l.CgroupPath)
+			if pr, ok := s.deps.ContainerRAM.(ContainerMemoryPeakReader); ok {
+				ramObservedPeak = pr.ReadContainerMemoryPeakBytes(ctx, l.PrimaryContainerID, l.CgroupPath)
+			}
 		}
 
 		ageSec := int64(0)
@@ -232,22 +241,23 @@ func (s *Service) PoolStatus(ctx context.Context, projectFilter string) (*contra
 		}
 
 		slots = append(slots, contracts.SlotTelemetryV1{
-			SlotID:          l.SlotID,
-			ProjectKey:      l.ProjectKey,
-			ProjectLabel:    l.ProjectLabel,
-			RepoRoot:        l.RepoRoot,
-			State:           l.State,
-			Holder:          l.Holder,
-			SessionSHA256:   l.SessionSHA256,
-			Ephemeral:       l.Ephemeral,
-			CreatedAt:       l.CreatedAt,
-			LastActivityAt:  l.LastActivityAt,
-			LeaseAgeSec:     ageSec,
-			Branch:          primaryBranch,
-			Branches:        branches,
-			RAMCurrentBytes: ramCur,
-			RAMPeakBytes:    l.RAMPeakBytes,
-			RAMLimitBytes:   l.RAMLimitBytes,
+			SlotID:               l.SlotID,
+			ProjectKey:           l.ProjectKey,
+			ProjectLabel:         l.ProjectLabel,
+			RepoRoot:             l.RepoRoot,
+			State:                l.State,
+			Holder:               l.Holder,
+			SessionSHA256:        l.SessionSHA256,
+			Ephemeral:            l.Ephemeral,
+			CreatedAt:            l.CreatedAt,
+			LastActivityAt:       l.LastActivityAt,
+			LeaseAgeSec:          ageSec,
+			Branch:               primaryBranch,
+			Branches:             branches,
+			RAMCurrentBytes:      ramCur,
+			RAMObservedPeakBytes: ramObservedPeak,
+			RAMPeakBytes:         l.RAMPeakBytes,
+			RAMLimitBytes:        l.RAMLimitBytes,
 			ForwardPorts:    copyStringMap(l.ForwardPorts),
 			AllowedHosts:    append([]string(nil), l.AllowedHosts...),
 			Repos:           append([]contracts.RepoStatus(nil), l.Repos...),

@@ -150,11 +150,15 @@ type ExecRequest struct {
 
 // ExecResponse captures command exit status and output from slot execution.
 type ExecResponse struct {
-	SlotID     string `json:"slot_id"`
-	ExitCode   int    `json:"exit_code"`
-	Stdout     string `json:"stdout"`
-	Stderr     string `json:"stderr"`
-	DurationMs int64  `json:"duration_ms"`
+	SlotID               string `json:"slot_id"`
+	ExitCode             int    `json:"exit_code"`
+	Stdout               string `json:"stdout"`
+	Stderr               string `json:"stderr"`
+	DurationMs           int64  `json:"duration_ms"`
+	OOMKilled            bool   `json:"oom_killed,omitempty"`
+	RAMObservedPeakBytes int64  `json:"ram_observed_peak_bytes,omitempty"`
+	RAMLimitBytes        int64  `json:"ram_limit_bytes,omitempty"`
+	RAMHint              string `json:"ram_hint,omitempty"`
 }
 
 // FSOperation names a helper-container slotfs operation.

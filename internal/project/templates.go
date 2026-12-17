@@ -52,10 +52,9 @@ Project Label: %s
 
 ## 1. Memory Budget (`+"`hostRequirements.memory`"+`)
 
-Set `+"`hostRequirements.memory`"+` to the peak of one heaviest concurrent tool chain in one slot plus 20-25%% headroom.
-Do not sum memory requirements of every tool in the repository.
-
-Example: if integration tests run a database, a dev server, and a browser runner concurrently at 3.2 GiB total, set `+"`\"4gb\"`"+`.
+Keep the `+"`\"2gb\"`"+` default until a real run needs more memory.
+To calibrate `+"`hostRequirements.memory`"+` without guessing, run the heaviest build or test command in a slot, read `+"`/sys/fs/cgroup/memory.peak`"+`, and set `+"`hostRequirements.memory`"+` to that peak plus 20-25%% headroom.
+If a command hits OOM (`+"`oom_killed: true`"+`), raise `+"`hostRequirements.memory`"+`, re-measure `+"`/sys/fs/cgroup/memory.peak`"+`, and avoid over-allocating unused headroom.
 
 ## 2. Git Identity and Auth (`+"`profiles.json`"+` and Optional `+"`agent.env`"+`)
 
@@ -139,8 +138,8 @@ func agentsTemplate(projectKey, projectLabel string) string {
 
 ## 3. Memory Sizing (`+"`hostRequirements.memory`"+`)
 
-- Set `+"`hostRequirements.memory`"+` to the peak RAM of one heaviest concurrent toolchain in a single slot plus 20-25%% headroom.
-- Do not add up every tool in the repository if they do not run at the same time.
+- Keep the `+"`\"2gb\"`"+` default unless a real run hits OOM (`+"`oom_killed: true`"+`) or you calibrate from a measured run.
+- Measure real usage by running the heaviest workload in a slot and reading `+"`/sys/fs/cgroup/memory.peak`"+`, then set `+"`hostRequirements.memory`"+` to peak plus 20-25%% headroom.
 
 ## 4. Security Constraints
 

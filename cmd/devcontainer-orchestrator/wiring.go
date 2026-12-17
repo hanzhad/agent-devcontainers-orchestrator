@@ -193,7 +193,7 @@ func buildDaemonHandlers(cfg daemonRuntimeConfig) (*DaemonHandlers, error) {
 		Cache:                 cacheMgr,
 		Rescue:                rescueMgr,
 		Auth:                  authMgr,
-		ContainerRAM:          dcContainerRAMReader{dc: dcRunner},
+		ContainerRAM:          dcContainerRAMReader{dc: dcRunner, cgroupRoot: ramSched.CgroupRoot()},
 		IdleLimitSec:          cfg.IdleLimitSec,
 		EphemeralIdleLimitSec: cfg.EphemeralIdleLimitSec,
 	})
@@ -270,13 +270,13 @@ func envInt64OrDefault(key string, def int64) int64 {
 }
 
 type dcContainerRAMReader struct {
-	dc *devcontainer.Runner
+	dc         *devcontainer.Runner
+	cgroupRoot string
 }
 
 func (r dcContainerRAMReader) ReadContainerMemoryBytes(ctx context.Context, containerID string, cgroupPath string) int64 {
-	if strings.TrimSpace(cgroupPath) != "" {
-		p := filepath.Join("/sys/fs/cgroup", strings.TrimPrefix(cgroupPath, "/"), "memory.current")
-		if raw, err := os.ReadFile(p); err == nil {
+	if dir := scheduler.ResolveContainerCgroupDir(r.cgroupRoot, cgroupPath, containerID); dir != "" {
+		if raw, err := os.ReadFile(filepath.Join(dir, "memory.current")); err == nil {
 			if v, pErr := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64); pErr == nil && v >= 0 {
 				return v
 			}
@@ -285,6 +285,15 @@ func (r dcContainerRAMReader) ReadContainerMemoryBytes(ctx context.Context, cont
 	if r.dc != nil && strings.TrimSpace(containerID) != "" {
 		if _, mem, err := r.dc.StatsCPUAndMem(ctx, containerID); err == nil && mem >= 0 {
 			return mem
+		}
+	}
+	return 0
+}
+
+func (r dcContainerRAMReader) ReadContainerMemoryPeakBytes(_ context.Context, containerID string, cgroupPath string) int64 {
+	if dir := scheduler.ResolveContainerCgroupDir(r.cgroupRoot, cgroupPath, containerID); dir != "" {
+		if peak, ok, err := scheduler.ReadCgroupMemoryPeak(dir); err == nil && ok && peak > 0 {
+			return peak
 		}
 	}
 	return 0

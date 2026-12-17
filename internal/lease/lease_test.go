@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -3066,5 +3067,119 @@ func TestAcquireAgentEnvOverridesLockedProfileForgeSecretKey(t *testing.T) {
 	}
 	if len(gw.started) != 1 || len(dc.upWS) != 1 {
 		t.Fatalf("expected locked-app Acquire to fail before gateway/container start, gw=%v up=%v", gw.started, dc.upWS)
+	}
+}
+
+type oomSimDevcontainer struct {
+	fakeDevcontainer
+	cgroupDir  string
+	triggerOOM bool
+	peakBytes  int64
+	oomCount   int64
+}
+
+func (d *oomSimDevcontainer) Exec(_ context.Context, _ string, _ string, _ []string, _ map[string]string) (int, string, string, error) {
+	if d.triggerOOM {
+		d.oomCount++
+		_ = os.WriteFile(filepath.Join(d.cgroupDir, "memory.events"), []byte(fmt.Sprintf("oom %d\noom_kill %d\n", d.oomCount, d.oomCount)), 0o644)
+		_ = os.WriteFile(filepath.Join(d.cgroupDir, "memory.peak"), []byte(fmt.Sprintf("%d\n", d.peakBytes)), 0o644)
+		return 137, "", "Killed\n", nil
+	}
+	return 0, "ok\n", "", nil
+}
+
+func TestExecDetectsOOMAndOmitsRAMFieldsOnNormalRun(t *testing.T) {
+	ctx := context.Background()
+	stateDir := t.TempDir()
+	projectsRoot := t.TempDir()
+	projRoot := setupTestProject(t, projectsRoot, stateDir)
+	cgDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(cgDir, "memory.events"), []byte("oom 0\noom_kill 0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cgDir, "memory.peak"), []byte("134217728\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	dc := &oomSimDevcontainer{
+		cgroupDir: cgDir,
+		peakBytes: 2 << 30,
+	}
+	mgr := lease.New(lease.Dependencies{
+		StateDir:     stateDir,
+		ProjectMgr:   project.NewManager(projectsRoot, stateDir),
+		Gateway:      &fakeGateway{},
+		Devcontainer: dc,
+		GitOps:       &spyGitOps{},
+		Scheduler:    scheduler.New(scheduler.Config{PoolLimitBytes: 8 << 30}),
+	})
+
+	acq, err := mgr.Acquire(ctx, contracts.AcquireRequest{
+		Project: projRoot,
+		Holder:  "h1",
+		SlotID:  "slot-oom-test",
+	})
+	if err != nil {
+		t.Fatalf("Acquire failed: %v", err)
+	}
+	// Inject cgroup path directly via persisted lease reload so Exec reads our temp cgroup dir.
+	leasePath := filepath.Join(stateDir, "leases", acq.SlotID+".json")
+	raw, err := os.ReadFile(leasePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rec contracts.LeaseRecord
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		t.Fatal(err)
+	}
+	rec.CgroupPath = cgDir
+	updated, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(leasePath, updated, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mgr = lease.New(lease.Dependencies{
+		StateDir:      stateDir,
+		ProjectMgr:    project.NewManager(projectsRoot, stateDir),
+		Gateway:       &fakeGateway{},
+		Devcontainer:  dc,
+		GitOps:        &spyGitOps{},
+		DockerInspect: &fakeInspector{existingCtrs: map[string]bool{rec.PrimaryContainerID: true}},
+		Scheduler:     scheduler.New(scheduler.Config{PoolLimitBytes: 8 << 30}),
+	})
+	if err := mgr.ReconcileStartup(ctx); err != nil {
+		t.Fatalf("ReconcileStartup failed: %v", err)
+	}
+
+	// 1. Normal exec omits all RAM/OOM fields.
+	normalResp, err := mgr.Exec(ctx, contracts.ExecRequest{
+		SlotID:     acq.SlotID,
+		LeaseToken: acq.LeaseToken,
+		Command:    []string{"echo", "ok"},
+	})
+	if err != nil {
+		t.Fatalf("normal Exec failed: %v", err)
+	}
+	normalJSON, _ := json.Marshal(normalResp)
+	for _, field := range []string{"oom_killed", "ram_observed_peak_bytes", "ram_limit_bytes", "ram_hint"} {
+		if strings.Contains(string(normalJSON), field) {
+			t.Fatalf("normal Exec should omit %s, got %s", field, string(normalJSON))
+		}
+	}
+
+	// 2. OOM exec populates OOMKilled, RAMObservedPeakBytes, RAMLimitBytes, and RAMHint.
+	dc.triggerOOM = true
+	oomResp, err := mgr.Exec(ctx, contracts.ExecRequest{
+		SlotID:     acq.SlotID,
+		LeaseToken: acq.LeaseToken,
+		Command:    []string{"heavy-test"},
+	})
+	if err != nil {
+		t.Fatalf("OOM Exec returned unexpected error: %v", err)
+	}
+	if !oomResp.OOMKilled || oomResp.RAMObservedPeakBytes != 2<<30 || oomResp.RAMLimitBytes <= 0 || !strings.Contains(oomResp.RAMHint, "hostRequirements.memory") {
+		t.Fatalf("unexpected OOM ExecResponse: %+v", oomResp)
 	}
 }
