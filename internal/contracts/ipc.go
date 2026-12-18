@@ -165,14 +165,16 @@ type ExecResponse struct {
 type FSOperation string
 
 const (
-	FSOpRead  FSOperation = "read"
-	FSOpGrep  FSOperation = "grep"
-	FSOpGlob  FSOperation = "glob"
-	FSOpDiff  FSOperation = "diff"
-	FSOpWrite FSOperation = "write"
-	FSOpEdit  FSOperation = "edit"
-	FSOpPut   FSOperation = "put"
-	FSOpGet   FSOperation = "get"
+	FSOpRead    FSOperation = "read"
+	FSOpGrep    FSOperation = "grep"
+	FSOpGlob    FSOperation = "glob"
+	FSOpDiff    FSOperation = "diff"
+	FSOpLog     FSOperation = "log"
+	FSOpCompare FSOperation = "compare"
+	FSOpWrite   FSOperation = "write"
+	FSOpEdit    FSOperation = "edit"
+	FSOpPut     FSOperation = "put"
+	FSOpGet     FSOperation = "get"
 )
 
 // SlotFSRequest carries parameters for any slotfs operation on a slot or @main.
@@ -191,19 +193,30 @@ type SlotFSRequest struct {
 	ExpectedSHA256 string      `json:"expected_sha256,omitempty"`
 	DataBase64     string      `json:"data_base64,omitempty"`
 	MaxBytes       int64       `json:"max_bytes,omitempty"`
+	BaseRef        string      `json:"base_ref,omitempty"`
+	BaseOID        string      `json:"base_oid,omitempty"`
+	HeadOID        string      `json:"head_oid,omitempty"`
+}
+
+// CommitInfo describes a single commit returned by slotfs log.
+type CommitInfo struct {
+	SHA     string   `json:"sha"`
+	Message string   `json:"message"`
+	Parents []string `json:"parents,omitempty"`
 }
 
 // SlotFSResponse returns structured output from a slotfs operation.
 type SlotFSResponse struct {
-	Target     string   `json:"target"`
-	Path       string   `json:"path,omitempty"`
-	Content    string   `json:"content,omitempty"`
-	DataBase64 string   `json:"data_base64,omitempty"`
-	SHA256     string   `json:"sha256,omitempty"`
-	Matches    []string `json:"matches,omitempty"`
-	Diff       string   `json:"diff,omitempty"`
-	SizeBytes  int64    `json:"size_bytes,omitempty"`
-	Truncated  bool     `json:"truncated,omitempty"`
+	Target     string       `json:"target"`
+	Path       string       `json:"path,omitempty"`
+	Content    string       `json:"content,omitempty"`
+	DataBase64 string       `json:"data_base64,omitempty"`
+	SHA256     string       `json:"sha256,omitempty"`
+	Matches    []string     `json:"matches,omitempty"`
+	Diff       string       `json:"diff,omitempty"`
+	Commits    []CommitInfo `json:"commits,omitempty"`
+	SizeBytes  int64        `json:"size_bytes,omitempty"`
+	Truncated  bool         `json:"truncated,omitempty"`
 }
 
 // LeaseCheckRequest verifies that a session still holds an active lease on a slot.

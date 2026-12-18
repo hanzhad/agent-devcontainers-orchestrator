@@ -560,14 +560,14 @@ func cliFS(ctx context.Context, args []string, getClient func(string) contracts.
 	project := fsFlags.String("project", "", "project path, label, or key (required for @main)")
 	stdinJSON := fsFlags.Bool("stdin-json", false, "read SlotFSRequest parameters from stdin JSON")
 	jsonOut := fsFlags.Bool("json", false, "output JSON")
-	fsUsage := "Usage: devcontainer-orchestrator fs <read|grep|glob|diff|write|edit|put|get> <slot_id|@main> [flags]"
+	fsUsage := "Usage: devcontainer-orchestrator fs <read|grep|glob|diff|log|compare|write|edit|put|get> <slot_id|@main> [flags]"
 
 	if (len(args) > 0 && isHelpFlag(args[0])) || (len(args) >= 2 && isHelpFlag(args[1])) {
 		printFlagUsage(stdout, fsUsage, fsFlags)
 		return 0, nil
 	}
 	if len(args) < 2 {
-		return 1, contracts.NewError(contracts.ErrInvalidArgument, "usage: devcontainer-orchestrator fs <read|grep|glob|diff|write|edit|put|get> <slot_id|@main> [--project <path>] --stdin-json")
+		return 1, contracts.NewError(contracts.ErrInvalidArgument, "usage: devcontainer-orchestrator fs <read|grep|glob|diff|log|compare|write|edit|put|get> <slot_id|@main> [--project <path>] --stdin-json")
 	}
 	op := contracts.FSOperation(args[0])
 	target := args[1]
