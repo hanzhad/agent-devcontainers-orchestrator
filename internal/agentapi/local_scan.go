@@ -1,4 +1,4 @@
-package main
+package agentapi
 
 import (
 	"bufio"
@@ -22,11 +22,11 @@ var (
 	localWinDriveRe  = regexp.MustCompile(`^[A-Za-z]:(/|\\|$)`)
 )
 
-// prepareAcquireRequest validates any caller-supplied devcontainer_files and, when
+// PrepareAcquireRequest validates any caller-supplied devcontainer_files and, when
 // inline_json == "", config_source != "remote", and len(devcontainer_files) == 0,
 // resolves the host project directory to auto-scan .devcontainer/ and extract a
 // sanitized ProjectRemoteHint from .git/config.
-func prepareAcquireRequest(req contracts.AcquireRequest, workspaceRoot string) (contracts.AcquireRequest, error) {
+func PrepareAcquireRequest(req contracts.AcquireRequest, workspaceRoot string) (contracts.AcquireRequest, error) {
 	if len(req.DevcontainerFiles) > 0 {
 		sanitized, err := config.ValidateAndSanitizeDevcontainerFiles(req.DevcontainerFiles)
 		if err != nil {

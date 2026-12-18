@@ -330,6 +330,15 @@ func dispatchIPC(ctx context.Context, daemonCtx context.Context, h *DaemonHandle
 		if err := unmarshal(&in); err != nil {
 			return nil, err
 		}
+		if isMutatingFSOp(in.Op) && in.SlotID != "" && in.SlotID != "@main" {
+			if auth, ok := h.Lease.(interface {
+				AuthorizeMutation(slotID, sessionID string, operator bool) error
+			}); ok {
+				if err := auth.AuthorizeMutation(in.SlotID, in.SessionID, in.Operator); err != nil {
+					return nil, err
+				}
+			}
+		}
 		return h.SlotFS.Execute(ctx, in)
 
 	case contracts.MethodLeaseCheck:
@@ -535,6 +544,15 @@ func dispatchIPC(ctx context.Context, daemonCtx context.Context, h *DaemonHandle
 
 	default:
 		return nil, contracts.NewError(contracts.ErrInvalidArgument, fmt.Sprintf("unknown IPC method %q", req.Method))
+	}
+}
+
+func isMutatingFSOp(op contracts.FSOperation) bool {
+	switch op {
+	case contracts.FSOpWrite, contracts.FSOpEdit, contracts.FSOpPut:
+		return true
+	default:
+		return false
 	}
 }
 

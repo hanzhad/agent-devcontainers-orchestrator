@@ -7,12 +7,14 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/agentapi"
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/contracts"
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/operator"
 )
@@ -25,6 +27,7 @@ type stubEngineClient struct {
 	lastRelease  *contracts.ReleaseRequest
 	lastExec     *contracts.ExecRequest
 	lastClone    *contracts.ProjectCloneRequest
+	lastFS       *contracts.SlotFSRequest
 	slots        []contracts.SlotTelemetryV1
 	blockAcquire chan struct{}
 	acquireCtxCh chan context.Context
@@ -66,7 +69,7 @@ func (s *stubEngineClient) Call(ctx context.Context, method string, req any, res
 		out := resp.(*contracts.AcquireResponse)
 		out.SlotID = "slot-1"
 		out.Holder = r.Holder
-		out.LeaseToken = "tok-1"
+		out.LeaseToken = "tok-internal-secret"
 		out.State = contracts.SlotStateActive
 		return nil
 	case contracts.MethodResume:
@@ -75,8 +78,12 @@ func (s *stubEngineClient) Call(ctx context.Context, method string, req any, res
 		s.lastResume = &r
 		s.mu.Unlock()
 		out := resp.(*contracts.ResumeResponse)
-		out.SlotID = r.Target
-		out.LeaseToken = "tok-resumed"
+		if r.SlotID != "" {
+			out.SlotID = r.SlotID
+		} else {
+			out.SlotID = r.Target
+		}
+		out.LeaseToken = "tok-resumed-secret"
 		out.Holder = r.Holder
 		out.State = contracts.SlotStateActive
 		return nil
@@ -115,13 +122,16 @@ func (s *stubEngineClient) Call(ctx context.Context, method string, req any, res
 		return nil
 	case contracts.MethodFS:
 		r := req.(contracts.SlotFSRequest)
+		s.mu.Lock()
+		s.lastFS = &r
+		s.mu.Unlock()
 		if r.Path == "bad.json" {
 			return contracts.NewError(contracts.ErrConfigValidation, "forbidden initializeCommand").
 				WithLocation(".devcontainer/devcontainer.json", 4, "initializeCommand").
 				WithHint("Move setup into onCreateCommand.")
 		}
 		out := resp.(*contracts.SlotFSResponse)
-		out.Target = r.Target
+		out.Target = r.SlotID
 		out.Path = r.Path
 		out.Content = "hello"
 		return nil
@@ -154,6 +164,81 @@ func runStdioSession(t *testing.T, srv *mcpServer, requests ...string) map[strin
 	return resps
 }
 
+func normalizeJSON(t *testing.T, v any) any {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatalf("marshal failed: %v", err)
+	}
+	var out any
+	if err := json.Unmarshal(b, &out); err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+	return out
+}
+
+func TestAgentMCP_ParityWithAgentAPICatalog(t *testing.T) {
+	client := &stubEngineClient{}
+
+	for _, tc := range []struct {
+		name     string
+		readOnly bool
+		want     []agentapi.ActionSpec
+	}{
+		{name: "rw", readOnly: false, want: agentapi.Actions()},
+		{name: "ro", readOnly: true, want: agentapi.ActionsForMode(true)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := newMCPServer(serverConfig{ReadOnly: tc.readOnly}, client)
+			resps := runStdioSession(t, srv, `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`)
+			listBytes, _ := json.Marshal(resps["1"].Result)
+			var listRes struct {
+				Tools []mcpTool `json:"tools"`
+			}
+			if err := json.Unmarshal(listBytes, &listRes); err != nil {
+				t.Fatalf("decode tools/list: %v", err)
+			}
+			if len(listRes.Tools) != len(tc.want) {
+				t.Fatalf("tools/list count = %d, want %d", len(listRes.Tools), len(tc.want))
+			}
+			for i, spec := range tc.want {
+				got := listRes.Tools[i]
+				if got.Name != spec.Name {
+					t.Fatalf("tool[%d].Name = %q, want %q", i, got.Name, spec.Name)
+				}
+				if got.Description != spec.Description {
+					t.Fatalf("tool %q description mismatch", spec.Name)
+				}
+				if !reflect.DeepEqual(normalizeJSON(t, got.InputSchema), normalizeJSON(t, spec.InputSchema())) {
+					t.Fatalf("tool %q inputSchema mismatch:\ngot:  %#v\nwant: %#v", spec.Name, got.InputSchema, spec.InputSchema())
+				}
+				if strings.HasPrefix(got.Name, "slot_") || strings.HasPrefix(got.Name, "operator_") || got.Name == "rescue_purge" || got.Name == "auth_unlock" {
+					t.Fatalf("forbidden tool name exposed in MCP tools/list: %q", got.Name)
+				}
+				if props, ok := got.InputSchema["properties"].(map[string]any); ok {
+					for _, forbiddenProp := range []string{"lease_token", "old_text", "new_text", "operator"} {
+						if _, exists := props[forbiddenProp]; exists {
+							t.Fatalf("tool %q must not expose forbidden property %q", got.Name, forbiddenProp)
+						}
+					}
+				}
+			}
+		})
+	}
+
+	// Operator, rescue_purge, and legacy slot_* names are rejected on tools/call.
+	rwSrv := newMCPServer(serverConfig{ReadOnly: false}, client)
+	for i, forbidden := range []string{"operator_pool", "operator_logs", "operator_pause", "operator_quota", "operator_cache_prune", "rescue_purge", "slot_read", "slot_exec"} {
+		resps := runStdioSession(t, rwSrv, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":`+mustJSONString(t, forbidden)+`,"arguments":{}}}`)
+		b, _ := json.Marshal(resps["1"].Result)
+		var res mcpCallResult
+		_ = json.Unmarshal(b, &res)
+		if !res.IsError || !strings.Contains(res.Content[0].Text, string(contracts.ErrInvalidArgument)) {
+			t.Fatalf("case %d (%s): expected ERR_INVALID_ARGUMENT, got %+v", i, forbidden, res)
+		}
+	}
+}
+
 func TestAgentMCP_ROAndRWModes(t *testing.T) {
 	client := &stubEngineClient{}
 
@@ -162,8 +247,8 @@ func TestAgentMCP_ROAndRWModes(t *testing.T) {
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`,
 		`{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}`,
 		`{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`,
-		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"slot_write","arguments":{"target":"slot-1","path":"a.txt","content":"x"}}}`,
-		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"slot_read","arguments":{"target":"@main","project":"demo","path":"a.txt"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"write","arguments":{"slot_id":"slot-1","path":"a.txt","content":"x"}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"read","arguments":{"slot_id":"@main","project":"demo","path":"a.txt"}}}`,
 	)
 
 	// Notification produces no response -> 4 responses total
@@ -190,59 +275,60 @@ func TestAgentMCP_ROAndRWModes(t *testing.T) {
 		}
 	}
 
-	// tools/list in --ro mode exposes only 6 read-only tools
+	// tools/list in --ro mode exposes only AccessRead tools
 	listBytes, _ := json.Marshal(resps["2"].Result)
 	var listRes struct {
 		Tools []mcpTool `json:"tools"`
 	}
 	_ = json.Unmarshal(listBytes, &listRes)
-	if len(listRes.Tools) != 6 {
-		t.Fatalf("expected 6 --ro tools, got %d", len(listRes.Tools))
+	wantRO := agentapi.ActionsForMode(true)
+	if len(listRes.Tools) != len(wantRO) {
+		t.Fatalf("expected %d --ro tools, got %d", len(wantRO), len(listRes.Tools))
 	}
 	for _, tool := range listRes.Tools {
-		if tool.Name == "acquire" || tool.Name == "slot_write" || tool.Name == "slot_exec" {
+		if tool.Name == "acquire" || tool.Name == "write" || tool.Name == "exec" {
 			t.Fatalf("mutating tool %q must not appear in --ro tools/list", tool.Name)
 		}
 	}
 
-	// Calling slot_write in --ro returns isError: true
+	// Calling write in --ro returns isError: true with ERR_HOLDER_FORBIDDEN
 	callWriteBytes, _ := json.Marshal(resps["3"].Result)
 	var callWrite mcpCallResult
 	_ = json.Unmarshal(callWriteBytes, &callWrite)
-	if !callWrite.IsError || !strings.Contains(callWrite.Content[0].Text, "disabled in --ro mode") {
-		t.Fatalf("expected --ro error for slot_write, got %+v", callWrite)
+	if !callWrite.IsError || !strings.Contains(callWrite.Content[0].Text, string(contracts.ErrHolderForbidden)) {
+		t.Fatalf("expected --ro error for write, got %+v", callWrite)
 	}
 
-	// Calling slot_read succeeds
+	// Calling read succeeds
 	callReadBytes, _ := json.Marshal(resps["4"].Result)
 	var callRead mcpCallResult
 	_ = json.Unmarshal(callReadBytes, &callRead)
 	if callRead.IsError {
-		t.Fatalf("expected slot_read to succeed, got %+v", callRead)
+		t.Fatalf("expected read to succeed, got %+v", callRead)
 	}
 
-	// --rw exposes all 28 tools (including project_clone)
+	// --rw exposes all 22 agent tools
 	rwSrv := newMCPServer(serverConfig{ReadOnly: false}, client)
 	rwResps := runStdioSession(t, rwSrv, `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`)
 	listBytes, _ = json.Marshal(rwResps["1"].Result)
 	listRes = struct{ Tools []mcpTool `json:"tools"` }{}
 	_ = json.Unmarshal(listBytes, &listRes)
-	if len(listRes.Tools) != 28 {
-		t.Fatalf("expected 28 --rw tools, got %d", len(listRes.Tools))
+	if len(listRes.Tools) != 22 {
+		t.Fatalf("expected 22 --rw tools, got %d", len(listRes.Tools))
 	}
 	foundClone := false
 	for _, tool := range listRes.Tools {
 		if tool.Name == "project_clone" {
 			foundClone = true
 		}
-		if tool.Name == "slot_exec" {
+		if tool.Name == "exec" {
 			props := tool.InputSchema["properties"].(map[string]any)
 			if _, hasTok := props["lease_token"]; hasTok {
-				t.Fatalf("slot_exec schema must NOT expose lease_token property")
+				t.Fatalf("exec schema must NOT expose lease_token property")
 			}
 			reqList := tool.InputSchema["required"].([]any)
 			if len(reqList) != 2 || reqList[0] != "slot_id" || reqList[1] != "command" {
-				t.Fatalf("unexpected slot_exec required fields: %v", reqList)
+				t.Fatalf("unexpected exec required fields: %v", reqList)
 			}
 		}
 	}
@@ -260,14 +346,13 @@ func TestAgentMCP_HolderPrefixEnforcement(t *testing.T) {
 	}
 
 	srv := newMCPServer(serverConfig{ReadOnly: false, HolderPrefix: "alice"}, client)
-	srv.setLeaseToken("slot-alice", "tok-alice")
 	resps := runStdioSession(t, srv,
-		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"acquire","arguments":{"project":"demo","holder":"chat-9"}}}`,
-		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"release","arguments":{"slot_id":"slot-bob","holder":"bob/chat-1"}}}`,
-		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"park","arguments":{"slot_id":"slot-bob","holder":"bob/chat-1"}}}`,
-		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"slot_exec","arguments":{"slot_id":"slot-bob","command":["ls"]}}}`,
-		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"resume","arguments":{"target":"slot-bob","holder":"chat-9"}}}`,
-		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"slot_exec","arguments":{"slot_id":"slot-alice","command":["ls"]}}}`,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"acquire","arguments":{"project":"demo","holder":"chat-9","session_id":"s-alice"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"release","arguments":{"slot_id":"slot-bob","holder":"bob/chat-1","session_id":"s-alice"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"park","arguments":{"slot_id":"slot-bob","holder":"bob/chat-1","session_id":"s-alice"}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"exec","arguments":{"slot_id":"slot-bob","session_id":"s-alice","command":["ls"]}}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"resume","arguments":{"slot_id":"slot-bob","holder":"chat-9","session_id":"s-alice"}}}`,
+		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"exec","arguments":{"slot_id":"slot-alice","session_id":"s-alice","command":["ls"]}}}`,
 	)
 
 	if client.lastAcquire == nil || client.lastAcquire.Holder != "alice/chat-9" {
@@ -296,10 +381,10 @@ func TestAgentMCP_HolderPrefixEnforcement(t *testing.T) {
 	var res6 mcpCallResult
 	_ = json.Unmarshal(b6, &res6)
 	if res6.IsError {
-		t.Fatalf("expected alice slot_exec to succeed, got %+v", res6)
+		t.Fatalf("expected alice exec to succeed, got %+v", res6)
 	}
 	relResps := runStdioSession(t, srv,
-		`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"release","arguments":{"slot_id":"slot-alice","holder":"chat-1"}}}`,
+		`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"release","arguments":{"slot_id":"slot-alice","holder":"chat-1","session_id":"s-alice"}}}`,
 	)
 	b7, _ := json.Marshal(relResps["7"].Result)
 	var res7 mcpCallResult
@@ -357,7 +442,7 @@ func TestAgentMCP_ActionableErrorFormatting(t *testing.T) {
 	client := &stubEngineClient{}
 	srv := newMCPServer(serverConfig{ReadOnly: true}, client)
 	resps := runStdioSession(t, srv,
-		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"slot_read","arguments":{"target":"slot-1","path":"bad.json"}}}`,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read","arguments":{"slot_id":"slot-1","path":"bad.json"}}}`,
 	)
 	b, _ := json.Marshal(resps["1"].Result)
 	var res mcpCallResult
@@ -371,7 +456,7 @@ func TestAgentMCP_ActionableErrorFormatting(t *testing.T) {
 	}
 }
 
-func TestAgentMCP_LeaseTokenKeptInSessionMemory(t *testing.T) {
+func TestAgentMCP_StatelessSessionNoLeaseTokenAndEditFormat(t *testing.T) {
 	client := &stubEngineClient{
 		slots: []contracts.SlotTelemetryV1{
 			{SlotID: "slot-1", Holder: "h1", State: contracts.SlotStateActive},
@@ -379,87 +464,86 @@ func TestAgentMCP_LeaseTokenKeptInSessionMemory(t *testing.T) {
 	}
 	srv := newMCPServer(serverConfig{ReadOnly: false}, client)
 
-	// 1. slot_exec before acquire fails with ERR_LEASE_TOKEN_INVALID
-	preResps := runStdioSession(t, srv,
-		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"slot_exec","arguments":{"slot_id":"slot-1","command":["echo","hi"]}}}`,
-	)
-	b, _ := json.Marshal(preResps["1"].Result)
-	var preExec mcpCallResult
-	_ = json.Unmarshal(b, &preExec)
-	if !preExec.IsError || !strings.Contains(preExec.Content[0].Text, string(contracts.ErrLeaseTokenInvalid)) {
-		t.Fatalf("expected ERR_LEASE_TOKEN_INVALID before acquire, got %+v", preExec)
-	}
-
-	// 2. acquire strips lease_token from LLM output and stores it in session memory
+	// 1. acquire strips lease_token from LLM output
 	acqResps := runStdioSession(t, srv,
-		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"acquire","arguments":{"project":"demo","holder":"h1"}}}`,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"acquire","arguments":{"project":"demo","holder":"h1","session_id":"sess-1","root_session_id":"coord-1"}}}`,
 	)
-	b, _ = json.Marshal(acqResps["2"].Result)
+	b, _ := json.Marshal(acqResps["1"].Result)
 	var acqRes mcpCallResult
 	_ = json.Unmarshal(b, &acqRes)
 	if acqRes.IsError {
 		t.Fatalf("acquire failed: %+v", acqRes)
 	}
-	if strings.Contains(acqRes.Content[0].Text, "lease_token") || strings.Contains(acqRes.Content[0].Text, "tok-1") {
+	if strings.Contains(acqRes.Content[0].Text, "lease_token") || strings.Contains(acqRes.Content[0].Text, "tok-internal-secret") {
 		t.Fatalf("acquire output must NOT expose lease_token to LLM, got: %s", acqRes.Content[0].Text)
 	}
+	if client.lastAcquire == nil || client.lastAcquire.SessionID != "sess-1" || client.lastAcquire.RootSessionID != "coord-1" {
+		t.Fatalf("expected session_id and root_session_id forwarded, got %+v", client.lastAcquire)
+	}
 
-	// 3. slot_exec succeeds using session-stored token
-	execResps := runStdioSession(t, srv,
-		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"slot_exec","arguments":{"slot_id":"slot-1","command":["echo","ok"]}}}`,
+	// 2. exec works statelessly on a fresh mcpServer instance with session_id (no in-memory leaseTokens map)
+	freshSrv := newMCPServer(serverConfig{ReadOnly: false}, client)
+	execResps := runStdioSession(t, freshSrv,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"exec","arguments":{"slot_id":"slot-1","session_id":"sess-1","command":["echo","ok"]}}}`,
 	)
-	b, _ = json.Marshal(execResps["3"].Result)
+	b, _ = json.Marshal(execResps["2"].Result)
 	var execRes mcpCallResult
 	_ = json.Unmarshal(b, &execRes)
 	if execRes.IsError {
-		t.Fatalf("expected slot_exec to succeed using session token, got %+v", execRes)
+		t.Fatalf("expected stateless exec to succeed, got %+v", execRes)
 	}
-	if client.lastExec == nil || client.lastExec.LeaseToken != "tok-1" {
-		t.Fatalf("expected agent-devcontainers-orchestrator-mcp to inject tok-1 internally, got %+v", client.lastExec)
-	}
-
-	// 4. release clears session token; subsequent slot_exec fails with ERR_LEASE_TOKEN_INVALID
-	relResps := runStdioSession(t, srv,
-		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"release","arguments":{"slot_id":"slot-1","holder":"h1"}}}`,
-	)
-	b, _ = json.Marshal(relResps["4"].Result)
-	var relRes mcpCallResult
-	_ = json.Unmarshal(b, &relRes)
-	if relRes.IsError {
-		t.Fatalf("release failed: %+v", relRes)
+	if client.lastExec == nil || client.lastExec.SessionID != "sess-1" || client.lastExec.LeaseToken != "" {
+		t.Fatalf("expected exec with session_id=sess-1 and empty lease_token, got %+v", client.lastExec)
 	}
 
-	postResps := runStdioSession(t, srv,
-		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"slot_exec","arguments":{"slot_id":"slot-1","command":["echo","after"]}}}`,
+	// 3. exec rejects lease_token argument
+	badExecResps := runStdioSession(t, freshSrv,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"exec","arguments":{"slot_id":"slot-1","lease_token":"tok","command":["echo","no"]}}}`,
 	)
-	b, _ = json.Marshal(postResps["5"].Result)
-	var postExec mcpCallResult
-	_ = json.Unmarshal(b, &postExec)
-	if !postExec.IsError || !strings.Contains(postExec.Content[0].Text, string(contracts.ErrLeaseTokenInvalid)) {
-		t.Fatalf("expected ERR_LEASE_TOKEN_INVALID after release, got %+v", postExec)
+	b, _ = json.Marshal(badExecResps["3"].Result)
+	var badExec mcpCallResult
+	_ = json.Unmarshal(b, &badExec)
+	if !badExec.IsError {
+		t.Fatalf("expected exec with lease_token to be rejected, got %+v", badExec)
 	}
 
-	// 5. resume also stores token internally and strips lease_token from LLM output
-	resResps := runStdioSession(t, srv,
-		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"resume","arguments":{"target":"slot-1","holder":"h1"}}}`,
+	// 4. resume strips lease_token from LLM output
+	resResps := runStdioSession(t, freshSrv,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"resume","arguments":{"slot_id":"slot-1","holder":"h1","session_id":"sess-2","takeover":true}}}`,
 	)
-	b, _ = json.Marshal(resResps["6"].Result)
+	b, _ = json.Marshal(resResps["4"].Result)
 	var resCall mcpCallResult
 	_ = json.Unmarshal(b, &resCall)
-	if resCall.IsError || strings.Contains(resCall.Content[0].Text, "lease_token") || strings.Contains(resCall.Content[0].Text, "tok-resumed") {
+	if resCall.IsError || strings.Contains(resCall.Content[0].Text, "lease_token") || strings.Contains(resCall.Content[0].Text, "tok-resumed-secret") {
 		t.Fatalf("resume output must succeed and NOT expose lease_token, got %+v", resCall)
 	}
-	exec2Resps := runStdioSession(t, srv,
-		`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"slot_exec","arguments":{"slot_id":"slot-1","command":["pwd"]}}}`,
+	if client.lastResume == nil || !client.lastResume.Takeover {
+		t.Fatalf("expected resume takeover forwarded, got %+v", client.lastResume)
+	}
+
+	// 5. edit rejects old_text/new_text and accepts {target, replacement} and {edits: [{target, replacement}]}
+	editResps := runStdioSession(t, freshSrv,
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"edit","arguments":{"slot_id":"slot-1","path":"a.txt","expected_sha256":"abc","old_text":"a","new_text":"b"}}}`,
+		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"edit","arguments":{"slot_id":"slot-1","session_id":"sess-1","path":"a.txt","expected_sha256":"abc","target":"a","replacement":"b"}}}`,
+		`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"edit","arguments":{"slot_id":"slot-1","session_id":"sess-1","path":"a.txt","expected_sha256":"abc","edits":[{"target":"a","replacement":"b"},{"target":"c","replacement":"d"}]}}}`,
 	)
-	b, _ = json.Marshal(exec2Resps["7"].Result)
-	var exec2Res mcpCallResult
-	_ = json.Unmarshal(b, &exec2Res)
-	if exec2Res.IsError || client.lastExec.LeaseToken != "tok-resumed" {
-		t.Fatalf("expected resumed session token injection, got res=%+v lastExec=%+v", exec2Res, client.lastExec)
+	var oldEditRes, singleEditRes, batchEditRes mcpCallResult
+	b5, _ := json.Marshal(editResps["5"].Result)
+	_ = json.Unmarshal(b5, &oldEditRes)
+	if !oldEditRes.IsError {
+		t.Fatalf("expected edit with old_text/new_text to be rejected, got %+v", oldEditRes)
+	}
+	b6, _ := json.Marshal(editResps["6"].Result)
+	_ = json.Unmarshal(b6, &singleEditRes)
+	if singleEditRes.IsError {
+		t.Fatalf("expected edit with target/replacement to succeed, got %+v", singleEditRes)
+	}
+	b7, _ := json.Marshal(editResps["7"].Result)
+	_ = json.Unmarshal(b7, &batchEditRes)
+	if batchEditRes.IsError {
+		t.Fatalf("expected edit with edits array to succeed, got %+v", batchEditRes)
 	}
 }
-
 
 func TestAgentMCP_HolderPrefixBlocksSlotFSMutations(t *testing.T) {
 	client := &stubEngineClient{
@@ -471,20 +555,20 @@ func TestAgentMCP_HolderPrefixBlocksSlotFSMutations(t *testing.T) {
 	srv := newMCPServer(serverConfig{ReadOnly: false, HolderPrefix: "team-b"}, client)
 
 	resps := runStdioSession(t, srv,
-		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"slot_write","arguments":{"target":"slot-team-a","path":"README.md","content":"pwn"}}}`,
-		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"slot_edit","arguments":{"target":"slot-team-a","path":"README.md","expected_sha256":"abc","old_text":"a","new_text":"b"}}}`,
-		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"slot_put","arguments":{"target":"slot-team-a","path":"bin.dat","data_base64":"YWI="}}}`,
-		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"slot_write","arguments":{"target":"slot-team-b","path":"README.md","content":"ok"}}}`,
-		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"slot_read","arguments":{"target":"slot-team-a","path":"README.md"}}}`,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"write","arguments":{"slot_id":"slot-team-a","path":"README.md","content":"pwn"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"edit","arguments":{"slot_id":"slot-team-a","path":"README.md","expected_sha256":"abc","target":"a","replacement":"b"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"put","arguments":{"slot_id":"slot-team-a","path":"bin.dat","data_base64":"YWI="}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"write","arguments":{"slot_id":"slot-team-b","path":"README.md","content":"ok"}}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"read","arguments":{"slot_id":"slot-team-a","path":"README.md"}}}`,
 	)
 
 	for _, tc := range []struct {
 		id   string
 		name string
 	}{
-		{"1", "slot_write"},
-		{"2", "slot_edit"},
-		{"3", "slot_put"},
+		{"1", "write"},
+		{"2", "edit"},
+		{"3", "put"},
 	} {
 		b, _ := json.Marshal(resps[tc.id].Result)
 		var res mcpCallResult
@@ -738,7 +822,6 @@ func TestAgentMCP_LocalDevcontainerScan(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(bareRepo, ".devcontainer", "devcontainer.json"), []byte(`{"image":"alpine:3.20"}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	// owner-a/bare-app conflicts with other-org/bare-app -> must NOT scan bareRepo
 	client.lastAcquire = nil
 	_ = runStdioSession(t, srv,
 		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"acquire","arguments":{"project":"owner-a/bare-app","holder":"h1"}}}`,
@@ -746,7 +829,6 @@ func TestAgentMCP_LocalDevcontainerScan(t *testing.T) {
 	if len(client.lastAcquire.DevcontainerFiles) != 0 {
 		t.Fatalf("conflicting origin must not attach bare-app .devcontainer, got %+v", client.lastAcquire.DevcontainerFiles)
 	}
-	// bare name "bare-app" matches
 	_ = runStdioSession(t, srv,
 		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"acquire","arguments":{"project":"bare-app","holder":"h1"}}}`,
 	)
@@ -803,7 +885,6 @@ func TestAgentMCP_LocalDevcontainerScan(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// 6a. .devcontainer itself is a symlink
 		symRepo := filepath.Join(t.TempDir(), "sym-dc")
 		if err := os.MkdirAll(symRepo, 0o755); err != nil {
 			t.Fatal(err)
@@ -821,7 +902,6 @@ func TestAgentMCP_LocalDevcontainerScan(t *testing.T) {
 			t.Fatalf("expected ERR_PATH_ESCAPE when .devcontainer is symlink, got %+v", r)
 		}
 
-		// 6b. Entry inside .devcontainer is a symlink
 		symFileRepo := filepath.Join(t.TempDir(), "sym-entry")
 		if err := os.MkdirAll(filepath.Join(symFileRepo, ".devcontainer"), 0o755); err != nil {
 			t.Fatal(err)
@@ -841,7 +921,6 @@ func TestAgentMCP_LocalDevcontainerScan(t *testing.T) {
 			t.Fatalf("expected ERR_PATH_ESCAPE when file inside .devcontainer is symlink, got %+v", r)
 		}
 
-		// 6c. Case-insensitive config_source="REMOTE" / " remote " skips local scan (including symlinked .devcontainer)
 		for _, csVal := range []string{"REMOTE", " remote "} {
 			client.lastAcquire = nil
 			remResp := runStdioSession(t, srv,
@@ -861,7 +940,6 @@ func TestAgentMCP_LocalDevcontainerScan(t *testing.T) {
 }
 
 func TestAgentMCP_LocalScanWorktreeAndQuotedOrigin(t *testing.T) {
-	// 1. Git worktree .git file -> gitdir -> commondir -> config with double-quoted url
 	wsRoot := t.TempDir()
 	mainGitDir := filepath.Join(t.TempDir(), "main-repo.git")
 	wtGitDir := filepath.Join(mainGitDir, "worktrees", "feat-a")
@@ -907,7 +985,6 @@ func TestAgentMCP_LocalScanWorktreeAndQuotedOrigin(t *testing.T) {
 		t.Fatalf("expected worktree .devcontainer scanned, got %+v", client.lastAcquire.DevcontainerFiles)
 	}
 
-	// 2. Single-quoted url and relative gitdir in .git file (without commondir)
 	wsRoot2 := t.TempDir()
 	subRepo := filepath.Join(wsRoot2, "quoted-app")
 	subGitDir := filepath.Join(subRepo, ".git-meta")
@@ -944,21 +1021,20 @@ func TestAgentMCP_LocalScanWorktreeAndQuotedOrigin(t *testing.T) {
 		t.Fatalf("expected .devcontainer scanned, got %+v", client.lastAcquire.DevcontainerFiles)
 	}
 
-	// 3. Direct call to prepareAcquireRequest with case-insensitive config_source="REMOTE" on non-symlink dir
-	req, err := prepareAcquireRequest(contracts.AcquireRequest{
+	req, err := agentapi.PrepareAcquireRequest(contracts.AcquireRequest{
 		Project:      subRepo,
 		Holder:       "h1",
 		ConfigSource: contracts.ConfigSourceMode(" remote "),
 	}, wsRoot2)
 	if err != nil {
-		t.Fatalf("prepareAcquireRequest unexpected error: %v", err)
+		t.Fatalf("PrepareAcquireRequest unexpected error: %v", err)
 	}
 	if len(req.DevcontainerFiles) != 0 || req.ProjectRemoteHint != "" {
 		t.Fatalf("expected remote config_source to skip local scan, got %+v", req)
 	}
 }
 
-func TestMCPSlotStatusOmitsOperatorTelemetryAndToolDocsClean(t *testing.T) {
+func TestMCPStatusOmitsOperatorTelemetryAndToolDocsClean(t *testing.T) {
 	client := &stubEngineClient{
 		slots: []contracts.SlotTelemetryV1{
 			{
@@ -977,11 +1053,9 @@ func TestMCPSlotStatusOmitsOperatorTelemetryAndToolDocsClean(t *testing.T) {
 	srv := newMCPServer(serverConfig{ReadOnly: false}, client)
 	resps := runStdioSession(t, srv,
 		`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`,
-		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"slot_status","arguments":{}}}`,
-		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"operator_pool","arguments":{}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"status","arguments":{}}}`,
 	)
 
-	// Verify tool descriptions do not leak RAM Admission Queue or capacity hints.
 	listBytes, _ := json.Marshal(resps["1"].Result)
 	var listRes struct {
 		Tools []mcpTool `json:"tools"`
@@ -990,8 +1064,8 @@ func TestMCPSlotStatusOmitsOperatorTelemetryAndToolDocsClean(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, tl := range listRes.Tools {
-		if tl.Name == "slot_exec" && strings.Contains(tl.Description, "RAM Admission Queue") {
-			t.Fatalf("slot_exec description still mentions RAM Admission Queue: %q", tl.Description)
+		if tl.Name == "exec" && strings.Contains(tl.Description, "RAM Admission Queue") {
+			t.Fatalf("exec description still mentions RAM Admission Queue: %q", tl.Description)
 		}
 		if tl.Name == "acquire" {
 			b, _ := json.Marshal(tl.InputSchema)
@@ -1001,12 +1075,11 @@ func TestMCPSlotStatusOmitsOperatorTelemetryAndToolDocsClean(t *testing.T) {
 		}
 	}
 
-	// Verify slot_status omits operator telemetry fields.
 	var statusRes mcpCallResult
 	b2, _ := json.Marshal(resps["2"].Result)
 	_ = json.Unmarshal(b2, &statusRes)
 	if statusRes.IsError || len(statusRes.Content) == 0 {
-		t.Fatalf("slot_status failed: %+v", statusRes)
+		t.Fatalf("status failed: %+v", statusRes)
 	}
 	statusText := statusRes.Content[0].Text
 	for _, forbidden := range []string{
@@ -1015,25 +1088,11 @@ func TestMCPSlotStatusOmitsOperatorTelemetryAndToolDocsClean(t *testing.T) {
 		`"ram_current_bytes"`, `"ram_peak_bytes"`, `"ram_limit_bytes"`, `"ram_observed_peak_bytes"`,
 	} {
 		if strings.Contains(statusText, forbidden) {
-			t.Fatalf("slot_status must not expose operator field %s:\n%s", forbidden, statusText)
+			t.Fatalf("status must not expose operator field %s:\n%s", forbidden, statusText)
 		}
 	}
 	if !strings.Contains(statusText, `"slot-1"`) {
-		t.Fatalf("slot_status missing slot-1:\n%s", statusText)
-	}
-
-	// Verify operator_pool retains full PoolStatusV1 telemetry including ram_observed_peak_bytes.
-	var poolRes mcpCallResult
-	b3, _ := json.Marshal(resps["3"].Result)
-	_ = json.Unmarshal(b3, &poolRes)
-	if poolRes.IsError || len(poolRes.Content) == 0 {
-		t.Fatalf("operator_pool failed: %+v", poolRes)
-	}
-	poolText := poolRes.Content[0].Text
-	for _, required := range []string{`"pool_limit_bytes"`, `"ram_observed_peak_bytes"`, `"ram_peak_bytes"`} {
-		if !strings.Contains(poolText, required) {
-			t.Fatalf("operator_pool missing %s:\n%s", required, poolText)
-		}
+		t.Fatalf("status missing slot-1:\n%s", statusText)
 	}
 }
 

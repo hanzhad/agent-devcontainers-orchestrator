@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/agentapi"
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/cache"
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/contracts"
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/gateway"
@@ -36,6 +37,7 @@ func main() {
 
 	var exitCode int
 	var err error
+	var handledJSONErr bool
 
 	switch args[0] {
 	case "daemon":
@@ -51,10 +53,13 @@ func main() {
 		return
 	default:
 		exitCode, err = runCLI(ctx, args)
+		handledJSONErr = hasJSONFlag(args)
 	}
 
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "%s\n", formatCLIError(err))
+		if !handledJSONErr {
+			fmt.Fprintf(os.Stderr, "%s\n", formatCLIError(err))
+		}
 		if exitCode == 0 {
 			exitCode = 1
 		}
@@ -153,21 +158,15 @@ Daemon & Helpers:
   slotfs-helper        Run isolated helper-container file operations
   cache-prune-helper   Run isolated helper-container LRU cache pruner
 
-CLI Commands (via Unix socket IPC):
-  auth-unlock          Read RAM forge or signing secret from stdin for a key or project
-  doctor               Verify engine and project configuration health
-  init                        Generate .devcontainer/agent-devcontainer/ templates
-  project create|clone|sync   Create, clone, or import a project repository in PROJECTS_ROOT
-  set-remote                  Configure origin remote URL on a project
-  acquire                     Acquire or create an isolated active slot
-  release                     Release or discard a slot lease
-  park                        Park an active slot while preserving its workspace
-  resume                      Resume a slot, rescue archive, or branch
-  exec                        Execute a command in an active slot via Admission Queue
-  fs                          Execute slotfs operations on a slot or @main
-  lease-check                 Verify active session lease ownership
-  status                      Show versioned v1 pool and slot status
-  ipc                         Bridge one JSON IPC request/response between stdio and Unix socket
-  operator             Operator controls and neutral v1 lifecycle API (pool, status, fs, acquire, resume, park, release, exec, lease-check, logs, pause, quota, cache, rescue)
-  rescue               Inspect, annotate, list, or purge rescue archives`)
+Agent Commands (stateless, unified with MCP):`)
+	for _, spec := range agentapi.Actions() {
+		fmt.Fprintf(w, "  %-20s %s\n", spec.Name, spec.Description)
+	}
+	fmt.Fprintln(w, `
+Operator & Utility Commands (TTY-guarded where privileged):
+  auth-unlock          Read RAM forge or signing secret from stdin for a key or project (requires owner TTY)
+  operator             Operator controls (pool, status, fs, acquire, resume, park, release, exec, lease-check, logs, pause, quota, cache, rescue; requires owner TTY)
+  rescue               Inspect, annotate, list, or purge rescue archives (purge requires owner TTY)
+  lease-check          Verify active session lease ownership
+  ipc                  Bridge one JSON IPC request/response between stdio and Unix socket`)
 }

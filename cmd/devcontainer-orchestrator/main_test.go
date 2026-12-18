@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/agentapi"
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/auth"
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/config"
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/contracts"
@@ -120,7 +122,7 @@ type fakeFS struct {
 
 func (f *fakeFS) Execute(_ context.Context, req contracts.SlotFSRequest) (*contracts.SlotFSResponse, error) {
 	f.lastReq = req
-	return &contracts.SlotFSResponse{Target: req.Target, Path: req.Path, Content: "main-content"}, nil
+	return &contracts.SlotFSResponse{Target: req.SlotID, Path: req.Path, Content: "main-content"}, nil
 }
 
 type fakeProj struct{}
@@ -255,24 +257,28 @@ func TestUnixSocketIPC_PermissionsAndCLIRoundTrip(t *testing.T) {
 	}
 
 	ctx := context.Background()
+	t.Setenv("DEVCONTAINER_ORCHESTRATOR_SOCKET", sockPath)
 
-	// acquire with flags
+	// acquire with flags (no --socket on agent commands; never emits lease_token)
 	var out, errOut bytes.Buffer
 	code, err := runCLIWithClient(ctx, []string{
-		"acquire", "--socket", sockPath, "--project", "demo", "--holder", "alice/chat-1",
+		"acquire", "--project", "demo", "--holder", "alice/chat-1", "--session", "sess-1", "--root-session", "coord-1",
 		"--ephemeral", "--wait", "--timeout", "30s", "--allow-host", "api.example.com", "--json",
 	}, nil, strings.NewReader(""), &out, &errOut)
 	if err != nil || code != 0 {
 		t.Fatalf("acquire failed: code=%d err=%v", code, err)
 	}
-	if leaseMock.lastAcquire.Holder != "alice/chat-1" || !leaseMock.lastAcquire.Ephemeral || leaseMock.lastAcquire.TimeoutSec != 30 {
+	if leaseMock.lastAcquire.Holder != "alice/chat-1" || !leaseMock.lastAcquire.Ephemeral || leaseMock.lastAcquire.TimeoutSec != 30 || leaseMock.lastAcquire.SessionID != "sess-1" || leaseMock.lastAcquire.RootSessionID != "coord-1" {
 		t.Fatalf("unexpected acquire request: %+v", leaseMock.lastAcquire)
 	}
+	if strings.Contains(out.String(), "lease_token") || strings.Contains(out.String(), "tok-123") {
+		t.Fatalf("acquire leaked lease_token in stdout: %s", out.String())
+	}
 
-	// release with positional slot_id BEFORE flags
+	// release with explicit --slot
 	out.Reset()
 	code, err = runCLIWithClient(ctx, []string{
-		"release", "slot-1", "--socket", sockPath, "--holder", "alice/chat-1", "--discard", "--json",
+		"release", "--slot", "slot-1", "--holder", "alice/chat-1", "--session", "sess-1", "--discard", "--json",
 	}, nil, strings.NewReader(""), &out, &errOut)
 	if err != nil || code != 0 {
 		t.Fatalf("release failed: code=%d err=%v", code, err)
@@ -281,11 +287,11 @@ func TestUnixSocketIPC_PermissionsAndCLIRoundTrip(t *testing.T) {
 		t.Fatalf("unexpected release request: %+v", leaseMock.lastRelease)
 	}
 
-	// exec propagates exit code, stdout, stderr, and preserves flags after --
+	// exec propagates exit code, stdout, stderr, and preserves flags after -- (no --lease-token)
 	out.Reset()
 	errOut.Reset()
 	code, err = runCLIWithClient(ctx, []string{
-		"exec", "slot-1", "--socket", sockPath, "--lease-token", "tok-123", "--cwd", "sub", "--", "go", "test", "-race", "./...",
+		"exec", "--slot", "slot-1", "--session", "sess-1", "--cwd", "sub", "--", "go", "test", "-race", "./...",
 	}, nil, strings.NewReader(""), &out, &errOut)
 	if err != nil || code != 7 {
 		t.Fatalf("expected exit code 7, got code=%d err=%v", code, err)
@@ -293,21 +299,26 @@ func TestUnixSocketIPC_PermissionsAndCLIRoundTrip(t *testing.T) {
 	if out.String() != "out\n" || errOut.String() != "err\n" {
 		t.Fatalf("unexpected exec output: out=%q err=%q", out.String(), errOut.String())
 	}
-	if strings.Join(leaseMock.lastExec.Command, " ") != "go test -race ./..." {
-		t.Fatalf("unexpected exec command: %v", leaseMock.lastExec.Command)
+	if strings.Join(leaseMock.lastExec.Command, " ") != "go test -race ./..." || leaseMock.lastExec.SessionID != "sess-1" || leaseMock.lastExec.LeaseToken != "" {
+		t.Fatalf("unexpected exec request: %+v", leaseMock.lastExec)
 	}
 
-	// fs read @main --stdin-json
+	// read --slot @main --stdin-json
 	out.Reset()
 	code, err = runCLIWithClient(ctx, []string{
-		"fs", "read", "@main", "--socket", sockPath, "--project", "demo", "--stdin-json",
+		"read", "--slot", "@main", "--project", "demo", "--stdin-json",
 	}, nil, strings.NewReader(`{"path":"README.md","start_line":1}`), &out, &errOut)
 	if err != nil || code != 0 {
-		t.Fatalf("fs read failed: code=%d err=%v", code, err)
+		t.Fatalf("read failed: code=%d err=%v", code, err)
 	}
-	if fsMock.lastReq.Op != contracts.FSOpRead || fsMock.lastReq.Target != "@main" || fsMock.lastReq.Path != "README.md" {
+	if fsMock.lastReq.Op != contracts.FSOpRead || fsMock.lastReq.SlotID != "@main" || fsMock.lastReq.Path != "README.md" {
 		t.Fatalf("unexpected fs request: %+v", fsMock.lastReq)
 	}
+
+	// Enable simulated owner TTY for operator & auth-unlock commands
+	origTTY := hasOwnerTTY
+	hasOwnerTTY = func() bool { return true }
+	defer func() { hasOwnerTTY = origTTY }()
 
 	// auth-unlock reads token from stdin for --project
 	out.Reset()
@@ -407,6 +418,10 @@ func TestOperatorSubcommandsAndOwnerRepoFilter(t *testing.T) {
 	sockPath := startTestIPCServer(t, handlers)
 	ctx := context.Background()
 
+	origTTY := hasOwnerTTY
+	hasOwnerTTY = func() bool { return true }
+	defer func() { hasOwnerTTY = origTTY }()
+
 	var out, errOut bytes.Buffer
 
 	// operator status resolves owner/repo and client path to ProjectKey
@@ -467,10 +482,13 @@ func TestOperatorSubcommandsAndOwnerRepoFilter(t *testing.T) {
 	out.Reset()
 	errOut.Reset()
 	code, err = runCLIWithClient(ctx, []string{
-		"operator", "exec", "slot-1", "--socket", sockPath, "--lease-token", "tok-123", "--json", "--", "echo", "hi",
+		"operator", "exec", "slot-1", "--socket", sockPath, "--json", "--", "echo", "hi",
 	}, nil, strings.NewReader(""), &out, &errOut)
 	if err != nil || code != 7 {
 		t.Fatalf("operator exec failed: code=%d err=%v", code, err)
+	}
+	if !leaseMock.lastExec.Operator {
+		t.Fatalf("expected operator exec to set Operator=true")
 	}
 	var execResp contracts.ExecResponse
 	if err := json.Unmarshal(out.Bytes(), &execResp); err != nil || execResp.ExitCode != 7 {
@@ -629,27 +647,8 @@ func TestCLISubcommandHelp(t *testing.T) {
 	cases := [][]string{
 		{"--help"},
 		{"-h"},
-		{"acquire", "--help"},
-		{"acquire", "-h"},
-		{"exec", "--help"},
-		{"exec", "-h"},
-		{"park", "--help"},
-		{"resume", "--help"},
-		{"release", "--help"},
-		{"fs", "--help"},
-		{"fs", "-h"},
-		{"fs", "read", "--help"},
-		{"fs", "read", "@main", "--help"},
-		{"init", "--help"},
-		{"doctor", "--help"},
-		{"status", "--help"},
 		{"auth-unlock", "--help"},
-		{"set-remote", "--help"},
 		{"lease-check", "--help"},
-		{"project", "--help"},
-		{"project", "create", "--help"},
-		{"project", "clone", "--help"},
-		{"project", "sync", "--help"},
 		{"ipc", "--help"},
 		{"operator", "--help"},
 		{"operator", "pool", "--help"},
@@ -665,6 +664,13 @@ func TestCLISubcommandHelp(t *testing.T) {
 		{"rescue", "annotate", "--help"},
 		{"rescue", "purge", "--help"},
 	}
+	for _, spec := range agentapi.Actions() {
+		cases = append(cases, []string{spec.Name, "--help"})
+	}
+
+	origTTY := hasOwnerTTY
+	hasOwnerTTY = func() bool { return true }
+	defer func() { hasOwnerTTY = origTTY }()
 
 	client := &noopEngineClient{}
 	for _, args := range cases {
@@ -685,28 +691,28 @@ func TestCLIStdinJSON_BOMAndDecodeError(t *testing.T) {
 	client := &noopEngineClient{}
 	ctx := context.Background()
 
-	// 1. fs --stdin-json strips leading UTF-8 BOM
+	// 1. read --stdin-json strips leading UTF-8 BOM
 	var out, errOut bytes.Buffer
 	bomFS := "\xef\xbb\xbf" + `{"path":"README.md","start_line":1}`
 	code, err := runCLIWithClient(ctx, []string{
-		"fs", "read", "@main", "--project", "demo", "--stdin-json",
+		"read", "--slot", "@main", "--project", "demo", "--stdin-json",
 	}, client, strings.NewReader(bomFS), &out, &errOut)
 	if err != nil || code != 0 {
-		t.Fatalf("fs with UTF-8 BOM failed: code=%d err=%v", code, err)
+		t.Fatalf("read with UTF-8 BOM failed: code=%d err=%v", code, err)
 	}
 	fsReq, ok := client.lastReq.(contracts.SlotFSRequest)
-	if !ok || fsReq.Path != "README.md" || fsReq.StartLine != 1 {
+	if !ok || fsReq.SlotID != "@main" || fsReq.Path != "README.md" || fsReq.StartLine != 1 {
 		t.Fatalf("unexpected SlotFSRequest: %#v", client.lastReq)
 	}
 
-	// 2. project sync --stdin-json strips leading UTF-8 BOM
+	// 2. project_sync --stdin-json strips leading UTF-8 BOM
 	out.Reset()
 	bomSync := "\xef\xbb\xbf" + `{"name":"demo","remote_url":"https://example.com/demo.git"}`
 	code, err = runCLIWithClient(ctx, []string{
-		"project", "sync", "--stdin-json",
+		"project_sync", "--stdin-json",
 	}, client, strings.NewReader(bomSync), &out, &errOut)
 	if err != nil || code != 0 {
-		t.Fatalf("project sync with UTF-8 BOM failed: code=%d err=%v", code, err)
+		t.Fatalf("project_sync with UTF-8 BOM failed: code=%d err=%v", code, err)
 	}
 	syncReq, ok := client.lastReq.(contracts.ProjectSyncRequest)
 	if !ok || syncReq.Name != "demo" {
@@ -716,10 +722,10 @@ func TestCLIStdinJSON_BOMAndDecodeError(t *testing.T) {
 	// 3. Invalid JSON includes underlying decode error in returned message
 	out.Reset()
 	code, err = runCLIWithClient(ctx, []string{
-		"fs", "read", "@main", "--project", "demo", "--stdin-json",
+		"read", "--slot", "@main", "--project", "demo", "--stdin-json",
 	}, client, strings.NewReader(`{not-valid-json`), &out, &errOut)
 	if code == 0 || !contracts.IsCode(err, contracts.ErrInvalidArgument) {
-		t.Fatalf("expected ErrInvalidArgument for invalid fs JSON, got code=%d err=%v", code, err)
+		t.Fatalf("expected ErrInvalidArgument for invalid read JSON, got code=%d err=%v", code, err)
 	}
 	if !strings.Contains(err.Error(), "invalid character") {
 		t.Fatalf("expected underlying JSON decode error in message, got %q", err.Error())
@@ -727,10 +733,10 @@ func TestCLIStdinJSON_BOMAndDecodeError(t *testing.T) {
 
 	out.Reset()
 	code, err = runCLIWithClient(ctx, []string{
-		"project", "sync", "--stdin-json",
+		"project_sync", "--stdin-json",
 	}, client, strings.NewReader(`{not-valid-json`), &out, &errOut)
 	if code == 0 || !contracts.IsCode(err, contracts.ErrInvalidArgument) {
-		t.Fatalf("expected ErrInvalidArgument for invalid project sync JSON, got code=%d err=%v", code, err)
+		t.Fatalf("expected ErrInvalidArgument for invalid project_sync JSON, got code=%d err=%v", code, err)
 	}
 	if !strings.Contains(err.Error(), "invalid character") {
 		t.Fatalf("expected underlying JSON decode error in message, got %q", err.Error())
@@ -1079,10 +1085,11 @@ func TestProjectClone_DaemonAndCLI(t *testing.T) {
 	sockPath := startTestIPCServer(t, &DaemonHandlers{
 		Project: projMock,
 	})
+	t.Setenv("DEVCONTAINER_ORCHESTRATOR_SOCKET", sockPath)
 
 	var out, errOut bytes.Buffer
 	code, err := runCLIWithClient(context.Background(), []string{
-		"project", "clone", "acme/demo", "--socket", sockPath, "--json",
+		"project_clone", "--repo", "acme/demo", "--json",
 	}, nil, strings.NewReader(""), &out, &errOut)
 	if err != nil || code != 0 {
 		t.Fatalf("project clone failed: code=%d err=%v", code, err)
@@ -1209,5 +1216,279 @@ func TestDoctorChecks_ProfileBackedRepo(t *testing.T) {
 	idChk, ok = findCheck(resp, "auth_identity")
 	if !ok || idChk.Status != "fail" || !strings.Contains(idChk.Hint, "profiles.json") {
 		t.Fatalf("expected auth_identity fail with profiles.json hint, got ok=%v chk=%+v", ok, idChk)
+	}
+}
+
+func TestContractParity_ActionSpecAndCLIFlags(t *testing.T) {
+	actions := agentapi.Actions()
+	if len(actions) != 22 {
+		t.Fatalf("expected 22 agent actions, got %d", len(actions))
+	}
+
+	forbiddenFlags := []string{"socket", "lease-token", "old-text", "new-text", "operator"}
+
+	for _, spec := range actions {
+		fsFlags, _, flagToParam, _, _ := buildAgentFlagSet(spec)
+
+		// Every ParamSpec must be bound to its primary CLI flag and all aliases.
+		for _, p := range spec.Params {
+			primary := p.PrimaryCLIFlag()
+			if fsFlags.Lookup(primary) == nil {
+				t.Fatalf("action %q missing primary CLI flag --%s for param %q", spec.Name, primary, p.Name)
+			}
+			if flagToParam[primary] != p.Name {
+				t.Fatalf("action %q flag --%s mapped to %q, want %q", spec.Name, primary, flagToParam[primary], p.Name)
+			}
+			for _, alias := range p.CLIAliases {
+				if fsFlags.Lookup(alias) == nil {
+					t.Fatalf("action %q missing alias CLI flag --%s for param %q", spec.Name, alias, p.Name)
+				}
+			}
+		}
+
+		// Every agent action must support --json and reject forbidden flags.
+		if fsFlags.Lookup("json") == nil {
+			t.Fatalf("action %q missing --json flag", spec.Name)
+		}
+		for _, bad := range forbiddenFlags {
+			if fsFlags.Lookup(bad) != nil {
+				t.Fatalf("action %q must NOT expose forbidden CLI flag --%s", spec.Name, bad)
+			}
+		}
+
+		// InputSchema properties must match ActionSpec.Params 1:1.
+		schema := spec.InputSchema()
+		props, _ := schema["properties"].(map[string]any)
+		if len(props) != len(spec.Params) {
+			t.Fatalf("action %q schema properties=%d != params=%d", spec.Name, len(props), len(spec.Params))
+		}
+	}
+
+	// Verify stable error codes contract.
+	codeSet := map[contracts.ErrorCode]bool{}
+	for _, c := range agentapi.StableErrorCodes() {
+		codeSet[c] = true
+	}
+	for _, req := range []contracts.ErrorCode{
+		contracts.ErrDevcontainerMissing,
+		contracts.ErrRAMLocked,
+		contracts.ErrForeignSession,
+		contracts.ErrSlotBusy,
+		contracts.ErrCASMismatch,
+		contracts.ErrHolderForbidden,
+		contracts.ErrInvalidArgument,
+	} {
+		if !codeSet[req] {
+			t.Fatalf("missing stable error code %q", req)
+		}
+	}
+}
+
+func TestAgentCLI_ForbiddenFlagsAndExplicitSlot(t *testing.T) {
+	client := &noopEngineClient{}
+	ctx := context.Background()
+
+	// --socket and --lease-token rejected on agent commands
+	for _, args := range [][]string{
+		{"status", "--socket", "/tmp/evil.sock"},
+		{"acquire", "--holder", "alice", "--socket", "/tmp/evil.sock"},
+		{"exec", "--slot", "s1", "--lease-token", "tok", "--", "ls"},
+		{"write", "--slot", "s1", "--socket", "/tmp/evil.sock", "--path", "a.txt", "--content", "x"},
+	} {
+		var out, errOut bytes.Buffer
+		code, err := runCLIWithClient(ctx, args, client, strings.NewReader(""), &out, &errOut)
+		if code == 0 || !contracts.IsCode(err, contracts.ErrInvalidArgument) {
+			t.Fatalf("args=%v expected ErrInvalidArgument, got code=%d err=%v", args, code, err)
+		}
+	}
+
+	// Explicit --slot required on read/glob/grep/diff/get/write/edit/put/exec/park/release
+	slotRequiredCases := [][]string{
+		{"read", "--path", "README.md"},
+		{"glob", "--pattern", "*.go"},
+		{"grep", "--pattern", "func"},
+		{"diff"},
+		{"get", "--path", "bin.dat"},
+		{"write", "--path", "a.txt", "--content", "hi"},
+		{"edit", "--path", "a.txt", "--expected-sha256", "abc", "--target", "x", "--replacement", "y"},
+		{"put", "--path", "a.bin", "--data-b64", "YWJj"},
+		{"exec", "--", "ls"},
+		{"park", "--holder", "alice"},
+		{"release", "--holder", "alice"},
+	}
+	for _, args := range slotRequiredCases {
+		var out, errOut bytes.Buffer
+		code, err := runCLIWithClient(ctx, args, client, strings.NewReader(""), &out, &errOut)
+		if code == 0 || !contracts.IsCode(err, contracts.ErrInvalidArgument) {
+			t.Fatalf("args=%v expected ErrInvalidArgument without --slot, got code=%d err=%v", args, code, err)
+		}
+	}
+}
+
+func TestAgentCLI_SafeContentTransfer(t *testing.T) {
+	client := &noopEngineClient{}
+	ctx := context.Background()
+
+	special := "line1 \"quotes\" 'single' $VAR > /dev/null\nline2\tback\\slash\n"
+
+	// 1. write --content-b64
+	var out, errOut bytes.Buffer
+	b64 := base64.StdEncoding.EncodeToString([]byte(special))
+	code, err := runCLIWithClient(ctx, []string{
+		"write", "--slot", "s1", "--session", "sess-1", "--path", "script.sh", "--content-b64", b64, "--json",
+	}, client, strings.NewReader(""), &out, &errOut)
+	if err != nil || code != 0 {
+		t.Fatalf("write --content-b64 failed: code=%d err=%v", code, err)
+	}
+	req := client.lastReq.(contracts.SlotFSRequest)
+	if req.Op != contracts.FSOpWrite || req.SlotID != "s1" || req.SessionID != "sess-1" || req.Content != special {
+		t.Fatalf("unexpected write --content-b64 req: %+v", req)
+	}
+
+	// 2. write --stdin
+	out.Reset()
+	code, err = runCLIWithClient(ctx, []string{
+		"write", "--slot", "s1", "--session", "sess-1", "--path", "script.sh", "--stdin",
+	}, client, strings.NewReader(special), &out, &errOut)
+	if err != nil || code != 0 {
+		t.Fatalf("write --stdin failed: code=%d err=%v", code, err)
+	}
+	req = client.lastReq.(contracts.SlotFSRequest)
+	if req.Content != special {
+		t.Fatalf("unexpected write --stdin content: %q", req.Content)
+	}
+
+	// 3. edit --patch-b64 (single target/replacement)
+	out.Reset()
+	singlePatch, _ := json.Marshal(map[string]any{"target": "old $X > a", "replacement": special})
+	code, err = runCLIWithClient(ctx, []string{
+		"edit", "--slot", "s1", "--session", "sess-1", "--path", "f.go", "--expected-sha256", "deadbeef",
+		"--patch-b64", base64.StdEncoding.EncodeToString(singlePatch),
+	}, client, strings.NewReader(""), &out, &errOut)
+	if err != nil || code != 0 {
+		t.Fatalf("edit --patch-b64 single failed: code=%d err=%v", code, err)
+	}
+	req = client.lastReq.(contracts.SlotFSRequest)
+	if req.Op != contracts.FSOpEdit || req.EditTarget != "old $X > a" || req.Replacement != special || req.ExpectedSHA256 != "deadbeef" {
+		t.Fatalf("unexpected edit single req: %+v", req)
+	}
+
+	// 4. edit --patch-b64 (batch edits)
+	out.Reset()
+	batchPatch, _ := json.Marshal(map[string]any{
+		"edits": []map[string]string{
+			{"target": "a", "replacement": "b"},
+			{"target": "c", "replacement": special},
+		},
+	})
+	code, err = runCLIWithClient(ctx, []string{
+		"edit", "--slot", "s1", "--session", "sess-1", "--path", "f.go", "--expected-sha256", "deadbeef",
+		"--patch-b64", base64.StdEncoding.EncodeToString(batchPatch),
+	}, client, strings.NewReader(""), &out, &errOut)
+	if err != nil || code != 0 {
+		t.Fatalf("edit --patch-b64 batch failed: code=%d err=%v", code, err)
+	}
+	req = client.lastReq.(contracts.SlotFSRequest)
+	if len(req.Edits) != 2 || req.Edits[1].Replacement != special {
+		t.Fatalf("unexpected edit batch req: %+v", req.Edits)
+	}
+
+	// 5. edit --patch-b64 rejects legacy old_text/new_text
+	legacyPatch, _ := json.Marshal(map[string]any{"old_text": "a", "new_text": "b"})
+	code, err = runCLIWithClient(ctx, []string{
+		"edit", "--slot", "s1", "--path", "f.go", "--expected-sha256", "deadbeef",
+		"--patch-b64", base64.StdEncoding.EncodeToString(legacyPatch),
+	}, client, strings.NewReader(""), &out, &errOut)
+	if code == 0 || !contracts.IsCode(err, contracts.ErrInvalidArgument) {
+		t.Fatalf("expected ErrInvalidArgument for legacy old_text/new_text in --patch-b64, got code=%d err=%v", code, err)
+	}
+
+	// 6. edit --stdin-json
+	out.Reset()
+	code, err = runCLIWithClient(ctx, []string{
+		"edit", "--slot", "s1", "--session", "sess-1", "--path", "f.go", "--expected-sha256", "deadbeef", "--stdin-json",
+	}, client, strings.NewReader(`{"edits":[{"target":"foo","replacement":"bar"}]}`), &out, &errOut)
+	if err != nil || code != 0 {
+		t.Fatalf("edit --stdin-json failed: code=%d err=%v", code, err)
+	}
+	req = client.lastReq.(contracts.SlotFSRequest)
+	if len(req.Edits) != 1 || req.Edits[0].Target != "foo" || req.Edits[0].Replacement != "bar" {
+		t.Fatalf("unexpected edit --stdin-json req: %+v", req.Edits)
+	}
+
+	// 7. put --stdin encodes raw bytes to data_base64
+	out.Reset()
+	rawBin := []byte{0x00, 0x01, 0xfe, 0xff}
+	code, err = runCLIWithClient(ctx, []string{
+		"put", "--slot", "s1", "--session", "sess-1", "--path", "blob.bin", "--stdin",
+	}, client, bytes.NewReader(rawBin), &out, &errOut)
+	if err != nil || code != 0 {
+		t.Fatalf("put --stdin failed: code=%d err=%v", code, err)
+	}
+	req = client.lastReq.(contracts.SlotFSRequest)
+	if req.Op != contracts.FSOpPut || req.DataBase64 != base64.StdEncoding.EncodeToString(rawBin) {
+		t.Fatalf("unexpected put --stdin req: %+v", req)
+	}
+}
+
+func TestAgentCLI_JSONErrorOutput(t *testing.T) {
+	client := &noopEngineClient{}
+	var out, errOut bytes.Buffer
+	code, err := runCLIWithClient(context.Background(), []string{
+		"read", "--path", "README.md", "--json",
+	}, client, strings.NewReader(""), &out, &errOut)
+	if code == 0 || err == nil {
+		t.Fatalf("expected non-zero exit and error, got code=%d err=%v", code, err)
+	}
+	var parsed map[string]any
+	if uErr := json.Unmarshal(bytes.TrimSpace(errOut.Bytes()), &parsed); uErr != nil {
+		t.Fatalf("expected structured JSON error on stderr, got %q (err=%v)", errOut.String(), uErr)
+	}
+	for _, field := range []string{"code", "message", "hint", "retryable"} {
+		if _, ok := parsed[field]; !ok {
+			t.Fatalf("JSON error missing field %q: %s", field, errOut.String())
+		}
+	}
+	if parsed["code"] != string(contracts.ErrInvalidArgument) {
+		t.Fatalf("expected code=%s, got %v", contracts.ErrInvalidArgument, parsed["code"])
+	}
+}
+
+func TestOwnerTTYGuard(t *testing.T) {
+	client := &noopEngineClient{}
+	ctx := context.Background()
+
+	origTTY := hasOwnerTTY
+	defer func() { hasOwnerTTY = origTTY }()
+
+	// Without owner TTY: auth-unlock, operator, operator-*, rescue purge, rescue_purge must fail with ERR_HOLDER_FORBIDDEN.
+	hasOwnerTTY = func() bool { return false }
+	blockedCases := [][]string{
+		{"auth-unlock", "--key", "k1", "--json"},
+		{"operator", "pause", "--on", "--json"},
+		{"operator-pause", "--on", "--json"},
+		{"rescue", "purge", "arc-1", "--json"},
+		{"rescue_purge", "--archive-id", "arc-1", "--json"},
+	}
+	for _, args := range blockedCases {
+		var out, errOut bytes.Buffer
+		code, err := runCLIWithClient(ctx, args, client, strings.NewReader("secret\n"), &out, &errOut)
+		if code == 0 || !contracts.IsCode(err, contracts.ErrHolderForbidden) {
+			t.Fatalf("args=%v without TTY: expected ErrHolderForbidden, got code=%d err=%v", args, code, err)
+		}
+		var errObj map[string]any
+		if uErr := json.Unmarshal(bytes.TrimSpace(errOut.Bytes()), &errObj); uErr != nil || errObj["code"] != string(contracts.ErrHolderForbidden) {
+			t.Fatalf("args=%v expected JSON ERR_HOLDER_FORBIDDEN on stderr, got %q (err=%v)", args, errOut.String(), uErr)
+		}
+	}
+
+	// With owner TTY: auth-unlock with piped stdin secret succeeds!
+	hasOwnerTTY = func() bool { return true }
+	var out, errOut bytes.Buffer
+	code, err := runCLIWithClient(ctx, []string{
+		"auth-unlock", "--key", "k1", "--json",
+	}, client, strings.NewReader("piped-secret-token\n"), &out, &errOut)
+	if err != nil || code != 0 {
+		t.Fatalf("auth-unlock with TTY and piped stdin failed: code=%d err=%v", code, err)
 	}
 }

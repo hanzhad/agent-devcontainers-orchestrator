@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/agentapi"
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/contracts"
 )
 
@@ -726,7 +727,7 @@ func (e *archTestEnv) unlockRAMKey(t *testing.T, key, kind, secret string) {
 		args = append(args, "--kind", kind)
 	}
 	args = append(args, "--json")
-	_, stderr, code := runCLI(t, e.orchestratorBin, secret+"\n", args...)
+	_, stderr, code := runOperatorCLIWithPTY(t, e.orchestratorBin, nil, secret+"\n", args...)
 	if code != 0 {
 		t.Fatalf("auth-unlock --key %s failed (code=%d): %s", key, code, stderr)
 	}
@@ -1425,13 +1426,13 @@ func TestArchRedesign_EndToEndAcceptance(t *testing.T) {
 		_ = mcp.rpc(t, 1, "initialize", map[string]any{})
 
 		// A. @main auto-clones uncloned repo
-		txt, isErr := mcp.callTool(t, 2, "slot_read", map[string]any{
-			"target":  "@main",
+		txt, isErr := mcp.callTool(t, 2, "read", map[string]any{
+			"slot_id": "@main",
 			"project": "hanzhad/stream-repo",
 			"path":    "file.txt",
 		})
 		if isErr || !strings.Contains(txt, "v1") {
-			t.Fatalf("@main auto-clone slot_read failed: isErr=%v txt=%s", isErr, txt)
+			t.Fatalf("@main auto-clone read failed: isErr=%v txt=%s", isErr, txt)
 		}
 
 		// B. Push new remote commit -> @main auto-fetches it
@@ -1442,8 +1443,8 @@ func TestArchRedesign_EndToEndAcceptance(t *testing.T) {
 		runGit(t, seedStream, "commit", "-m", "v2")
 		runGit(t, seedStream, "push", "origin", "main")
 
-		txt, isErr = mcp.callTool(t, 3, "slot_read", map[string]any{
-			"target":  "@main",
+		txt, isErr = mcp.callTool(t, 3, "read", map[string]any{
+			"slot_id": "@main",
 			"project": "hanzhad/stream-repo",
 			"path":    "file.txt",
 		})
@@ -1452,14 +1453,14 @@ func TestArchRedesign_EndToEndAcceptance(t *testing.T) {
 		}
 
 		// C. @main read-only enforcement
-		txt, isErr = mcp.callTool(t, 4, "slot_write", map[string]any{
-			"target":  "@main",
+		txt, isErr = mcp.callTool(t, 4, "write", map[string]any{
+			"slot_id": "@main",
 			"project": "hanzhad/stream-repo",
 			"path":    "file.txt",
 			"content": "hack",
 		})
 		if !isErr || !strings.Contains(txt, string(contracts.ErrReadOnlyRepo)) {
-			t.Fatalf("expected ERR_READ_ONLY_REPO on @main slot_write, got isErr=%v txt=%s", isErr, txt)
+			t.Fatalf("expected ERR_READ_ONLY_REPO on @main write, got isErr=%v txt=%s", isErr, txt)
 		}
 
 		// D. project_clone initial clone & refresh fetch
@@ -1492,8 +1493,8 @@ func TestArchRedesign_EndToEndAcceptance(t *testing.T) {
 		if clone2.Cloned {
 			t.Fatalf("expected Cloned=false on second project_clone, got %+v", clone2)
 		}
-		txt, isErr = mcp.callTool(t, 7, "slot_read", map[string]any{
-			"target":  "@main",
+		txt, isErr = mcp.callTool(t, 7, "read", map[string]any{
+			"slot_id": "@main",
 			"project": "hanzhad/clone-only-repo",
 			"path":    "hello.txt",
 		})
@@ -1517,9 +1518,9 @@ func TestArchRedesign_EndToEndAcceptance(t *testing.T) {
 		if acq.DevcontainerSource != "inline" || acq.SlotID == "" {
 			t.Fatalf("expected devcontainer_source=inline and non-empty slot_id, got %+v", acq)
 		}
-		txt, isErr = mcp.callTool(t, 9, "slot_read", map[string]any{
-			"target": acq.SlotID,
-			"path":   "stream-repo/file.txt",
+		txt, isErr = mcp.callTool(t, 9, "read", map[string]any{
+			"slot_id": acq.SlotID,
+			"path":    "stream-repo/file.txt",
 		})
 		if isErr || !strings.Contains(txt, "v2") {
 			t.Fatalf("expected stream-repo mounted inside inline+project slot with v2, got isErr=%v txt=%s", isErr, txt)
@@ -1543,16 +1544,16 @@ func TestArchRedesign_EndToEndAcceptance(t *testing.T) {
 
 		rwList := rwMCP.rpc(t, 2, "tools/list", map[string]any{})
 		rwTools := rwList["result"].(map[string]any)["tools"].([]any)
-		if len(rwTools) != 28 {
-			t.Fatalf("expected 28 --rw tools, got %d", len(rwTools))
+		if len(rwTools) != len(agentapi.Actions()) {
+			t.Fatalf("expected %d --rw tools, got %d", len(agentapi.Actions()), len(rwTools))
 		}
 
 		roMCP := env.startMCPWithTransport(t, "--ro")
 		_ = roMCP.rpc(t, 1, "initialize", map[string]any{})
 		roList := roMCP.rpc(t, 2, "tools/list", map[string]any{})
 		roTools := roList["result"].(map[string]any)["tools"].([]any)
-		if len(roTools) != 6 {
-			t.Fatalf("expected 6 --ro tools, got %d", len(roTools))
+		if len(roTools) != len(agentapi.ActionsForMode(true)) {
+			t.Fatalf("expected %d --ro tools, got %d", len(agentapi.ActionsForMode(true)), len(roTools))
 		}
 
 		var sawAcquireConfigSource bool

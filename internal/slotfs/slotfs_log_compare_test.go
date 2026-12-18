@@ -61,7 +61,7 @@ func TestRunOpOnRoot_Log(t *testing.T) {
 	// Without BaseRef: returns full HEAD history in chronological order.
 	resp, err := RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
 		Op:     contracts.FSOpLog,
-		Target: "slot-1",
+		SlotID: "slot-1",
 	}, nil)
 	if err != nil {
 		t.Fatalf("log without base_ref failed: %v", err)
@@ -94,7 +94,7 @@ func TestRunOpOnRoot_Log(t *testing.T) {
 	// With BaseRef: returns base_ref..HEAD in chronological order.
 	rangeResp, err := RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
 		Op:      contracts.FSOpLog,
-		Target:  "slot-1",
+		SlotID:  "slot-1",
 		BaseRef: sha1,
 	}, nil)
 	if err != nil {
@@ -115,7 +115,7 @@ func TestRunOpOnRoot_CompareAndTruncation(t *testing.T) {
 
 	resp, err := RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
 		Op:      contracts.FSOpCompare,
-		Target:  "slot-1",
+		SlotID:  "slot-1",
 		BaseOID: sha1,
 		HeadOID: sha3,
 	}, nil)
@@ -133,7 +133,7 @@ func TestRunOpOnRoot_CompareAndTruncation(t *testing.T) {
 	const limit int64 = 32
 	truncResp, err := RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
 		Op:       contracts.FSOpCompare,
-		Target:   "slot-1",
+		SlotID:   "slot-1",
 		BaseOID:  sha1,
 		HeadOID:  sha3,
 		MaxBytes: limit,
@@ -171,7 +171,7 @@ func TestRunOpOnRoot_LogAndCompare_InvalidArgs(t *testing.T) {
 		t.Run("log_base_ref_"+tc.name, func(t *testing.T) {
 			_, err := RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
 				Op:      contracts.FSOpLog,
-				Target:  "slot-1",
+				SlotID:  "slot-1",
 				BaseRef: tc.val,
 			}, nil)
 			if !contracts.IsCode(err, contracts.ErrInvalidArgument) {
@@ -182,7 +182,7 @@ func TestRunOpOnRoot_LogAndCompare_InvalidArgs(t *testing.T) {
 		t.Run("compare_base_oid_"+tc.name, func(t *testing.T) {
 			_, err := RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
 				Op:      contracts.FSOpCompare,
-				Target:  "slot-1",
+				SlotID:  "slot-1",
 				BaseOID: tc.val,
 				HeadOID: sha3,
 			}, nil)
@@ -194,7 +194,7 @@ func TestRunOpOnRoot_LogAndCompare_InvalidArgs(t *testing.T) {
 		t.Run("compare_head_oid_"+tc.name, func(t *testing.T) {
 			_, err := RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
 				Op:      contracts.FSOpCompare,
-				Target:  "slot-1",
+				SlotID:  "slot-1",
 				BaseOID: sha1,
 				HeadOID: tc.val,
 			}, nil)
@@ -217,7 +217,7 @@ func TestRunOpOnRoot_LogAndCompare_InvalidArgs(t *testing.T) {
 		t.Run("compare_"+tc.name, func(t *testing.T) {
 			_, err := RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
 				Op:      contracts.FSOpCompare,
-				Target:  "slot-1",
+				SlotID:  "slot-1",
 				BaseOID: tc.baseOID,
 				HeadOID: tc.headOID,
 			}, nil)
@@ -239,7 +239,7 @@ func TestRunOpOnRoot_LogAndCompare_AllowedOnMainAndSubdir(t *testing.T) {
 
 	logResp, err := RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
 		Op:     contracts.FSOpLog,
-		Target: "@main",
+		SlotID: "@main",
 		Subdir: "repo-sub",
 	}, nil)
 	if err != nil {
@@ -251,7 +251,7 @@ func TestRunOpOnRoot_LogAndCompare_AllowedOnMainAndSubdir(t *testing.T) {
 
 	cmpResp, err := RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
 		Op:      contracts.FSOpCompare,
-		Target:  "@main",
+		SlotID:  "@main",
 		Subdir:  "repo-sub",
 		BaseOID: sha1,
 		HeadOID: sha3,
@@ -319,7 +319,7 @@ func TestManagerExecute_LogAndCompare_ReadOnlyMainActiveAndParked(t *testing.T) 
 		t.Run("log_"+tc.name, func(t *testing.T) {
 			resp, err := mgr.Execute(ctx, contracts.SlotFSRequest{
 				Op:      contracts.FSOpLog,
-				Target:  tc.target,
+				SlotID:  tc.target,
 				Project: tc.project,
 			})
 			if err != nil {
@@ -337,7 +337,7 @@ func TestManagerExecute_LogAndCompare_ReadOnlyMainActiveAndParked(t *testing.T) 
 		t.Run("compare_"+tc.name, func(t *testing.T) {
 			resp, err := mgr.Execute(ctx, contracts.SlotFSRequest{
 				Op:      contracts.FSOpCompare,
-				Target:  tc.target,
+				SlotID:  tc.target,
 				Project: tc.project,
 				BaseOID: sha1,
 				HeadOID: sha3,

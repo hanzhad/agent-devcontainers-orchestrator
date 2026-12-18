@@ -120,6 +120,11 @@ type controlState struct {
 	HolderQuotas map[string]int `json:"holder_quotas,omitempty"`
 }
 
+type internalLeaseToken struct {
+	token         string
+	sessionSHA256 string
+}
+
 // Manager implements contracts.LeaseManager and exposes telemetry and operator controls.
 type Manager struct {
 	deps                  Dependencies
@@ -131,6 +136,7 @@ type Manager struct {
 
 	mu             sync.Mutex
 	slots          map[string]*contracts.LeaseRecord
+	leaseTokens    map[string]internalLeaseToken
 	activeExecs    map[string]int
 	execQueueDepth int
 	paused         bool
@@ -187,6 +193,7 @@ func New(deps Dependencies) *Manager {
 		fastInterval:          fastInt,
 		slowInterval:          slowInt,
 		slots:                 make(map[string]*contracts.LeaseRecord),
+		leaseTokens:           make(map[string]internalLeaseToken),
 		activeExecs:           make(map[string]int),
 		quotas:                make(map[string]int),
 		waiters:               make(map[uint64]chan struct{}),
@@ -268,6 +275,17 @@ func (m *Manager) ReconcileStartup(ctx context.Context) error {
 							if updatedPorts, pErr := m.deps.Gateway.InspectPorts(ctx, rec.SlotID, portSpecs); pErr == nil && len(updatedPorts) > 0 {
 								rec.ForwardPorts = updatedPorts
 							}
+						}
+					}
+					if rec.State == contracts.SlotStateActive {
+						if tok, tokErr := generateRandomHex(32); tokErr == nil {
+							rec.LeaseTokenSHA256 = sha256Hex(tok)
+							m.mu.Lock()
+							m.leaseTokens[rec.SlotID] = internalLeaseToken{
+								token:         tok,
+								sessionSHA256: rec.SessionSHA256,
+							}
+							m.mu.Unlock()
 						}
 					}
 					m.mu.Lock()
@@ -623,6 +641,7 @@ func (m *Manager) Acquire(ctx context.Context, req contracts.AcquireRequest) (*c
 				cur.State = contracts.SlotStateRemoved
 			}
 			delete(m.slots, slotID)
+			delete(m.leaseTokens, slotID)
 		}
 		m.mu.Unlock()
 
@@ -910,18 +929,21 @@ func (m *Manager) Acquire(ctx context.Context, req contracts.AcquireRequest) (*c
 	}
 	rec.State = contracts.SlotStateActive
 	rec.LeaseTokenSHA256 = sha256Hex(leaseToken)
-	if strings.TrimSpace(req.SessionID) != "" {
-		rec.SessionSHA256 = sha256Hex(req.SessionID)
-	}
+	rec.SessionSHA256 = hashSessionID(req.SessionID)
+	rec.RootSessionSHA256 = hashSessionID(req.RootSessionID)
 	rec.LastActivityAt = now
 	*cur = *rec
+	m.leaseTokens[slotID] = internalLeaseToken{
+		token:         leaseToken,
+		sessionSHA256: cur.SessionSHA256,
+	}
 	err = m.persistLease(cur)
 	m.mu.Unlock()
 	if err != nil {
 		return abortCreating(err)
 	}
 
-	return buildAcquireResponse(rec, leaseToken, false), nil
+	return buildAcquireResponse(rec, false), nil
 }
 
 func (m *Manager) tryReuseWarmSlot(
@@ -934,6 +956,8 @@ func (m *Manager) tryReuseWarmSlot(
 	devcontainerSHA string,
 	differsFromRemote *bool,
 ) (*contracts.AcquireResponse, bool, error) {
+	callerSessHash := hashSessionID(req.SessionID)
+	callerRootHash := hashSessionID(req.RootSessionID)
 	m.mu.Lock()
 	var candidate *contracts.LeaseRecord
 	for _, s := range m.slots {
@@ -945,6 +969,13 @@ func (m *Manager) tryReuseWarmSlot(
 		}
 		if s.Holder != "" && s.Holder != holder {
 			continue
+		}
+		if s.SessionSHA256 != "" {
+			sameOwner := callerSessHash != "" && constantTimeHexEqual(callerSessHash, s.SessionSHA256)
+			sameCoord := s.RootSessionSHA256 != "" && ((callerSessHash != "" && constantTimeHexEqual(callerSessHash, s.RootSessionSHA256)) || (callerRootHash != "" && constantTimeHexEqual(callerRootHash, s.RootSessionSHA256)))
+			if !sameOwner && !sameCoord {
+				continue
+			}
 		}
 		if s.DevcontainerSHA256 != devcontainerSHA || s.DevcontainerSource != devcontainerSource {
 			continue
@@ -1052,10 +1083,11 @@ func (m *Manager) tryReuseWarmSlot(
 	cur.ForwardPorts = copyStringMap(candidate.ForwardPorts)
 	cur.DiffersFromRemote = copyBoolPtr(differsFromRemote)
 	cur.LeaseTokenSHA256 = sha256Hex(leaseToken)
-	if strings.TrimSpace(req.SessionID) != "" {
-		cur.SessionSHA256 = sha256Hex(req.SessionID)
-	} else {
-		cur.SessionSHA256 = ""
+	cur.SessionSHA256 = hashSessionID(req.SessionID)
+	cur.RootSessionSHA256 = hashSessionID(req.RootSessionID)
+	m.leaseTokens[cur.SlotID] = internalLeaseToken{
+		token:         leaseToken,
+		sessionSHA256: cur.SessionSHA256,
 	}
 	cur.LastActivityAt = time.Now().UTC()
 	cur.Repos = candidate.Repos
@@ -1065,7 +1097,7 @@ func (m *Manager) tryReuseWarmSlot(
 	_ = m.persistLease(cur)
 	m.mu.Unlock()
 
-	return buildAcquireResponse(&cp, leaseToken, true), true, nil
+	return buildAcquireResponse(&cp, true), true, nil
 }
 
 func (m *Manager) reserveSlotWithQuotaWait(
@@ -1201,9 +1233,9 @@ func (m *Manager) Release(ctx context.Context, req contracts.ReleaseRequest) (*c
 		m.mu.Unlock()
 		return nil, contracts.NewError(contracts.ErrSlotNotFound, fmt.Sprintf("slot %q not found", req.SlotID))
 	}
-	if rec.Holder != "" && holder != rec.Holder {
+	if err := m.authorizeLifecycleLocked(rec, holder, req.SessionID, req.RootSessionID, req.Takeover, req.Operator); err != nil {
 		m.mu.Unlock()
-		return nil, contracts.NewError(contracts.ErrHolderForbidden, fmt.Sprintf("slot %q is held by %q, not %q", req.SlotID, rec.Holder, holder))
+		return nil, err
 	}
 	if rec.State != contracts.SlotStateActive && rec.State != contracts.SlotStateParked {
 		m.mu.Unlock()
@@ -1277,6 +1309,7 @@ func (m *Manager) Release(ctx context.Context, req contracts.ReleaseRequest) (*c
 			cur2.State = contracts.SlotStateRemoved
 		}
 		delete(m.slots, req.SlotID)
+		delete(m.leaseTokens, req.SlotID)
 	}
 	m.mu.Unlock()
 	m.removeLeaseFile(req.SlotID)
@@ -1300,9 +1333,9 @@ func (m *Manager) Park(ctx context.Context, req contracts.ParkRequest) (*contrac
 		m.mu.Unlock()
 		return nil, contracts.NewError(contracts.ErrSlotNotFound, fmt.Sprintf("slot %q not found", req.SlotID))
 	}
-	if rec.Holder != "" && holder != rec.Holder {
+	if err := m.authorizeLifecycleLocked(rec, holder, req.SessionID, req.RootSessionID, req.Takeover, req.Operator); err != nil {
 		m.mu.Unlock()
-		return nil, contracts.NewError(contracts.ErrHolderForbidden, fmt.Sprintf("slot %q is held by %q", req.SlotID, rec.Holder))
+		return nil, err
 	}
 	if !contracts.CanTransition(rec.State, contracts.SlotStateParked) {
 		state := rec.State
@@ -1343,6 +1376,7 @@ func (m *Manager) Park(ctx context.Context, req contracts.ParkRequest) (*contrac
 	cur.State = contracts.SlotStateParked
 	cur.Reason = req.Reason
 	cur.LastActivityAt = time.Now().UTC()
+	delete(m.leaseTokens, cur.SlotID)
 	if err := m.persistLease(cur); err != nil {
 		return nil, err
 	}
@@ -1355,14 +1389,14 @@ func (m *Manager) Park(ctx context.Context, req contracts.ParkRequest) (*contrac
 // Resume returns a matching live slot, restores a rescue archive into a fresh slot,
 // or acquires a slot and checks out a branch from origin.
 func (m *Manager) Resume(ctx context.Context, req contracts.ResumeRequest) (*contracts.ResumeResponse, error) {
-	target := strings.TrimSpace(req.Target)
+	target := strings.TrimSpace(req.SlotID)
 	if target == "" {
-		return nil, contracts.NewError(contracts.ErrInvalidArgument, "resume target is required")
+		target = strings.TrimSpace(req.Target)
+	}
+	if target == "" {
+		return nil, contracts.NewError(contracts.ErrInvalidArgument, "resume target or slot_id is required")
 	}
 	holder := normalizeHolder(req.Holder)
-	if holder == "" {
-		return nil, contracts.NewError(contracts.ErrInvalidArgument, "holder is required")
-	}
 
 	// 1. Check matching live slot by SlotID or branch name.
 	m.mu.Lock()
@@ -1386,9 +1420,15 @@ func (m *Manager) Resume(ctx context.Context, req contracts.ResumeRequest) (*con
 		}
 	}
 	if matched != nil {
-		if matched.Holder != "" && matched.Holder != holder {
+		if err := m.authorizeLifecycleLocked(matched, holder, req.SessionID, req.RootSessionID, req.Takeover, req.Operator); err != nil {
 			m.mu.Unlock()
-			return nil, contracts.NewError(contracts.ErrHolderForbidden, fmt.Sprintf("slot %q belongs to holder %q", matched.SlotID, matched.Holder))
+			return nil, err
+		}
+		newSessHash := hashSessionID(req.SessionID)
+		sessionChanging := newSessHash != "" && !constantTimeHexEqual(newSessHash, matched.SessionSHA256)
+		if (req.Takeover || sessionChanging) && m.activeExecs[matched.SlotID] != 0 {
+			m.mu.Unlock()
+			return nil, contracts.NewError(contracts.ErrSlotBusy, fmt.Sprintf("slot %q has active foreground exec commands", matched.SlotID))
 		}
 		snap := *matched
 		snap.AllowedHosts = append([]string(nil), matched.AllowedHosts...)
@@ -1438,7 +1478,9 @@ func (m *Manager) Resume(ctx context.Context, req contracts.ResumeRequest) (*con
 		if cur.State == contracts.SlotStateParked && contracts.CanTransition(cur.State, contracts.SlotStateActive) {
 			cur.State = contracts.SlotStateActive
 		}
-		cur.Holder = holder
+		if holder != "" {
+			cur.Holder = holder
+		}
 		cur.PrimaryContainerID = snap.PrimaryContainerID
 		cur.GatewayContainerID = snap.GatewayContainerID
 		cur.NetworkName = snap.NetworkName
@@ -1448,8 +1490,22 @@ func (m *Manager) Resume(ctx context.Context, req contracts.ResumeRequest) (*con
 		cur.ForwardPorts = copyStringMap(snap.ForwardPorts)
 		cur.AllowedHosts = mergeUniqueStrings(cur.AllowedHosts, req.AllowHosts)
 		cur.LeaseTokenSHA256 = sha256Hex(leaseToken)
-		if strings.TrimSpace(req.SessionID) != "" {
-			cur.SessionSHA256 = sha256Hex(req.SessionID)
+		if newSessHash != "" {
+			cur.SessionSHA256 = newSessHash
+		}
+		newRootHash := hashSessionID(req.RootSessionID)
+		if req.Takeover {
+			if newRootHash != "" {
+				cur.RootSessionSHA256 = newRootHash
+			} else {
+				cur.RootSessionSHA256 = cur.SessionSHA256
+			}
+		} else if newRootHash != "" {
+			cur.RootSessionSHA256 = newRootHash
+		}
+		m.leaseTokens[cur.SlotID] = internalLeaseToken{
+			token:         leaseToken,
+			sessionSHA256: cur.SessionSHA256,
 		}
 		cur.LastActivityAt = time.Now().UTC()
 		cur.Reason = ""
@@ -1458,11 +1514,15 @@ func (m *Manager) Resume(ctx context.Context, req contracts.ResumeRequest) (*con
 		m.mu.Unlock()
 
 		return &contracts.ResumeResponse{
-			AcquireResponse: *buildAcquireResponse(&cp, leaseToken, !recreated),
+			AcquireResponse: *buildAcquireResponse(&cp, !recreated),
 			RestoredFrom:    "slot:" + cp.SlotID,
 		}, nil
 	}
 	m.mu.Unlock()
+
+	if holder == "" {
+		return nil, contracts.NewError(contracts.ErrInvalidArgument, "holder is required")
+	}
 
 	// 2. Check rescue archive by ID.
 	if m.deps.Rescue != nil {
@@ -1472,10 +1532,11 @@ func (m *Manager) Resume(ctx context.Context, req contracts.ResumeRequest) (*con
 				proj = insp.Metadata.RepoRoot
 			}
 			acq, err := m.Acquire(ctx, contracts.AcquireRequest{
-				Project:    proj,
-				Holder:     holder,
-				SessionID:  req.SessionID,
-				AllowHosts: req.AllowHosts,
+				Project:       proj,
+				Holder:        holder,
+				SessionID:     req.SessionID,
+				RootSessionID: req.RootSessionID,
+				AllowHosts:    req.AllowHosts,
 			})
 			if err != nil {
 				return nil, err
@@ -1483,9 +1544,10 @@ func (m *Manager) Resume(ctx context.Context, req contracts.ResumeRequest) (*con
 			if _, err := m.deps.Rescue.RestoreArchive(ctx, target, acq.SlotID, insp.Metadata.RepoRoot); err != nil {
 				cleanCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 				_, _ = m.Release(cleanCtx, contracts.ReleaseRequest{
-					SlotID:  acq.SlotID,
-					Holder:  holder,
-					Discard: true,
+					SlotID:   acq.SlotID,
+					Holder:   holder,
+					Discard:  true,
+					Operator: true,
 				})
 				cancel()
 				if ctx.Err() != nil {
@@ -1505,10 +1567,11 @@ func (m *Manager) Resume(ctx context.Context, req contracts.ResumeRequest) (*con
 		return nil, contracts.NewError(contracts.ErrSlotNotFound, fmt.Sprintf("no live slot or rescue archive found for %q (provide project to resume branch)", target))
 	}
 	acq, err := m.Acquire(ctx, contracts.AcquireRequest{
-		Project:    req.Project,
-		Holder:     holder,
-		SessionID:  req.SessionID,
-		AllowHosts: req.AllowHosts,
+		Project:       req.Project,
+		Holder:        holder,
+		SessionID:     req.SessionID,
+		RootSessionID: req.RootSessionID,
+		AllowHosts:    req.AllowHosts,
 	})
 	if err != nil {
 		return nil, err
@@ -1524,7 +1587,7 @@ func (m *Manager) Resume(ctx context.Context, req contracts.ResumeRequest) (*con
 					defer rel()
 				} else if aErr != nil {
 					cleanCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-					_, _ = m.Release(cleanCtx, contracts.ReleaseRequest{SlotID: acq.SlotID, Holder: holder, Discard: true})
+					_, _ = m.Release(cleanCtx, contracts.ReleaseRequest{SlotID: acq.SlotID, Holder: holder, Discard: true, Operator: true})
 					cancel()
 					return nil, aErr
 				}
@@ -1538,9 +1601,10 @@ func (m *Manager) Resume(ctx context.Context, req contracts.ResumeRequest) (*con
 		if execErr != nil || code != 0 {
 			cleanCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			_, _ = m.Release(cleanCtx, contracts.ReleaseRequest{
-				SlotID:  acq.SlotID,
-				Holder:  holder,
-				Discard: true,
+				SlotID:   acq.SlotID,
+				Holder:   holder,
+				Discard:  true,
+				Operator: true,
 			})
 			cancel()
 			if ctx.Err() != nil {
@@ -1573,9 +1637,9 @@ func (m *Manager) Exec(ctx context.Context, req contracts.ExecRequest) (*contrac
 		m.mu.Unlock()
 		return nil, contracts.NewError(contracts.ErrInvalidState, fmt.Sprintf("slot %q is in state %s (must be active for exec)", req.SlotID, state))
 	}
-	if !verifyTokenConstantTime(req.LeaseToken, rec.LeaseTokenSHA256) {
+	if err := m.authorizeMutationLocked(rec, req.SessionID, req.LeaseToken, req.Operator); err != nil {
 		m.mu.Unlock()
-		return nil, contracts.NewError(contracts.ErrLeaseTokenInvalid, "invalid lease_token for slot "+req.SlotID)
+		return nil, err
 	}
 	resolvedCwd, err := resolveExecCwd(req.Cwd)
 	if err != nil {
@@ -1789,12 +1853,13 @@ func (m *Manager) LeaseCheck(ctx context.Context, req contracts.LeaseCheckReques
 	}
 	if rec.State != contracts.SlotStateActive {
 		return &contracts.LeaseCheckResponse{
-			Valid:         false,
-			SlotID:        rec.SlotID,
-			State:         rec.State,
-			Holder:        rec.Holder,
-			SessionSHA256: rec.SessionSHA256,
-			Reason:        fmt.Sprintf("slot is in state %s", rec.State),
+			Valid:             false,
+			SlotID:            rec.SlotID,
+			State:             rec.State,
+			Holder:            rec.Holder,
+			SessionSHA256:     rec.SessionSHA256,
+			RootSessionSHA256: rec.RootSessionSHA256,
+			Reason:            fmt.Sprintf("slot is in state %s", rec.State),
 		}, nil
 	}
 	if p := strings.TrimSpace(req.Project); p != "" {
@@ -1802,12 +1867,13 @@ func (m *Manager) LeaseCheck(ctx context.Context, req contracts.LeaseCheckReques
 			(resolvedProjectKey != "" && rec.ProjectKey == resolvedProjectKey)
 		if !matched {
 			return &contracts.LeaseCheckResponse{
-				Valid:         false,
-				SlotID:        rec.SlotID,
-				State:         rec.State,
-				Holder:        rec.Holder,
-				SessionSHA256: rec.SessionSHA256,
-				Reason:        "project mismatch",
+				Valid:             false,
+				SlotID:            rec.SlotID,
+				State:             rec.State,
+				Holder:            rec.Holder,
+				SessionSHA256:     rec.SessionSHA256,
+				RootSessionSHA256: rec.RootSessionSHA256,
+				Reason:            "project mismatch",
 			}, nil
 		}
 	}
@@ -1815,34 +1881,37 @@ func (m *Manager) LeaseCheck(ctx context.Context, req contracts.LeaseCheckReques
 		want := sha256Hex(s)
 		if !constantTimeHexEqual(want, rec.SessionSHA256) {
 			return &contracts.LeaseCheckResponse{
-				Valid:         false,
-				SlotID:        rec.SlotID,
-				State:         rec.State,
-				Holder:        rec.Holder,
-				SessionSHA256: rec.SessionSHA256,
-				Reason:        "session_id mismatch",
+				Valid:             false,
+				SlotID:            rec.SlotID,
+				State:             rec.State,
+				Holder:            rec.Holder,
+				SessionSHA256:     rec.SessionSHA256,
+				RootSessionSHA256: rec.RootSessionSHA256,
+				Reason:            "session_id mismatch",
 			}, nil
 		}
 	}
 	if t := strings.TrimSpace(req.TokenSHA256); t != "" {
 		if !constantTimeHexEqual(strings.ToLower(t), strings.ToLower(rec.LeaseTokenSHA256)) {
 			return &contracts.LeaseCheckResponse{
-				Valid:         false,
-				SlotID:        rec.SlotID,
-				State:         rec.State,
-				Holder:        rec.Holder,
-				SessionSHA256: rec.SessionSHA256,
-				Reason:        "token_sha256 mismatch",
+				Valid:             false,
+				SlotID:            rec.SlotID,
+				State:             rec.State,
+				Holder:            rec.Holder,
+				SessionSHA256:     rec.SessionSHA256,
+				RootSessionSHA256: rec.RootSessionSHA256,
+				Reason:            "token_sha256 mismatch",
 			}, nil
 		}
 	}
 
 	return &contracts.LeaseCheckResponse{
-		Valid:         true,
-		SlotID:        rec.SlotID,
-		State:         rec.State,
-		Holder:        rec.Holder,
-		SessionSHA256: rec.SessionSHA256,
+		Valid:             true,
+		SlotID:            rec.SlotID,
+		State:             rec.State,
+		Holder:            rec.Holder,
+		SessionSHA256:     rec.SessionSHA256,
+		RootSessionSHA256: rec.RootSessionSHA256,
 	}, nil
 }
 
@@ -2254,6 +2323,7 @@ func (m *Manager) RunFastCleanOnce(ctx context.Context) (int, error) {
 				cur2.State = contracts.SlotStateRemoved
 			}
 			delete(m.slots, snap.SlotID)
+			delete(m.leaseTokens, snap.SlotID)
 		}
 		m.mu.Unlock()
 		m.removeLeaseFile(snap.SlotID)
@@ -2331,6 +2401,7 @@ func (m *Manager) evictClaimedSlot(ctx context.Context, target *contracts.LeaseR
 			cur.State = contracts.SlotStateRemoved
 		}
 		delete(m.slots, target.SlotID)
+		delete(m.leaseTokens, target.SlotID)
 	}
 	m.mu.Unlock()
 	m.removeLeaseFile(target.SlotID)
@@ -2858,14 +2929,97 @@ func writeFileAtomic0600(target string, data []byte) error {
 	return nil
 }
 
-func buildAcquireResponse(rec *contracts.LeaseRecord, leaseToken string, reused bool) *contracts.AcquireResponse {
+// AuthorizeMutation verifies that a mutating operation (write, edit, put, exec) on slotID
+// is authorized by the active internal lease token and owning session_sha256 (or operator mode).
+func (m *Manager) AuthorizeMutation(slotID, sessionID string, operator bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	rec, ok := m.slots[slotID]
+	if !ok {
+		return contracts.NewError(contracts.ErrSlotNotFound, fmt.Sprintf("slot %q not found", slotID))
+	}
+	if !rec.State.AllowsExecAndWrite() {
+		return contracts.NewError(contracts.ErrInvalidState, fmt.Sprintf("slot %q is in state %s (must be active)", slotID, rec.State))
+	}
+	return m.authorizeMutationLocked(rec, sessionID, "", operator)
+}
+
+func (m *Manager) authorizeMutationLocked(rec *contracts.LeaseRecord, sessionID, legacyLeaseToken string, operator bool) error {
+	if operator {
+		return nil
+	}
+	tok, hasTok := m.leaseTokens[rec.SlotID]
+	if !hasTok || !verifyTokenConstantTime(tok.token, rec.LeaseTokenSHA256) {
+		return contracts.NewError(contracts.ErrLeaseTokenInvalid, "no active internal lease token for slot "+rec.SlotID)
+	}
+	if strings.TrimSpace(legacyLeaseToken) != "" && !verifyTokenConstantTime(legacyLeaseToken, rec.LeaseTokenSHA256) {
+		return contracts.NewError(contracts.ErrLeaseTokenInvalid, "invalid lease_token for slot "+rec.SlotID)
+	}
+	callerHash := hashSessionID(sessionID)
+	if rec.SessionSHA256 != "" {
+		if callerHash == "" || !constantTimeHexEqual(callerHash, rec.SessionSHA256) || !constantTimeHexEqual(callerHash, tok.sessionSHA256) {
+			return contracts.NewError(contracts.ErrForeignSession, fmt.Sprintf("slot %q is owned by another session", rec.SlotID))
+		}
+		return nil
+	}
+	if callerHash != "" {
+		return contracts.NewError(contracts.ErrForeignSession, fmt.Sprintf("slot %q is not bound to session", rec.SlotID))
+	}
+	return nil
+}
+
+func (m *Manager) authorizeLifecycleLocked(rec *contracts.LeaseRecord, holder, sessionID, rootSessionID string, takeover, operator bool) error {
+	if operator {
+		return nil
+	}
+	sessHash := hashSessionID(sessionID)
+	rootHash := hashSessionID(rootSessionID)
+
+	if rec.SessionSHA256 != "" || rec.RootSessionSHA256 != "" {
+		isOwner := rec.SessionSHA256 != "" && sessHash != "" && constantTimeHexEqual(sessHash, rec.SessionSHA256)
+		isCoordinator := rec.RootSessionSHA256 != "" &&
+			((sessHash != "" && constantTimeHexEqual(sessHash, rec.RootSessionSHA256)) ||
+				(rootHash != "" && constantTimeHexEqual(rootHash, rec.RootSessionSHA256)))
+		if isOwner || isCoordinator {
+			return nil
+		}
+		if takeover {
+			if m.activeExecs[rec.SlotID] != 0 {
+				return contracts.NewError(contracts.ErrSlotBusy, fmt.Sprintf("slot %q has active foreground exec commands", rec.SlotID))
+			}
+			return nil
+		}
+		return contracts.NewError(contracts.ErrForeignSession, fmt.Sprintf("slot %q belongs to another session", rec.SlotID))
+	}
+
+	if takeover {
+		if m.activeExecs[rec.SlotID] != 0 {
+			return contracts.NewError(contracts.ErrSlotBusy, fmt.Sprintf("slot %q has active foreground exec commands", rec.SlotID))
+		}
+		return nil
+	}
+	if rec.Holder != "" && holder != rec.Holder {
+		return contracts.NewError(contracts.ErrHolderForbidden, fmt.Sprintf("slot %q is held by %q, not %q", rec.SlotID, rec.Holder, holder))
+	}
+	return nil
+}
+
+func hashSessionID(sessionID string) string {
+	trimmed := strings.TrimSpace(sessionID)
+	if trimmed == "" {
+		return ""
+	}
+	return sha256Hex(trimmed)
+}
+
+func buildAcquireResponse(rec *contracts.LeaseRecord, reused bool) *contracts.AcquireResponse {
 	wsPaths := make(map[string]string, len(rec.Repos))
 	for _, r := range rec.Repos {
 		wsPaths[r.Name] = r.Path
 	}
 	return &contracts.AcquireResponse{
 		SlotID:             rec.SlotID,
-		LeaseToken:         leaseToken,
 		ProjectKey:         rec.ProjectKey,
 		ProjectLabel:       rec.ProjectLabel,
 		Holder:             rec.Holder,
