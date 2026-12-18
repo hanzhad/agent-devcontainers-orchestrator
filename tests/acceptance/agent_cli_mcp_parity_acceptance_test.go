@@ -517,13 +517,12 @@ func TestAcceptance_OperatorTTYBarrierAndZeroLeaks(t *testing.T) {
 	startDaemonProcess(t, orchestratorBin, projectsRoot, stateDir, sockPath, nil)
 	sockEnv := []string{"DEVCONTAINER_ORCHESTRATOR_SOCKET=" + sockPath}
 
-	// 1. Without owner TTY (non-interactive pipes): auth-unlock, operator, rescue purge MUST fail with ERR_HOLDER_FORBIDDEN.
+	// 1. Without owner TTY (non-interactive pipes): operator and rescue purge MUST fail with ERR_HOLDER_FORBIDDEN.
 	for _, tc := range []struct {
 		label string
 		stdin string
 		args  []string
 	}{
-		{"auth-unlock without TTY", "secret-token\n", []string{"auth-unlock", "--socket", sockPath, "--key", "k1", "--json"}},
 		{"operator pool without TTY", "", []string{"operator", "pool", "--socket", sockPath, "--json"}},
 		{"operator pause without TTY", "", []string{"operator", "pause", "--socket", sockPath, "--on", "--json"}},
 		{"rescue purge without TTY", "", []string{"rescue", "purge", "--socket", sockPath, "--archive-id", "arch-1", "--json"}},
@@ -531,6 +530,14 @@ func TestAcceptance_OperatorTTYBarrierAndZeroLeaks(t *testing.T) {
 	} {
 		out, errOut, code := runCLIWithEnv(t, orchestratorBin, sockEnv, tc.stdin, tc.args...)
 		assertCLIErrorCode(t, tc.label, out, errOut, code, contracts.ErrHolderForbidden)
+	}
+
+	// 1b. Without owner TTY (non-interactive pipe, e.g. pin-vault / docker exec -i): auth-unlock with piped stdin succeeds.
+	noTTYOut, noTTYErr, noTTYCode := runCLIWithEnv(t, orchestratorBin, sockEnv, "secret-token\n",
+		"auth-unlock", "--socket", sockPath, "--key", "k1", "--json",
+	)
+	if noTTYCode != 0 || !strings.Contains(noTTYOut, `"key": "k1"`) {
+		t.Fatalf("auth-unlock without TTY + piped stdin failed (code=%d): stdout=%s stderr=%s", noTTYCode, noTTYOut, noTTYErr)
 	}
 
 	// 2. With owner PTY on stderr and secret piped via stdin: auth-unlock and operator pool succeed!

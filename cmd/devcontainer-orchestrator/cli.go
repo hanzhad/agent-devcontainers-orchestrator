@@ -118,11 +118,6 @@ func dispatchCLI(ctx context.Context, args []string, client contracts.EngineClie
 		printUsageTo(stdout)
 		return 0, nil
 	case "auth-unlock":
-		if !isHelpOnly(rest) {
-			if err := requireOwnerTTY("auth-unlock"); err != nil {
-				return 1, err
-			}
-		}
 		return cliAuthUnlock(ctx, rest, getClient, stdin, stdout)
 	case "operator":
 		if !isHelpOnly(rest) {

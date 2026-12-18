@@ -1461,12 +1461,12 @@ func TestOwnerTTYGuard(t *testing.T) {
 	origTTY := hasOwnerTTY
 	defer func() { hasOwnerTTY = origTTY }()
 
-	// Without owner TTY: auth-unlock, operator, operator-*, rescue purge, rescue_purge must fail with ERR_HOLDER_FORBIDDEN.
+	// Without owner TTY: operator, operator-*, operator_*, rescue purge, rescue_purge must fail with ERR_HOLDER_FORBIDDEN.
 	hasOwnerTTY = func() bool { return false }
 	blockedCases := [][]string{
-		{"auth-unlock", "--key", "k1", "--json"},
 		{"operator", "pause", "--on", "--json"},
 		{"operator-pause", "--on", "--json"},
+		{"operator_pause", "--on", "--json"},
 		{"rescue", "purge", "arc-1", "--json"},
 		{"rescue_purge", "--archive-id", "arc-1", "--json"},
 	}
@@ -1482,10 +1482,34 @@ func TestOwnerTTYGuard(t *testing.T) {
 		}
 	}
 
-	// With owner TTY: auth-unlock with piped stdin secret succeeds!
-	hasOwnerTTY = func() bool { return true }
+	// Without owner TTY: auth-unlock with non-empty piped stdin succeeds (simulating pin-vault / docker exec -i).
 	var out, errOut bytes.Buffer
 	code, err := runCLIWithClient(ctx, []string{
+		"auth-unlock", "--key", "k1", "--json",
+	}, client, strings.NewReader("piped-secret-token\n"), &out, &errOut)
+	if err != nil || code != 0 {
+		t.Fatalf("auth-unlock without TTY and piped stdin failed: code=%d err=%v", code, err)
+	}
+	req, ok := client.lastReq.(contracts.AuthUnlockRequest)
+	if !ok || req.Key != "k1" || req.Token != "piped-secret-token" {
+		t.Fatalf("unexpected AuthUnlockRequest without TTY: %#v", client.lastReq)
+	}
+
+	// Without owner TTY: auth-unlock with empty stdin still fails with ErrInvalidArgument.
+	out.Reset()
+	errOut.Reset()
+	code, err = runCLIWithClient(ctx, []string{
+		"auth-unlock", "--key", "k1", "--json",
+	}, client, strings.NewReader(""), &out, &errOut)
+	if code == 0 || !contracts.IsCode(err, contracts.ErrInvalidArgument) {
+		t.Fatalf("auth-unlock without TTY and empty stdin: expected ErrInvalidArgument, got code=%d err=%v", code, err)
+	}
+
+	// With owner TTY: auth-unlock with piped stdin secret also succeeds.
+	hasOwnerTTY = func() bool { return true }
+	out.Reset()
+	errOut.Reset()
+	code, err = runCLIWithClient(ctx, []string{
 		"auth-unlock", "--key", "k1", "--json",
 	}, client, strings.NewReader("piped-secret-token\n"), &out, &errOut)
 	if err != nil || code != 0 {
