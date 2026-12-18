@@ -423,6 +423,7 @@ func TestGate2Regression_MCPCrossHolderSlotFSMutationsBlocked(t *testing.T) {
 	_ = teamA.rpc(t, 1, "initialize", map[string]any{})
 	acqTxt, isErr := teamA.callTool(t, 2, "acquire", map[string]any{
 		"holder":      "chat-1",
+		"session_id":  "team-a-sess",
 		"inline_json": `{"image":"node:24.11-alpine3.22"}`,
 	})
 	if isErr {
@@ -433,14 +434,15 @@ func TestGate2Regression_MCPCrossHolderSlotFSMutationsBlocked(t *testing.T) {
 		t.Fatalf("decode team-a acquire: %v (%s)", err, acqTxt)
 	}
 
-	// Seed a file as team-a so slot_edit has a valid expected_sha256 target
-	txt, isErr := teamA.callTool(t, 3, "slot_write", map[string]any{
-		"target":  acq.SlotID,
-		"path":    "owned.txt",
-		"content": "team-a-secret\n",
+	// Seed a file as team-a so edit has a valid expected_sha256 target
+	txt, isErr := teamA.callTool(t, 3, "write", map[string]any{
+		"slot_id":    acq.SlotID,
+		"session_id": "team-a-sess",
+		"path":       "owned.txt",
+		"content":    "team-a-secret\n",
 	})
 	if isErr {
-		t.Fatalf("team-a slot_write failed: %s", txt)
+		t.Fatalf("team-a write failed: %s", txt)
 	}
 	var wResp contracts.SlotFSResponse
 	_ = json.Unmarshal([]byte(txt), &wResp)
@@ -452,9 +454,9 @@ func TestGate2Regression_MCPCrossHolderSlotFSMutationsBlocked(t *testing.T) {
 		tool string
 		args map[string]any
 	}{
-		{"slot_write", map[string]any{"target": acq.SlotID, "path": "pwn.txt", "content": "x"}},
-		{"slot_edit", map[string]any{"target": acq.SlotID, "path": "owned.txt", "expected_sha256": wResp.SHA256, "old_text": "team-a-secret", "new_text": "team-b"}},
-		{"slot_put", map[string]any{"target": acq.SlotID, "path": "pwn.bin", "data_base64": "eHl6"}},
+		{"write", map[string]any{"slot_id": acq.SlotID, "session_id": "team-b-sess", "path": "pwn.txt", "content": "x"}},
+		{"edit", map[string]any{"slot_id": acq.SlotID, "session_id": "team-b-sess", "path": "owned.txt", "expected_sha256": wResp.SHA256, "target": "team-a-secret", "replacement": "team-b"}},
+		{"put", map[string]any{"slot_id": acq.SlotID, "session_id": "team-b-sess", "path": "pwn.bin", "data_base64": "eHl6"}},
 	} {
 		errTxt, denied := teamB.callTool(t, 10+idx, tc.tool, tc.args)
 		if !denied || !strings.Contains(errTxt, string(contracts.ErrHolderForbidden)) {
@@ -462,5 +464,5 @@ func TestGate2Regression_MCPCrossHolderSlotFSMutationsBlocked(t *testing.T) {
 		}
 	}
 
-	_, _ = teamA.callTool(t, 99, "release", map[string]any{"slot_id": acq.SlotID, "holder": "chat-1", "discard": true})
+	_, _ = teamA.callTool(t, 99, "release", map[string]any{"slot_id": acq.SlotID, "holder": "chat-1", "session_id": "team-a-sess", "discard": true})
 }

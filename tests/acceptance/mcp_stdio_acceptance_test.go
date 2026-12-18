@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/agentapi"
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/contracts"
 )
 
@@ -273,36 +274,37 @@ func TestAgentMCP_StdioPipes_RO_RW_HolderPrefix_Main_CAS(t *testing.T) {
 	listResp := roProc.rpc(t, 2, "tools/list", map[string]any{})
 	resMap := listResp["result"].(map[string]any)
 	tools := resMap["tools"].([]any)
-	if len(tools) != 6 {
-		t.Fatalf("expected 6 tools in --ro mode, got %d", len(tools))
+	wantROCount := len(agentapi.ActionsForMode(true))
+	if len(tools) != wantROCount {
+		t.Fatalf("expected %d tools in --ro mode, got %d", wantROCount, len(tools))
 	}
 	// Mutating tool rejected in --ro
-	txt, isErr := roProc.callTool(t, 3, "slot_write", map[string]any{"target": "@main", "path": "hello.txt", "content": "x"})
-	if !isErr || !strings.Contains(txt, "disabled in --ro mode") {
-		t.Fatalf("expected --ro error for slot_write, got isErr=%v text=%q", isErr, txt)
+	txt, isErr := roProc.callTool(t, 3, "write", map[string]any{"slot_id": "@main", "path": "hello.txt", "content": "x"})
+	if !isErr || !strings.Contains(txt, string(contracts.ErrHolderForbidden)) {
+		t.Fatalf("expected --ro error for write, got isErr=%v text=%q", isErr, txt)
 	}
 	// @main read/grep/glob/diff without lease (via label, owner/repo, and client path)
 	for idx, projRef := range []string{"demo-proj", "acme-org/demo-proj", `C:\Users\dev\IdeaProjects\demo-proj`} {
-		txt, isErr = roProc.callTool(t, 40+idx, "slot_read", map[string]any{"target": "@main", "project": projRef, "path": "hello.txt"})
+		txt, isErr = roProc.callTool(t, 40+idx, "read", map[string]any{"slot_id": "@main", "project": projRef, "path": "hello.txt"})
 		if isErr {
-			t.Fatalf("@main slot_read (%q) failed: %s", projRef, txt)
+			t.Fatalf("@main read (%q) failed: %s", projRef, txt)
 		}
 		var readResp contracts.SlotFSResponse
 		if err := json.Unmarshal([]byte(txt), &readResp); err != nil || !strings.Contains(readResp.Content, "needle_here") {
-			t.Fatalf("unexpected @main slot_read (%q) response: %s (err=%v)", projRef, txt, err)
+			t.Fatalf("unexpected @main read (%q) response: %s (err=%v)", projRef, txt, err)
 		}
 	}
-	txt, isErr = roProc.callTool(t, 5, "slot_grep", map[string]any{"target": "@main", "project": "demo-proj", "pattern": "needle_here"})
+	txt, isErr = roProc.callTool(t, 5, "grep", map[string]any{"slot_id": "@main", "project": "demo-proj", "pattern": "needle_here"})
 	if isErr || !strings.Contains(txt, "hello.txt:2:needle_here") {
-		t.Fatalf("@main slot_grep failed: isErr=%v txt=%s", isErr, txt)
+		t.Fatalf("@main grep failed: isErr=%v txt=%s", isErr, txt)
 	}
-	txt, isErr = roProc.callTool(t, 6, "slot_glob", map[string]any{"target": "@main", "project": "demo-proj", "pattern": "*.txt"})
+	txt, isErr = roProc.callTool(t, 6, "glob", map[string]any{"slot_id": "@main", "project": "demo-proj", "pattern": "*.txt"})
 	if isErr || !strings.Contains(txt, "hello.txt") {
-		t.Fatalf("@main slot_glob failed: isErr=%v txt=%s", isErr, txt)
+		t.Fatalf("@main glob failed: isErr=%v txt=%s", isErr, txt)
 	}
-	txt, isErr = roProc.callTool(t, 7, "slot_diff", map[string]any{"target": "@main", "project": "demo-proj"})
+	txt, isErr = roProc.callTool(t, 7, "diff", map[string]any{"slot_id": "@main", "project": "demo-proj"})
 	if isErr {
-		t.Fatalf("@main slot_diff failed: %s", txt)
+		t.Fatalf("@main diff failed: %s", txt)
 	}
 
 	// 2. --rw agent-devcontainers-orchestrator-mcp with --holder-prefix alice
@@ -310,11 +312,12 @@ func TestAgentMCP_StdioPipes_RO_RW_HolderPrefix_Main_CAS(t *testing.T) {
 	_ = aliceProc.rpc(t, 1, "initialize", map[string]any{})
 	rwList := aliceProc.rpc(t, 2, "tools/list", map[string]any{})
 	rwTools := rwList["result"].(map[string]any)["tools"].([]any)
-	if len(rwTools) != 28 {
-		t.Fatalf("expected 28 --rw tools, got %d tools", len(rwTools))
+	wantRWCount := len(agentapi.Actions())
+	if len(rwTools) != wantRWCount {
+		t.Fatalf("expected %d --rw tools, got %d tools", wantRWCount, len(rwTools))
 	}
 
-	// Verify slot_exec InputSchema omits lease_token, project_clone exists, and acquire documents config_source
+	// Verify exec InputSchema omits lease_token, project_clone exists, and acquire documents config_source
 	foundProjectClone := false
 	for _, rawTool := range rwTools {
 		tm := rawTool.(map[string]any)
@@ -330,16 +333,16 @@ func TestAgentMCP_StdioPipes_RO_RW_HolderPrefix_Main_CAS(t *testing.T) {
 			if _, ok := props["devcontainer_files"]; !ok {
 				t.Fatalf("acquire InputSchema missing devcontainer_files: %+v", props)
 			}
-		case "slot_exec":
+		case "exec":
 			schema := tm["inputSchema"].(map[string]any)
 			props := schema["properties"].(map[string]any)
 			if _, hasTok := props["lease_token"]; hasTok {
-				t.Fatalf("slot_exec InputSchema must omit lease_token, got properties=%+v", props)
+				t.Fatalf("exec InputSchema must omit lease_token, got properties=%+v", props)
 			}
 			if reqList, ok := schema["required"].([]any); ok {
 				for _, r := range reqList {
 					if r == "lease_token" {
-						t.Fatalf("slot_exec required fields must omit lease_token: %+v", reqList)
+						t.Fatalf("exec required fields must omit lease_token: %+v", reqList)
 					}
 				}
 			}
@@ -352,6 +355,7 @@ func TestAgentMCP_StdioPipes_RO_RW_HolderPrefix_Main_CAS(t *testing.T) {
 	// Acquire an inline slot -> holder becomes "alice/chat-1"; lease_token MUST be stripped from MCP response
 	txt, isErr = aliceProc.callTool(t, 3, "acquire", map[string]any{
 		"holder":      "chat-1",
+		"session_id":  "alice-sess-1",
 		"inline_json": `{"image":"node:24.11-alpine3.22"}`,
 	})
 	if isErr {
@@ -368,70 +372,83 @@ func TestAgentMCP_StdioPipes_RO_RW_HolderPrefix_Main_CAS(t *testing.T) {
 		t.Fatalf("unexpected acquire response (expected non-empty SlotID and empty LeaseToken): %+v", acq)
 	}
 
-	// slot_exec without lease_token succeeds using session-held token
-	txt, isErr = aliceProc.callTool(t, 31, "slot_exec", map[string]any{
-		"slot_id": acq.SlotID,
-		"command": []string{"echo", "session-token-ok"},
+	// exec without lease_token succeeds using session_id
+	txt, isErr = aliceProc.callTool(t, 31, "exec", map[string]any{
+		"slot_id":    acq.SlotID,
+		"session_id": "alice-sess-1",
+		"command":    []string{"echo", "session-token-ok"},
 	})
 	if isErr || !strings.Contains(txt, "session-token-ok") {
-		t.Fatalf("alice slot_exec without lease_token failed: isErr=%v txt=%s", isErr, txt)
+		t.Fatalf("alice exec without lease_token failed: isErr=%v txt=%s", isErr, txt)
 	}
 
-	// Separate stdio session with same holder prefix lacks session lease_token -> ERR_LEASE_TOKEN_INVALID
+	// Separate stdio session with same session_id works statelessly; foreign session_id fails with ERR_FOREIGN_SESSION
 	aliceOtherProc := startAgentMCPProc(t, agentMCPBin, sockPath, "--rw", "--holder-prefix", "alice")
 	_ = aliceOtherProc.rpc(t, 1, "initialize", map[string]any{})
-	txt, isErr = aliceOtherProc.callTool(t, 2, "slot_exec", map[string]any{
-		"slot_id": acq.SlotID,
-		"command": []string{"echo", "should-fail"},
+	txt, isErr = aliceOtherProc.callTool(t, 2, "exec", map[string]any{
+		"slot_id":    acq.SlotID,
+		"session_id": "alice-sess-1",
+		"command":    []string{"echo", "stateless-ok"},
 	})
-	if !isErr || !strings.Contains(txt, string(contracts.ErrLeaseTokenInvalid)) {
-		t.Fatalf("expected ERR_LEASE_TOKEN_INVALID in separate stdio session, got isErr=%v txt=%s", isErr, txt)
+	if isErr || !strings.Contains(txt, "stateless-ok") {
+		t.Fatalf("expected stateless exec with same session_id to succeed, got isErr=%v txt=%s", isErr, txt)
+	}
+	txt, isErr = aliceOtherProc.callTool(t, 3, "exec", map[string]any{
+		"slot_id":    acq.SlotID,
+		"session_id": "foreign-sess-9",
+		"command":    []string{"echo", "should-fail"},
+	})
+	if !isErr || !strings.Contains(txt, string(contracts.ErrForeignSession)) {
+		t.Fatalf("expected ERR_FOREIGN_SESSION for foreign session_id, got isErr=%v txt=%s", isErr, txt)
 	}
 
-	// slot_write + slot_read + slot_edit CAS round-trip
-	txt, isErr = aliceProc.callTool(t, 4, "slot_write", map[string]any{
-		"target":  acq.SlotID,
-		"path":    "app/config.json",
-		"content": "{\"mode\":\"dev\"}\n",
+	// write + read + edit CAS round-trip
+	txt, isErr = aliceProc.callTool(t, 4, "write", map[string]any{
+		"slot_id":    acq.SlotID,
+		"session_id": "alice-sess-1",
+		"path":       "app/config.json",
+		"content":    "{\"mode\":\"dev\"}\n",
 	})
 	if isErr {
-		t.Fatalf("slot_write failed: %s", txt)
+		t.Fatalf("write failed: %s", txt)
 	}
-	txt, isErr = aliceProc.callTool(t, 5, "slot_read", map[string]any{
-		"target": acq.SlotID,
-		"path":   "app/config.json",
+	txt, isErr = aliceProc.callTool(t, 5, "read", map[string]any{
+		"slot_id": acq.SlotID,
+		"path":    "app/config.json",
 	})
 	if isErr {
-		t.Fatalf("slot_read failed: %s", txt)
+		t.Fatalf("read failed: %s", txt)
 	}
 	var slotRead contracts.SlotFSResponse
 	_ = json.Unmarshal([]byte(txt), &slotRead)
 	if slotRead.SHA256 == "" {
-		t.Fatalf("expected non-empty sha256 from slot_read")
+		t.Fatalf("expected non-empty sha256 from read")
 	}
 
 	// CAS edit with stale sha256 fails with ERR_CAS_MISMATCH
-	txt, isErr = aliceProc.callTool(t, 6, "slot_edit", map[string]any{
-		"target":          acq.SlotID,
+	txt, isErr = aliceProc.callTool(t, 6, "edit", map[string]any{
+		"slot_id":         acq.SlotID,
+		"session_id":      "alice-sess-1",
 		"path":            "app/config.json",
 		"expected_sha256": strings.Repeat("0", 64),
-		"old_text":        `"dev"`,
-		"new_text":        `"prod"`,
+		"target":          `"dev"`,
+		"replacement":     `"prod"`,
 	})
 	if !isErr || !strings.Contains(txt, string(contracts.ErrCASMismatch)) {
 		t.Fatalf("expected ERR_CAS_MISMATCH on stale hash, got isErr=%v txt=%s", isErr, txt)
 	}
 
 	// CAS edit with current sha256 succeeds
-	txt, isErr = aliceProc.callTool(t, 7, "slot_edit", map[string]any{
-		"target":          acq.SlotID,
+	txt, isErr = aliceProc.callTool(t, 7, "edit", map[string]any{
+		"slot_id":         acq.SlotID,
+		"session_id":      "alice-sess-1",
 		"path":            "app/config.json",
 		"expected_sha256": slotRead.SHA256,
-		"old_text":        `"dev"`,
-		"new_text":        `"prod"`,
+		"target":          `"dev"`,
+		"replacement":     `"prod"`,
 	})
 	if isErr {
-		t.Fatalf("CAS slot_edit failed: %s", txt)
+		t.Fatalf("CAS edit failed: %s", txt)
 	}
 
 	// 3. Second --rw agent-devcontainers-orchestrator-mcp with --holder-prefix bob cannot exec/park/release/resume alice's slot
@@ -442,10 +459,10 @@ func TestAgentMCP_StdioPipes_RO_RW_HolderPrefix_Main_CAS(t *testing.T) {
 		tool string
 		args map[string]any
 	}{
-		{"slot_exec", map[string]any{"slot_id": acq.SlotID, "command": []string{"echo", "hi"}}},
-		{"park", map[string]any{"slot_id": acq.SlotID, "holder": "chat-1"}},
-		{"release", map[string]any{"slot_id": acq.SlotID, "holder": "chat-1", "discard": true}},
-		{"resume", map[string]any{"target": acq.SlotID, "holder": "chat-1"}},
+		{"exec", map[string]any{"slot_id": acq.SlotID, "session_id": "bob-sess", "command": []string{"echo", "hi"}}},
+		{"park", map[string]any{"slot_id": acq.SlotID, "holder": "chat-1", "session_id": "bob-sess"}},
+		{"release", map[string]any{"slot_id": acq.SlotID, "holder": "chat-1", "session_id": "bob-sess", "discard": true}},
+		{"resume", map[string]any{"slot_id": acq.SlotID, "holder": "chat-1", "session_id": "bob-sess"}},
 	} {
 		errTxt, denied := bobProc.callTool(t, idx+10, call.tool, call.args)
 		if !denied || !strings.Contains(errTxt, string(contracts.ErrHolderForbidden)) {
@@ -453,33 +470,34 @@ func TestAgentMCP_StdioPipes_RO_RW_HolderPrefix_Main_CAS(t *testing.T) {
 		}
 	}
 
-	// Alice parks and resumes -> resume also strips lease_token and refreshes session-held token
-	txt, isErr = aliceProc.callTool(t, 80, "park", map[string]any{"slot_id": acq.SlotID, "holder": "chat-1"})
+	// Alice parks and resumes -> resume also strips lease_token
+	txt, isErr = aliceProc.callTool(t, 80, "park", map[string]any{"slot_id": acq.SlotID, "holder": "chat-1", "session_id": "alice-sess-1"})
 	if isErr {
 		t.Fatalf("alice park failed: %s", txt)
 	}
-	txt, isErr = aliceProc.callTool(t, 81, "resume", map[string]any{"target": acq.SlotID, "holder": "chat-1"})
+	txt, isErr = aliceProc.callTool(t, 81, "resume", map[string]any{"slot_id": acq.SlotID, "holder": "chat-1", "session_id": "alice-sess-1"})
 	if isErr {
 		t.Fatalf("alice resume failed: %s", txt)
 	}
 	if strings.Contains(txt, "lease_token") {
 		t.Fatalf("resume MCP response must strip lease_token, got: %s", txt)
 	}
-	txt, isErr = aliceProc.callTool(t, 82, "slot_exec", map[string]any{"slot_id": acq.SlotID, "command": []string{"echo", "after-resume"}})
+	txt, isErr = aliceProc.callTool(t, 82, "exec", map[string]any{"slot_id": acq.SlotID, "session_id": "alice-sess-1", "command": []string{"echo", "after-resume"}})
 	if isErr || !strings.Contains(txt, "after-resume") {
-		t.Fatalf("slot_exec after resume failed: isErr=%v txt=%s", isErr, txt)
+		t.Fatalf("exec after resume failed: isErr=%v txt=%s", isErr, txt)
 	}
 
-	// Alice releases her own slot cleanly (clears session lease_token)
+	// Alice releases her own slot cleanly
 	txt, isErr = aliceProc.callTool(t, 8, "release", map[string]any{
-		"slot_id": acq.SlotID,
-		"holder":  "chat-1",
-		"discard": true,
+		"slot_id":    acq.SlotID,
+		"holder":     "chat-1",
+		"session_id": "alice-sess-1",
+		"discard":    true,
 	})
 	if isErr {
 		t.Fatalf("alice release failed: %s", txt)
 	}
-	txt, isErr = aliceProc.callTool(t, 83, "slot_exec", map[string]any{"slot_id": acq.SlotID, "command": []string{"echo", "after-release"}})
+	txt, isErr = aliceProc.callTool(t, 83, "exec", map[string]any{"slot_id": acq.SlotID, "session_id": "alice-sess-1", "command": []string{"echo", "after-release"}})
 	if !isErr || (!strings.Contains(txt, string(contracts.ErrLeaseTokenInvalid)) && !strings.Contains(txt, string(contracts.ErrSlotNotFound))) {
 		t.Fatalf("expected ERR_LEASE_TOKEN_INVALID or ERR_SLOT_NOT_FOUND after release, got isErr=%v txt=%s", isErr, txt)
 	}

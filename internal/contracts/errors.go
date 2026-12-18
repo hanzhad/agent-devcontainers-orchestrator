@@ -19,6 +19,7 @@ const (
 	ErrSlotBusy           ErrorCode = "ERR_SLOT_BUSY"
 	ErrInvalidState       ErrorCode = "ERR_INVALID_STATE"
 	ErrHolderForbidden    ErrorCode = "ERR_HOLDER_FORBIDDEN"
+	ErrForeignSession     ErrorCode = "ERR_FOREIGN_SESSION"
 	ErrLeaseTokenInvalid  ErrorCode = "ERR_LEASE_TOKEN_INVALID"
 	ErrDirtyWorkspace     ErrorCode = "ERR_DIRTY_WORKSPACE"
 	ErrUndeliveredCommits ErrorCode = "ERR_UNDELIVERED_COMMITS"
@@ -79,6 +80,8 @@ func DefaultHint(code ErrorCode) string {
 		return "Create .devcontainer/devcontainer.json (or run 'init'), or pass inline_json or devcontainer_files to acquire."
 	case ErrRAMLocked:
 		return "Run 'devcontainer-orchestrator auth-unlock --key <key>' (or add '--kind signing' for signing keys)."
+	case ErrForeignSession:
+		return "Use the owning session, coordinator root session, or run 'resume --slot <slot_id> --session <session_id> --takeover' to take over an idle slot."
 	default:
 		return ""
 	}

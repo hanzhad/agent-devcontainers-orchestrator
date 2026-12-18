@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -54,13 +55,14 @@ func (execRunner) Run(ctx context.Context, stdin []byte, name string, args ...st
 
 // Config configures the helper-container SlotFS Manager.
 type Config struct {
-	EngineImage     string
-	DockerBin       string
-	ProjectsRoot    string
-	LeaseLookup     func(slotID string) (*contracts.LeaseRecord, bool)
-	TouchActivity   func(slotID string)
-	ProjectResolver contracts.ProjectManager
-	Runner          CommandRunner
+	EngineImage       string
+	DockerBin         string
+	ProjectsRoot      string
+	LeaseLookup       func(slotID string) (*contracts.LeaseRecord, bool)
+	AuthorizeMutation func(slotID, sessionID string, operator bool) error
+	TouchActivity     func(slotID string)
+	ProjectResolver   contracts.ProjectManager
+	Runner            CommandRunner
 }
 
 type dockerMount struct {
@@ -107,8 +109,8 @@ type helperOutput struct {
 
 // Execute validates slot/target permissions and executes the requested SlotFS operation in a helper container.
 func (m *Manager) Execute(ctx context.Context, req contracts.SlotFSRequest) (*contracts.SlotFSResponse, error) {
-	if req.Target == "" {
-		return nil, contracts.NewError(contracts.ErrInvalidArgument, "target (slot_id or @main) is required")
+	if req.SlotID == "" {
+		return nil, contracts.NewError(contracts.ErrInvalidArgument, "slot_id (slot_id or @main) is required")
 	}
 	if !isValidOp(req.Op) {
 		return nil, contracts.NewError(contracts.ErrInvalidArgument, fmt.Sprintf("unsupported slotfs op %q", req.Op))
@@ -121,7 +123,7 @@ func (m *Manager) Execute(ctx context.Context, req contracts.SlotFSRequest) (*co
 	var repos []contracts.RepoStatus
 	var isMain bool
 
-	if req.Target == "@main" {
+	if req.SlotID == "@main" {
 		if mutating {
 			return nil, contracts.NewError(contracts.ErrReadOnlyRepo, "cannot modify @main; acquire an isolated slot to edit files").
 				WithHint("Run acquire to create or lease an active slot before writing.")
@@ -150,22 +152,34 @@ func (m *Manager) Execute(ctx context.Context, req contracts.SlotFSRequest) (*co
 		if m.cfg.LeaseLookup == nil {
 			return nil, contracts.NewError(contracts.ErrInternal, "lease lookup is not configured")
 		}
-		lease, ok := m.cfg.LeaseLookup(req.Target)
+		lease, ok := m.cfg.LeaseLookup(req.SlotID)
 		if !ok || lease == nil {
-			return nil, contracts.NewError(contracts.ErrSlotNotFound, fmt.Sprintf("slot %q was not found", req.Target)).
-				WithHint("Run slot_status to list active or parked slots.")
+			return nil, contracts.NewError(contracts.ErrSlotNotFound, fmt.Sprintf("slot %q was not found", req.SlotID)).
+				WithHint("Run status to list active or parked slots.")
 		}
 		allowParked := req.Op == contracts.FSOpLog || req.Op == contracts.FSOpCompare
 		if lease.State != contracts.SlotStateActive && !(allowParked && lease.State == contracts.SlotStateParked) {
-			return nil, contracts.NewError(contracts.ErrInvalidState, fmt.Sprintf("slot %q is in state %q; must be active", req.Target, lease.State)).
+			return nil, contracts.NewError(contracts.ErrInvalidState, fmt.Sprintf("slot %q is in state %q; must be active", req.SlotID, lease.State)).
 				WithHint("Resume or acquire an active slot before running slotfs operations.")
 		}
+		if mutating {
+			if m.cfg.AuthorizeMutation != nil {
+				if err := m.cfg.AuthorizeMutation(req.SlotID, req.SessionID, req.Operator); err != nil {
+					return nil, err
+				}
+			} else if !req.Operator && lease.SessionSHA256 != "" {
+				callerHash := hashSessionID(req.SessionID)
+				if callerHash == "" || !constantTimeHexEqual(callerHash, lease.SessionSHA256) {
+					return nil, contracts.NewError(contracts.ErrForeignSession, fmt.Sprintf("slot %q is owned by another session", req.SlotID))
+				}
+			}
+		}
 		if lease.State == contracts.SlotStateActive && m.cfg.TouchActivity != nil {
-			m.cfg.TouchActivity(req.Target)
+			m.cfg.TouchActivity(req.SlotID)
 		}
 		mountSrc = lease.WorkspaceVolume
 		if mountSrc == "" {
-			return nil, contracts.NewError(contracts.ErrInternal, fmt.Sprintf("slot %q has no workspace volume configured", req.Target))
+			return nil, contracts.NewError(contracts.ErrInternal, fmt.Sprintf("slot %q has no workspace volume configured", req.SlotID))
 		}
 		repos = lease.Repos
 		if mutating {
@@ -403,7 +417,7 @@ func RunOpOnRoot(ctx context.Context, rootDir string, req contracts.SlotFSReques
 	if !isValidOp(req.Op) {
 		return nil, contracts.NewError(contracts.ErrInvalidArgument, fmt.Sprintf("unsupported slotfs op %q", req.Op))
 	}
-	if req.Target == "@main" && isMutatingOp(req.Op) {
+	if req.SlotID == "@main" && isMutatingOp(req.Op) {
 		return nil, contracts.NewError(contracts.ErrReadOnlyRepo, "cannot modify @main; acquire an isolated slot to edit files")
 	}
 
@@ -474,7 +488,7 @@ func opRead(canonRoot string, req contracts.SlotFSRequest) (*contracts.SlotFSRes
 	}
 
 	return &contracts.SlotFSResponse{
-		Target:    req.Target,
+		Target:    req.SlotID,
 		Path:      rel,
 		Content:   outText,
 		SHA256:    fullHash,
@@ -505,7 +519,7 @@ func opWrite(canonRoot string, req contracts.SlotFSRequest, repos []contracts.Re
 	}
 
 	return &contracts.SlotFSResponse{
-		Target:    req.Target,
+		Target:    req.SlotID,
 		Path:      rel,
 		SHA256:    sha256Hex(data),
 		SizeBytes: int64(len(data)),
@@ -518,10 +532,23 @@ func opEdit(canonRoot string, req contracts.SlotFSRequest, repos []contracts.Rep
 	}
 	if strings.TrimSpace(req.ExpectedSHA256) == "" {
 		return nil, contracts.NewError(contracts.ErrCASMismatch, "expected_sha256 is required for CAS edit").
-			WithHint("Call slot_read first to obtain the current file sha256.")
+			WithHint("Call read first to obtain the current file sha256.")
 	}
-	if req.OldText == "" {
-		return nil, contracts.NewError(contracts.ErrInvalidArgument, "old_text is required for edit")
+	if len(req.Edits) > 0 && (req.EditTarget != "" || req.Replacement != "") {
+		return nil, contracts.NewError(contracts.ErrInvalidArgument, "specify either target/replacement or edits, not both")
+	}
+	var edits []contracts.SlotFSEdit
+	if len(req.Edits) > 0 {
+		edits = req.Edits
+	} else if req.EditTarget != "" {
+		edits = []contracts.SlotFSEdit{{Target: req.EditTarget, Replacement: req.Replacement}}
+	} else {
+		return nil, contracts.NewError(contracts.ErrInvalidArgument, "target or edits is required for edit")
+	}
+	for i, ed := range edits {
+		if ed.Target == "" {
+			return nil, contracts.NewError(contracts.ErrInvalidArgument, fmt.Sprintf("edits[%d].target cannot be empty", i))
+		}
 	}
 	if err := checkWriteAllowed(req.Path, repos); err != nil {
 		return nil, err
@@ -541,21 +568,24 @@ func opEdit(canonRoot string, req contracts.SlotFSRequest, repos []contracts.Rep
 	if !strings.EqualFold(currentHash, strings.TrimSpace(req.ExpectedSHA256)) {
 		return nil, contracts.NewError(contracts.ErrCASMismatch,
 			fmt.Sprintf("file %q changed on disk (expected %s, actual %s)", rel, req.ExpectedSHA256, currentHash)).
-			WithHint("Re-read the file with slot_read and retry with the updated sha256.")
+			WithHint("Re-read the file with read and retry with the updated sha256.")
 	}
 
-	content := string(raw)
-	count := strings.Count(content, req.OldText)
-	if count == 0 {
-		return nil, contracts.NewError(contracts.ErrInvalidArgument, fmt.Sprintf("old_text not found in %q", rel)).
-			WithHint("Verify exact whitespace and indentation using slot_read.")
-	}
-	if count > 1 {
-		return nil, contracts.NewError(contracts.ErrInvalidArgument, fmt.Sprintf("old_text matched %d locations in %q; provide more surrounding context", count, rel))
+	// Apply all edits atomically in memory; if any edit fails, nothing is written to disk.
+	working := string(raw)
+	for i, ed := range edits {
+		count := strings.Count(working, ed.Target)
+		if count == 0 {
+			return nil, contracts.NewError(contracts.ErrInvalidArgument, fmt.Sprintf("edit[%d] target not found in %q", i, rel)).
+				WithHint("Verify exact whitespace and indentation using read.")
+		}
+		if count > 1 {
+			return nil, contracts.NewError(contracts.ErrInvalidArgument, fmt.Sprintf("edit[%d] target matched %d locations in %q; provide more surrounding context", i, count, rel))
+		}
+		working = strings.Replace(working, ed.Target, ed.Replacement, 1)
 	}
 
-	updated := strings.Replace(content, req.OldText, req.NewText, 1)
-	updatedBytes := []byte(updated)
+	updatedBytes := []byte(working)
 
 	wf, _, err := openFileWriteSafe(canonRoot, rel, repos)
 	if err != nil {
@@ -571,7 +601,7 @@ func opEdit(canonRoot string, req contracts.SlotFSRequest, repos []contracts.Rep
 	}
 
 	return &contracts.SlotFSResponse{
-		Target:    req.Target,
+		Target:    req.SlotID,
 		Path:      rel,
 		SHA256:    sha256Hex(updatedBytes),
 		SizeBytes: int64(len(updatedBytes)),
@@ -611,7 +641,7 @@ func opPut(canonRoot string, req contracts.SlotFSRequest, repos []contracts.Repo
 	}
 
 	return &contracts.SlotFSResponse{
-		Target:    req.Target,
+		Target:    req.SlotID,
 		Path:      rel,
 		SHA256:    sha256Hex(data),
 		SizeBytes: int64(len(data)),
@@ -645,7 +675,7 @@ func opGet(canonRoot string, req contracts.SlotFSRequest) (*contracts.SlotFSResp
 	}
 
 	return &contracts.SlotFSResponse{
-		Target:     req.Target,
+		Target:     req.SlotID,
 		Path:       rel,
 		DataBase64: base64.StdEncoding.EncodeToString(outData),
 		SHA256:     fullHash,
@@ -672,7 +702,7 @@ func opGrep(canonRoot string, req contracts.SlotFSRequest) (*contracts.SlotFSRes
 		return nil, err
 	}
 	if hasHiddenMetadataSegment(baseRel) {
-		return &contracts.SlotFSResponse{Target: req.Target}, nil
+		return &contracts.SlotFSResponse{Target: req.SlotID}, nil
 	}
 
 	var matches []string
@@ -742,7 +772,7 @@ func opGrep(canonRoot string, req contracts.SlotFSRequest) (*contracts.SlotFSRes
 	}
 
 	return &contracts.SlotFSResponse{
-		Target:    req.Target,
+		Target:    req.SlotID,
 		Matches:   matches,
 		Truncated: truncated,
 	}, nil
@@ -757,7 +787,7 @@ func opGlob(canonRoot string, req contracts.SlotFSRequest) (*contracts.SlotFSRes
 		return nil, err
 	}
 	if hasHiddenMetadataSegment(baseRel) {
-		return &contracts.SlotFSResponse{Target: req.Target}, nil
+		return &contracts.SlotFSResponse{Target: req.SlotID}, nil
 	}
 
 	pattern := strings.TrimPrefix(path.Clean(strings.ReplaceAll(req.Pattern, "\\", "/")), "./")
@@ -806,7 +836,7 @@ func opGlob(canonRoot string, req contracts.SlotFSRequest) (*contracts.SlotFSRes
 	sort.Strings(matches)
 
 	return &contracts.SlotFSResponse{
-		Target:    req.Target,
+		Target:    req.SlotID,
 		Matches:   matches,
 		Truncated: truncated,
 	}, nil
@@ -898,7 +928,7 @@ func opDiff(ctx context.Context, canonRoot string, req contracts.SlotFSRequest, 
 	}
 
 	return &contracts.SlotFSResponse{
-		Target:    req.Target,
+		Target:    req.SlotID,
 		Path:      req.Subdir,
 		Diff:      diffText,
 		Truncated: truncated,
@@ -955,7 +985,7 @@ func opLog(ctx context.Context, canonRoot string, req contracts.SlotFSRequest, r
 	}
 
 	return &contracts.SlotFSResponse{
-		Target:  req.Target,
+		Target:  req.SlotID,
 		Path:    req.Subdir,
 		Commits: commits,
 	}, nil
@@ -1007,7 +1037,7 @@ func opCompare(ctx context.Context, canonRoot string, req contracts.SlotFSReques
 	}
 
 	return &contracts.SlotFSResponse{
-		Target:    req.Target,
+		Target:    req.SlotID,
 		Path:      req.Subdir,
 		Diff:      diffText,
 		Truncated: truncated,
@@ -1325,6 +1355,21 @@ func isMutatingOp(op contracts.FSOperation) bool {
 func sha256Hex(data []byte) string {
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
+}
+
+func hashSessionID(sessionID string) string {
+	trimmed := strings.TrimSpace(sessionID)
+	if trimmed == "" {
+		return ""
+	}
+	return sha256Hex([]byte(trimmed))
+}
+
+func constantTimeHexEqual(a, b string) bool {
+	if a == "" || b == "" || len(a) != len(b) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
 }
 
 func sliceLines(text string, startLine, endLine int) string {

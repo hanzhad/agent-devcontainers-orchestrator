@@ -2,8 +2,6 @@ package lease_test
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -79,6 +77,7 @@ type fakeDevcontainer struct {
 	upWS           []string
 	readConfigFn   func() *contracts.DevcontainerConfig
 	onUp           func(slotID string)
+	execHook       func(ctx context.Context, cwd string, cmd []string) (int, string, string, error)
 }
 
 func (f *fakeDevcontainer) ReadConfiguration(_ context.Context, ws string, _ string) (*contracts.DevcontainerConfig, error) {
@@ -129,7 +128,11 @@ func (f *fakeDevcontainer) Exec(ctx context.Context, _ string, cwd string, cmd [
 		f.lastExecEnv[k] = v
 	}
 	delay := f.execDelay
+	hook := f.execHook
 	f.mu.Unlock()
+	if hook != nil {
+		return hook(ctx, cwd, cmd)
+	}
 	if delay > 0 {
 		select {
 		case <-time.After(delay):
@@ -307,29 +310,28 @@ func TestLeaseLifecycleExecTokenIsolationAndLeaseCheck(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Acquire failed: %v", err)
 	}
-	if acq.State != contracts.SlotStateActive || acq.LeaseToken == "" {
-		t.Fatalf("unexpected acquire response: %+v", acq)
+	if acq.State != contracts.SlotStateActive || acq.LeaseToken != "" {
+		t.Fatalf("unexpected acquire response (expected active and omitted lease_token): %+v", acq)
 	}
 
-	// Lease file mode 0600 and raw token not stored on disk.
+	// Lease file mode 0600 and lease_token_sha256 persisted on disk.
 	leaseFile := filepath.Join(stateDir, "leases", "slot-100.json")
 	info, err := os.Stat(leaseFile)
 	if err != nil || info.Mode().Perm() != 0o600 {
 		t.Fatalf("expected 0600 lease file, err=%v mode=%#o", err, info.Mode().Perm())
 	}
 	rawBytes, _ := os.ReadFile(leaseFile)
-	if stringsContain(string(rawBytes), acq.LeaseToken) {
-		t.Fatal("raw lease_token must not be persisted on disk")
+	var persisted contracts.LeaseRecord
+	if err := json.Unmarshal(rawBytes, &persisted); err != nil || persisted.LeaseTokenSHA256 == "" {
+		t.Fatalf("expected persisted lease_token_sha256, err=%v rec=%+v", err, persisted)
 	}
 
 	// LeaseCheck valid.
-	sum := sha256.Sum256([]byte(acq.LeaseToken))
-	tokSHA := hex.EncodeToString(sum[:])
 	chk, err := mgr.LeaseCheck(ctx, contracts.LeaseCheckRequest{
 		SlotID:      "slot-100",
 		Project:     acq.ProjectKey,
 		SessionID:   "sess-xyz",
-		TokenSHA256: tokSHA,
+		TokenSHA256: persisted.LeaseTokenSHA256,
 	})
 	if err != nil || !chk.Valid {
 		t.Fatalf("expected LeaseCheck valid, got (%+v, %v)", chk, err)
@@ -339,21 +341,29 @@ func TestLeaseLifecycleExecTokenIsolationAndLeaseCheck(t *testing.T) {
 		t.Fatal("expected LeaseCheck invalid for mismatched session_id")
 	}
 
-	// Exec rejects invalid token.
+	// Exec rejects foreign session and invalid legacy token.
+	if _, err := mgr.Exec(ctx, contracts.ExecRequest{
+		SlotID:    "slot-100",
+		SessionID: "wrong-session",
+		Command:   []string{"echo", "hi"},
+	}); !contracts.IsCode(err, contracts.ErrForeignSession) {
+		t.Fatalf("expected ErrForeignSession, got %v", err)
+	}
 	if _, err := mgr.Exec(ctx, contracts.ExecRequest{
 		SlotID:     "slot-100",
+		SessionID:  "sess-xyz",
 		LeaseToken: "wrong-token",
 		Command:    []string{"echo", "hi"},
 	}); !contracts.IsCode(err, contracts.ErrLeaseTokenInvalid) {
 		t.Fatalf("expected ErrLeaseTokenInvalid, got %v", err)
 	}
 
-	// Exec admits via Scheduler and strips forge tokens.
+	// Exec admits via Scheduler with session_id (no lease_token needed) and strips forge tokens.
 	res, err := mgr.Exec(ctx, contracts.ExecRequest{
-		SlotID:     "slot-100",
-		LeaseToken: acq.LeaseToken,
-		Command:    []string{"echo", "hi"},
-		Env:        map[string]string{"FOO": "bar", "GH_TOKEN": "ghp_shouldNotPass"},
+		SlotID:    "slot-100",
+		SessionID: "sess-xyz",
+		Command:   []string{"echo", "hi"},
+		Env:       map[string]string{"FOO": "bar", "GH_TOKEN": "ghp_shouldNotPass"},
 	})
 	if err != nil || res.ExitCode != 0 {
 		t.Fatalf("Exec failed: (%+v, %v)", res, err)
@@ -366,20 +376,184 @@ func TestLeaseLifecycleExecTokenIsolationAndLeaseCheck(t *testing.T) {
 	}
 
 	// Park rejects Exec, then Release removes slot.
-	if _, err := mgr.Park(ctx, contracts.ParkRequest{SlotID: "slot-100", Holder: "team/chat-1", Reason: "pause"}); err != nil {
+	if _, err := mgr.Park(ctx, contracts.ParkRequest{SlotID: "slot-100", Holder: "team/chat-1", SessionID: "sess-xyz", Reason: "pause"}); err != nil {
 		t.Fatalf("Park failed: %v", err)
 	}
 	if _, err := mgr.Exec(ctx, contracts.ExecRequest{
-		SlotID:     "slot-100",
-		LeaseToken: acq.LeaseToken,
-		Command:    []string{"echo"},
+		SlotID:    "slot-100",
+		SessionID: "sess-xyz",
+		Command:   []string{"echo"},
 	}); !contracts.IsCode(err, contracts.ErrInvalidState) {
 		t.Fatalf("expected ErrInvalidState on parked slot Exec, got %v", err)
 	}
 
-	rel, err := mgr.Release(ctx, contracts.ReleaseRequest{SlotID: "slot-100", Holder: "team/chat-1", Discard: true})
+	rel, err := mgr.Release(ctx, contracts.ReleaseRequest{SlotID: "slot-100", Holder: "team/chat-1", SessionID: "sess-xyz", Discard: true})
 	if err != nil || !rel.Released || rel.State != contracts.SlotStateRemoved {
 		t.Fatalf("Release failed: (%+v, %v)", rel, err)
+	}
+}
+
+func TestLeasePermissionMatrixAndSeamlessTakeover(t *testing.T) {
+	ctx := context.Background()
+	stateDir := t.TempDir()
+	projRoot := setupTestProject(t, t.TempDir(), stateDir)
+
+	execStarted := make(chan struct{})
+	execRelease := make(chan struct{})
+	dc := &fakeDevcontainer{}
+	mgr := lease.New(lease.Dependencies{
+		StateDir:     stateDir,
+		ProjectMgr:   project.NewManager(filepath.Dir(projRoot), stateDir),
+		Gateway:      &fakeGateway{},
+		Devcontainer: dc,
+	})
+
+	acq, err := mgr.Acquire(ctx, contracts.AcquireRequest{
+		Project:       projRoot,
+		Holder:        "coord-1/worker-1",
+		SessionID:     "worker-1-sess",
+		RootSessionID: "coord-1-sess",
+		SlotID:        "slot-matrix",
+	})
+	if err != nil {
+		t.Fatalf("Acquire failed: %v", err)
+	}
+	if acq.LeaseToken != "" {
+		t.Fatalf("Acquire must not return lease_token, got %q", acq.LeaseToken)
+	}
+
+	rec1, ok := mgr.GetSlot("slot-matrix")
+	if !ok {
+		t.Fatal("slot-matrix missing")
+	}
+	if rec1.SessionSHA256 == "" || rec1.RootSessionSHA256 == "" || rec1.LeaseTokenSHA256 == "" {
+		t.Fatalf("expected session, root_session, and internal lease_token hashes: %+v", rec1)
+	}
+	origTokenSHA := rec1.LeaseTokenSHA256
+	origWorkspace := rec1.WorkspaceVolume
+
+	// Mutate/Exec: owner allowed; coordinator and foreign worker get ERR_FOREIGN_SESSION; operator allowed.
+	if err := mgr.AuthorizeMutation("slot-matrix", "worker-1-sess", false); err != nil {
+		t.Fatalf("owner AuthorizeMutation failed: %v", err)
+	}
+	if err := mgr.AuthorizeMutation("slot-matrix", "coord-1-sess", false); !contracts.IsCode(err, contracts.ErrForeignSession) {
+		t.Fatalf("expected ERR_FOREIGN_SESSION for coordinator mutate, got %v", err)
+	}
+	if err := mgr.AuthorizeMutation("slot-matrix", "foreign-sess", false); !contracts.IsCode(err, contracts.ErrForeignSession) {
+		t.Fatalf("expected ERR_FOREIGN_SESSION for foreign mutate, got %v", err)
+	}
+	if err := mgr.AuthorizeMutation("slot-matrix", "", true); err != nil {
+		t.Fatalf("operator AuthorizeMutation failed: %v", err)
+	}
+	if _, err := mgr.Exec(ctx, contracts.ExecRequest{SlotID: "slot-matrix", SessionID: "coord-1-sess", Command: []string{"true"}}); !contracts.IsCode(err, contracts.ErrForeignSession) {
+		t.Fatalf("expected ERR_FOREIGN_SESSION for coordinator exec, got %v", err)
+	}
+	if _, err := mgr.Exec(ctx, contracts.ExecRequest{SlotID: "slot-matrix", SessionID: "worker-1-sess", Command: []string{"true"}}); err != nil {
+		t.Fatalf("owner exec failed: %v", err)
+	}
+
+	// Park: foreign worker rejected; coordinator allowed without takeover.
+	if _, err := mgr.Park(ctx, contracts.ParkRequest{SlotID: "slot-matrix", SessionID: "foreign-sess"}); !contracts.IsCode(err, contracts.ErrForeignSession) {
+		t.Fatalf("expected ERR_FOREIGN_SESSION for foreign park, got %v", err)
+	}
+	if _, err := mgr.Park(ctx, contracts.ParkRequest{SlotID: "slot-matrix", SessionID: "coord-1-sess"}); err != nil {
+		t.Fatalf("coordinator park failed: %v", err)
+	}
+
+	// Resume: foreign without takeover rejected; coordinator reassigns owner to worker-2.
+	if _, err := mgr.Resume(ctx, contracts.ResumeRequest{SlotID: "slot-matrix", SessionID: "foreign-sess"}); !contracts.IsCode(err, contracts.ErrForeignSession) {
+		t.Fatalf("expected ERR_FOREIGN_SESSION for foreign resume, got %v", err)
+	}
+	resumed, err := mgr.Resume(ctx, contracts.ResumeRequest{
+		SlotID:        "slot-matrix",
+		Holder:        "coord-1/worker-2",
+		SessionID:     "worker-2-sess",
+		RootSessionID: "coord-1-sess",
+	})
+	if err != nil {
+		t.Fatalf("coordinator resume failed: %v", err)
+	}
+	if resumed.LeaseToken != "" {
+		t.Fatalf("Resume must not leak lease_token, got %q", resumed.LeaseToken)
+	}
+	rec2, _ := mgr.GetSlot("slot-matrix")
+	if rec2.LeaseTokenSHA256 == origTokenSHA {
+		t.Fatal("expected internal lease_token rotation on resume")
+	}
+	if err := mgr.AuthorizeMutation("slot-matrix", "worker-1-sess", false); !contracts.IsCode(err, contracts.ErrForeignSession) {
+		t.Fatalf("old worker should be rejected after reassignment, got %v", err)
+	}
+	if err := mgr.AuthorizeMutation("slot-matrix", "worker-2-sess", false); err != nil {
+		t.Fatalf("new worker should be authorized after reassignment, got %v", err)
+	}
+
+	// Busy takeover blocked with ERR_SLOT_BUSY while exec is running.
+	dc.execHook = func(_ context.Context, _ string, _ []string) (int, string, string, error) {
+		close(execStarted)
+		<-execRelease
+		return 0, "ok", "", nil
+	}
+	execDone := make(chan error, 1)
+	go func() {
+		_, e := mgr.Exec(ctx, contracts.ExecRequest{SlotID: "slot-matrix", SessionID: "worker-2-sess", Command: []string{"sleep"}})
+		execDone <- e
+	}()
+	<-execStarted
+	if _, err := mgr.Resume(ctx, contracts.ResumeRequest{
+		SlotID:        "slot-matrix",
+		Holder:        "coord-2/worker-3",
+		SessionID:     "worker-3-sess",
+		RootSessionID: "coord-2-sess",
+		Takeover:      true,
+	}); !contracts.IsCode(err, contracts.ErrSlotBusy) {
+		t.Fatalf("expected ERR_SLOT_BUSY on takeover resume during active exec, got %v", err)
+	}
+	if _, err := mgr.Release(ctx, contracts.ReleaseRequest{
+		SlotID:    "slot-matrix",
+		SessionID: "coord-2-sess",
+		Takeover:  true,
+		Discard:   true,
+	}); !contracts.IsCode(err, contracts.ErrSlotBusy) {
+		t.Fatalf("expected ERR_SLOT_BUSY on takeover release during active exec, got %v", err)
+	}
+	close(execRelease)
+	if err := <-execDone; err != nil {
+		t.Fatalf("background exec failed: %v", err)
+	}
+	dc.execHook = nil
+
+	// Seamless takeover when idle preserves workspace, updates holder/sessions, and rotates token.
+	prevTokenSHA := rec2.LeaseTokenSHA256
+	taken, err := mgr.Resume(ctx, contracts.ResumeRequest{
+		SlotID:        "slot-matrix",
+		Holder:        "coord-2/worker-3",
+		SessionID:     "worker-3-sess",
+		RootSessionID: "coord-2-sess",
+		Takeover:      true,
+	})
+	if err != nil {
+		t.Fatalf("takeover resume failed: %v", err)
+	}
+	if taken.LeaseToken != "" || taken.Holder != "coord-2/worker-3" {
+		t.Fatalf("unexpected takeover response: %+v", taken)
+	}
+	rec3, _ := mgr.GetSlot("slot-matrix")
+	if rec3.WorkspaceVolume != origWorkspace {
+		t.Fatalf("takeover must preserve workspace volume: got %q want %q", rec3.WorkspaceVolume, origWorkspace)
+	}
+	if rec3.LeaseTokenSHA256 == prevTokenSHA {
+		t.Fatal("takeover must rotate internal lease_token")
+	}
+	// Old coordinator can no longer park or release.
+	if _, err := mgr.Park(ctx, contracts.ParkRequest{SlotID: "slot-matrix", SessionID: "coord-1-sess"}); !contracts.IsCode(err, contracts.ErrForeignSession) {
+		t.Fatalf("old coordinator must be rejected after takeover, got %v", err)
+	}
+	// New owner can exec; new coordinator can release without takeover.
+	if _, err := mgr.Exec(ctx, contracts.ExecRequest{SlotID: "slot-matrix", SessionID: "worker-3-sess", Command: []string{"true"}}); err != nil {
+		t.Fatalf("new owner exec after takeover failed: %v", err)
+	}
+	if _, err := mgr.Release(ctx, contracts.ReleaseRequest{SlotID: "slot-matrix", SessionID: "coord-2-sess", Discard: true}); err != nil {
+		t.Fatalf("new coordinator release failed: %v", err)
 	}
 }
 

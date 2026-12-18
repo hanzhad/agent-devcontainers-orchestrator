@@ -300,14 +300,14 @@ func TestDockerIntegration_FullLifecycleGatewayMCPAndCleanup(t *testing.T) {
 		t.Fatalf("expected %s in slot container env, got %s", wantProxy, envOut)
 	}
 
-	// Start HTTP server on port 3000 inside the slot and test proxy allowlist/SSRF + zero leaked forge tokens via slot_exec
+	// Start HTTP server on port 3000 inside the slot and test proxy allowlist/SSRF + zero leaked forge tokens via exec
 	startSrvScript := `node -e "const cp=require('child_process'); cp.spawn('node',['-e',\"require('http').createServer((q,s)=>s.end('slot-http-ok')).listen(3000,'0.0.0.0')\"],{detached:true,stdio:'ignore'}).unref(); console.log(JSON.stringify({hasGH:!!process.env.GH_TOKEN,hasGitHub:!!process.env.GITHUB_TOKEN,hasForge:!!process.env.FORGE_APP_ID,httpProxy:process.env.HTTP_PROXY||''}))"`
-	txt, isErr = rwMCP.callTool(t, 4, "slot_exec", map[string]any{
-		"slot_id":     createdSlotID,
-		"command":     []string{"sh", "-c", startSrvScript},
+	txt, isErr = rwMCP.callTool(t, 4, "exec", map[string]any{
+		"slot_id": createdSlotID,
+		"command": []string{"sh", "-c", startSrvScript},
 	})
 	if isErr {
-		t.Fatalf("slot_exec start server failed: %s", txt)
+		t.Fatalf("exec start server failed: %s", txt)
 	}
 	var execRes contracts.ExecResponse
 	_ = json.Unmarshal([]byte(txt), &execRes)
@@ -337,12 +337,12 @@ Promise.all([
   check('http://example.com/')
 ]).then(r => console.log(JSON.stringify(r)));
 "`
-	txt, isErr = rwMCP.callTool(t, 5, "slot_exec", map[string]any{
-		"slot_id":     createdSlotID,
-		"command":     []string{"sh", "-c", proxyTestScript},
+	txt, isErr = rwMCP.callTool(t, 5, "exec", map[string]any{
+		"slot_id": createdSlotID,
+		"command": []string{"sh", "-c", proxyTestScript},
 	})
 	if isErr {
-		t.Fatalf("slot_exec proxy check failed: %s", txt)
+		t.Fatalf("exec proxy check failed: %s", txt)
 	}
 	_ = json.Unmarshal([]byte(txt), &execRes)
 	var proxyResults []struct {
@@ -389,96 +389,96 @@ Promise.all([
 	roMCP := startDockerExecMCP(t, engName, "--ro")
 	_ = roMCP.rpc(t, 1, "initialize", map[string]any{})
 	for idx, projRef := range []string{"synced-proj", `C:\Users\tester\IdeaProjects\synced-proj`} {
-		txt, isErr = roMCP.callTool(t, 20+idx, "slot_read", map[string]any{
-			"target":  "@main",
+		txt, isErr = roMCP.callTool(t, 20+idx, "read", map[string]any{
+			"slot_id": "@main",
 			"project": projRef,
 			"path":    "app.js",
 		})
 		if isErr || !strings.Contains(txt, "hello-main") {
-			t.Fatalf("live --ro @main slot_read (%q) failed: isErr=%v txt=%s", projRef, isErr, txt)
+			t.Fatalf("live --ro @main read (%q) failed: isErr=%v txt=%s", projRef, isErr, txt)
 		}
 	}
-	txt, isErr = roMCP.callTool(t, 3, "slot_write", map[string]any{
-		"target":  createdSlotID,
+	txt, isErr = roMCP.callTool(t, 3, "write", map[string]any{
+		"slot_id": createdSlotID,
 		"path":    "denied.txt",
 		"content": "no",
 	})
-	if !isErr || !strings.Contains(txt, "disabled in --ro mode") {
+	if !isErr || !strings.Contains(txt, string(contracts.ErrHolderForbidden)) {
 		t.Fatalf("expected --ro write rejection, got isErr=%v txt=%s", isErr, txt)
 	}
 
 	// --rw writes .devcontainer/local.json and .env inside slot volume
-	txt, isErr = rwMCP.callTool(t, 6, "slot_write", map[string]any{
-		"target":  createdSlotID,
+	txt, isErr = rwMCP.callTool(t, 6, "write", map[string]any{
+		"slot_id": createdSlotID,
 		"path":    ".devcontainer/local.json",
 		"content": `{"ok":true}`,
 	})
 	if isErr {
-		t.Fatalf("slot_write .devcontainer/local.json failed: %s", txt)
+		t.Fatalf("write .devcontainer/local.json failed: %s", txt)
 	}
-	txt, isErr = rwMCP.callTool(t, 7, "slot_write", map[string]any{
-		"target":  createdSlotID,
+	txt, isErr = rwMCP.callTool(t, 7, "write", map[string]any{
+		"slot_id": createdSlotID,
 		"path":    ".env",
 		"content": "PORT=3000\n",
 	})
 	if isErr {
-		t.Fatalf("slot_write .env failed: %s", txt)
+		t.Fatalf("write .env failed: %s", txt)
 	}
-	txt, isErr = rwMCP.callTool(t, 8, "slot_read", map[string]any{
-		"target": createdSlotID,
-		"path":   ".env",
+	txt, isErr = rwMCP.callTool(t, 8, "read", map[string]any{
+		"slot_id": createdSlotID,
+		"path":    ".env",
 	})
 	if isErr {
-		t.Fatalf("slot_read .env failed: %s", txt)
+		t.Fatalf("read .env failed: %s", txt)
 	}
 	var envRead contracts.SlotFSResponse
 	_ = json.Unmarshal([]byte(txt), &envRead)
-	txt, isErr = rwMCP.callTool(t, 9, "slot_edit", map[string]any{
-		"target":          createdSlotID,
+	txt, isErr = rwMCP.callTool(t, 9, "edit", map[string]any{
+		"slot_id":         createdSlotID,
 		"path":            ".env",
 		"expected_sha256": envRead.SHA256,
-		"old_text":        "3000",
-		"new_text":        "3001",
+		"target":          "3000",
+		"replacement":     "3001",
 	})
 	if isErr {
-		t.Fatalf("slot_edit .env CAS failed: %s", txt)
+		t.Fatalf("edit .env CAS failed: %s", txt)
 	}
 
-	// Verify slot_exec default cwd (/workspaces on inline slot), relative cwd, and traversal rejection
-	txt, isErr = rwMCP.callTool(t, 100, "slot_exec", map[string]any{
+	// Verify exec default cwd (/workspaces on inline slot), relative cwd, and traversal rejection
+	txt, isErr = rwMCP.callTool(t, 100, "exec", map[string]any{
 		"slot_id": createdSlotID,
 		"command": []string{"pwd"},
 	})
 	if isErr {
-		t.Fatalf("slot_exec default cwd failed: %s", txt)
+		t.Fatalf("exec default cwd failed: %s", txt)
 	}
 	_ = json.Unmarshal([]byte(txt), &execRes)
 	if strings.TrimSpace(execRes.Stdout) != "/workspaces" {
-		t.Fatalf("expected inline slot_exec default cwd /workspaces, got %q", execRes.Stdout)
+		t.Fatalf("expected inline exec default cwd /workspaces, got %q", execRes.Stdout)
 	}
 
-	txt, isErr = rwMCP.callTool(t, 101, "slot_write", map[string]any{
-		"target":  createdSlotID,
+	txt, isErr = rwMCP.callTool(t, 101, "write", map[string]any{
+		"slot_id": createdSlotID,
 		"path":    "sub/hello.txt",
 		"content": "hi\n",
 	})
 	if isErr {
-		t.Fatalf("slot_write sub/hello.txt failed: %s", txt)
+		t.Fatalf("write sub/hello.txt failed: %s", txt)
 	}
-	txt, isErr = rwMCP.callTool(t, 102, "slot_exec", map[string]any{
+	txt, isErr = rwMCP.callTool(t, 102, "exec", map[string]any{
 		"slot_id": createdSlotID,
 		"cwd":     "sub",
 		"command": []string{"pwd"},
 	})
 	if isErr {
-		t.Fatalf("slot_exec relative cwd failed: %s", txt)
+		t.Fatalf("exec relative cwd failed: %s", txt)
 	}
 	_ = json.Unmarshal([]byte(txt), &execRes)
 	if strings.TrimSpace(execRes.Stdout) != "/workspaces/sub" {
 		t.Fatalf("expected relative cwd 'sub' -> /workspaces/sub, got %q", execRes.Stdout)
 	}
 
-	txt, isErr = rwMCP.callTool(t, 103, "slot_exec", map[string]any{
+	txt, isErr = rwMCP.callTool(t, 103, "exec", map[string]any{
 		"slot_id": createdSlotID,
 		"cwd":     "../etc",
 		"command": []string{"pwd"},
@@ -488,16 +488,16 @@ Promise.all([
 	}
 
 	// Block symlink escape via O_NOFOLLOW
-	_, isErr = rwMCP.callTool(t, 10, "slot_exec", map[string]any{
-		"slot_id":     createdSlotID,
-		"command":     []string{"ln", "-s", "/etc/passwd", "/workspaces/escape-link"},
+	_, isErr = rwMCP.callTool(t, 10, "exec", map[string]any{
+		"slot_id": createdSlotID,
+		"command": []string{"ln", "-s", "/etc/passwd", "/workspaces/escape-link"},
 	})
 	if isErr {
 		t.Fatalf("create symlink in slot failed")
 	}
-	txt, isErr = rwMCP.callTool(t, 11, "slot_read", map[string]any{
-		"target": createdSlotID,
-		"path":   "escape-link",
+	txt, isErr = rwMCP.callTool(t, 11, "read", map[string]any{
+		"slot_id": createdSlotID,
+		"path":    "escape-link",
 	})
 	if !isErr || !strings.Contains(txt, string(contracts.ErrPathEscape)) {
 		t.Fatalf("expected ERR_PATH_ESCAPE on symlink escape, got isErr=%v txt=%s", isErr, txt)
@@ -628,21 +628,21 @@ func TestDockerIntegration_MainMountMismatchAndSingleRepoExecCwd(t *testing.T) {
 	rwMCP := startDockerExecMCP(t, engName, "--rw")
 	_ = rwMCP.rpc(t, 1, "initialize", map[string]any{})
 
-	// 1. @main slot_read with owner/repo slug across mismatched host/container bind mount.
-	txt, isErr := rwMCP.callTool(t, 2, "slot_read", map[string]any{
-		"target":  "@main",
+	// 1. @main read with owner/repo slug across mismatched host/container bind mount.
+	txt, isErr := rwMCP.callTool(t, 2, "read", map[string]any{
+		"slot_id": "@main",
 		"project": "hanzhad/pin-vault",
 		"path":    "README.md",
 	})
 	if isErr {
-		t.Fatalf("@main slot_read with mismatched bind mount failed: %s", txt)
+		t.Fatalf("@main read with mismatched bind mount failed: %s", txt)
 	}
 	var mainRead contracts.SlotFSResponse
 	if err := json.Unmarshal([]byte(txt), &mainRead); err != nil || mainRead.Content != "# Pin Vault\n" {
-		t.Fatalf("unexpected @main slot_read response: %s (err=%v)", txt, err)
+		t.Fatalf("unexpected @main read response: %s (err=%v)", txt, err)
 	}
 
-	// 2. Acquire single-repo slot and verify default slot_exec cwd (/workspaces/pin-vault) and relative cwd.
+	// 2. Acquire single-repo slot and verify default exec cwd (/workspaces/pin-vault) and relative cwd.
 	txt, isErr = rwMCP.callTool(t, 3, "acquire", map[string]any{
 		"project": "hanzhad/pin-vault",
 		"holder":  "it-mm",
@@ -656,12 +656,12 @@ func TestDockerIntegration_MainMountMismatchAndSingleRepoExecCwd(t *testing.T) {
 	}
 	createdSlotID = acq.SlotID
 
-	txt, isErr = rwMCP.callTool(t, 4, "slot_exec", map[string]any{
+	txt, isErr = rwMCP.callTool(t, 4, "exec", map[string]any{
 		"slot_id": createdSlotID,
 		"command": []string{"pwd"},
 	})
 	if isErr {
-		t.Fatalf("single-repo slot_exec default cwd failed: %s", txt)
+		t.Fatalf("single-repo exec default cwd failed: %s", txt)
 	}
 	var execRes contracts.ExecResponse
 	_ = json.Unmarshal([]byte(txt), &execRes)
@@ -669,13 +669,13 @@ func TestDockerIntegration_MainMountMismatchAndSingleRepoExecCwd(t *testing.T) {
 		t.Fatalf("expected default cwd /workspaces/pin-vault, got %q", execRes.Stdout)
 	}
 
-	txt, isErr = rwMCP.callTool(t, 5, "slot_exec", map[string]any{
+	txt, isErr = rwMCP.callTool(t, 5, "exec", map[string]any{
 		"slot_id": createdSlotID,
 		"cwd":     "pin-vault/.devcontainer",
 		"command": []string{"pwd"},
 	})
 	if isErr {
-		t.Fatalf("single-repo slot_exec relative cwd failed: %s", txt)
+		t.Fatalf("single-repo exec relative cwd failed: %s", txt)
 	}
 	_ = json.Unmarshal([]byte(txt), &execRes)
 	if strings.TrimSpace(execRes.Stdout) != "/workspaces/pin-vault/.devcontainer" {

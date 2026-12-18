@@ -697,7 +697,7 @@ func TestStdioProxyClient_CallAndCallStreamViaHelperShim(t *testing.T) {
 		t.Fatal(err)
 	}
 	var fsResp contracts.SlotFSResponse
-	if err := largeClient.Call(context.Background(), contracts.MethodFS, contracts.SlotFSRequest{Op: contracts.FSOpRead, Target: "s1", Path: "big.txt"}, &fsResp); err != nil {
+	if err := largeClient.Call(context.Background(), contracts.MethodFS, contracts.SlotFSRequest{Op: contracts.FSOpRead, SlotID: "s1", Path: "big.txt"}, &fsResp); err != nil {
 		t.Fatalf("large Call failed: %v", err)
 	}
 	if len(fsResp.Content) != 256*1024 {

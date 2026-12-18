@@ -61,13 +61,13 @@ func TestRunOpOnRoot_SymlinkEscapeBlocked(t *testing.T) {
 		name string
 		req  contracts.SlotFSRequest
 	}{
-		{"read abs symlink", contracts.SlotFSRequest{Op: contracts.FSOpRead, Target: "slot-1", Path: "abs-escape.txt"}},
-		{"read dir symlink", contracts.SlotFSRequest{Op: contracts.FSOpRead, Target: "slot-1", Path: "dir-escape/secret.txt"}},
-		{"read rel symlink", contracts.SlotFSRequest{Op: contracts.FSOpRead, Target: "slot-1", Path: "sub/rel-escape.txt"}},
-		{"write dangling symlink", contracts.SlotFSRequest{Op: contracts.FSOpWrite, Target: "slot-1", Path: "dangling-escape.txt", Content: "pwn"}},
-		{"put through dir symlink", contracts.SlotFSRequest{Op: contracts.FSOpPut, Target: "slot-1", Path: "dir-escape/x.bin", DataBase64: base64.StdEncoding.EncodeToString([]byte("x"))}},
-		{"grep dir symlink", contracts.SlotFSRequest{Op: contracts.FSOpGrep, Target: "slot-1", Subdir: "dir-escape", Pattern: "secret"}},
-		{"dotdot path", contracts.SlotFSRequest{Op: contracts.FSOpRead, Target: "slot-1", Path: "../secret.txt"}},
+		{"read abs symlink", contracts.SlotFSRequest{Op: contracts.FSOpRead, SlotID: "slot-1", Path: "abs-escape.txt"}},
+		{"read dir symlink", contracts.SlotFSRequest{Op: contracts.FSOpRead, SlotID: "slot-1", Path: "dir-escape/secret.txt"}},
+		{"read rel symlink", contracts.SlotFSRequest{Op: contracts.FSOpRead, SlotID: "slot-1", Path: "sub/rel-escape.txt"}},
+		{"write dangling symlink", contracts.SlotFSRequest{Op: contracts.FSOpWrite, SlotID: "slot-1", Path: "dangling-escape.txt", Content: "pwn"}},
+		{"put through dir symlink", contracts.SlotFSRequest{Op: contracts.FSOpPut, SlotID: "slot-1", Path: "dir-escape/x.bin", DataBase64: base64.StdEncoding.EncodeToString([]byte("x"))}},
+		{"grep dir symlink", contracts.SlotFSRequest{Op: contracts.FSOpGrep, SlotID: "slot-1", Subdir: "dir-escape", Pattern: "secret"}},
+		{"dotdot path", contracts.SlotFSRequest{Op: contracts.FSOpRead, SlotID: "slot-1", Path: "../secret.txt"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := RunOpOnRoot(ctx, root, tc.req, nil)
@@ -80,7 +80,7 @@ func TestRunOpOnRoot_SymlinkEscapeBlocked(t *testing.T) {
 	// Internal symlink inside workspace is allowed
 	resp, err := RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
 		Op:     contracts.FSOpRead,
-		Target: "slot-1",
+		SlotID: "slot-1",
 		Path:   "sub/internal-link.txt",
 	}, nil)
 	if err != nil {
@@ -119,7 +119,7 @@ func TestRunOpOnRoot_EditableDevcontainerAndEnv_GitAndROBlocked(t *testing.T) {
 	// .devcontainer and local .env MUST be editable inside isolated slot volume
 	wResp, err := RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
 		Op:      contracts.FSOpWrite,
-		Target:  "slot-1",
+		SlotID:  "slot-1",
 		Path:    ".devcontainer/devcontainer.json",
 		Content: `{"name":"slot-test"}`,
 	}, repos)
@@ -132,7 +132,7 @@ func TestRunOpOnRoot_EditableDevcontainerAndEnv_GitAndROBlocked(t *testing.T) {
 
 	envResp, err := RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
 		Op:      contracts.FSOpWrite,
-		Target:  "slot-1",
+		SlotID:  "slot-1",
 		Path:    ".env",
 		Content: "PORT=3000\n",
 	}, repos)
@@ -141,11 +141,11 @@ func TestRunOpOnRoot_EditableDevcontainerAndEnv_GitAndROBlocked(t *testing.T) {
 	}
 	if _, err := RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
 		Op:             contracts.FSOpEdit,
-		Target:         "slot-1",
+		SlotID:         "slot-1",
 		Path:           ".env",
 		ExpectedSHA256: envResp.SHA256,
-		OldText:        "PORT=3000",
-		NewText:        "PORT=4000",
+		EditTarget:     "PORT=3000",
+		Replacement:    "PORT=4000",
 	}, repos); err != nil {
 		t.Fatalf("expected .env edit to succeed, got %v", err)
 	}
@@ -154,7 +154,7 @@ func TestRunOpOnRoot_EditableDevcontainerAndEnv_GitAndROBlocked(t *testing.T) {
 	for _, p := range []string{".git/config", ".git", "ro-lib/.git/HEAD", "rw-app/.git/hooks/pre-commit"} {
 		_, err := RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
 			Op:      contracts.FSOpWrite,
-			Target:  "slot-1",
+			SlotID:  "slot-1",
 			Path:    p,
 			Content: "hack",
 		}, repos)
@@ -166,7 +166,7 @@ func TestRunOpOnRoot_EditableDevcontainerAndEnv_GitAndROBlocked(t *testing.T) {
 	// ro sub-repo MUST be blocked for write, edit, put
 	_, err = RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
 		Op:      contracts.FSOpWrite,
-		Target:  "slot-1",
+		SlotID:  "slot-1",
 		Path:    "ro-lib/lib.go",
 		Content: "package hacked\n",
 	}, repos)
@@ -176,7 +176,7 @@ func TestRunOpOnRoot_EditableDevcontainerAndEnv_GitAndROBlocked(t *testing.T) {
 
 	_, err = RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
 		Op:         contracts.FSOpPut,
-		Target:     "slot-1",
+		SlotID:     "slot-1",
 		Path:       "ro-lib/blob.bin",
 		DataBase64: base64.StdEncoding.EncodeToString([]byte("abc")),
 	}, repos)
@@ -187,7 +187,7 @@ func TestRunOpOnRoot_EditableDevcontainerAndEnv_GitAndROBlocked(t *testing.T) {
 	// Reading ro sub-repo succeeds
 	rResp, err := RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
 		Op:     contracts.FSOpRead,
-		Target: "slot-1",
+		SlotID: "slot-1",
 		Path:   "ro-lib/lib.go",
 	}, repos)
 	if err != nil || rResp.Content != "package lib\n" {
@@ -197,7 +197,7 @@ func TestRunOpOnRoot_EditableDevcontainerAndEnv_GitAndROBlocked(t *testing.T) {
 	// rw sub-repo write succeeds
 	if _, err := RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
 		Op:      contracts.FSOpWrite,
-		Target:  "slot-1",
+		SlotID:  "slot-1",
 		Path:    "rw-app/main.go",
 		Content: "package main\n",
 	}, repos); err != nil {
@@ -211,7 +211,7 @@ func TestRunOpOnRoot_CASAndBinaryAndReadSlice(t *testing.T) {
 
 	wResp, err := RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
 		Op:      contracts.FSOpWrite,
-		Target:  "slot-1",
+		SlotID:  "slot-1",
 		Path:    "code.txt",
 		Content: "line1\nline2\nline3\nline4",
 	}, nil)
@@ -222,7 +222,7 @@ func TestRunOpOnRoot_CASAndBinaryAndReadSlice(t *testing.T) {
 	// Read slice preserves full file sha256
 	rSlice, err := RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
 		Op:        contracts.FSOpRead,
-		Target:    "slot-1",
+		SlotID:    "slot-1",
 		Path:      "code.txt",
 		StartLine: 2,
 		EndLine:   3,
@@ -240,11 +240,11 @@ func TestRunOpOnRoot_CASAndBinaryAndReadSlice(t *testing.T) {
 	// CAS mismatch
 	_, err = RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
 		Op:             contracts.FSOpEdit,
-		Target:         "slot-1",
+		SlotID:         "slot-1",
 		Path:           "code.txt",
 		ExpectedSHA256: strings.Repeat("0", 64),
-		OldText:        "line2",
-		NewText:        "LINE2",
+		EditTarget:     "line2",
+		Replacement:    "LINE2",
 	}, nil)
 	if !contracts.IsCode(err, contracts.ErrCASMismatch) {
 		t.Fatalf("expected ERR_CAS_MISMATCH, got %v", err)
@@ -253,11 +253,11 @@ func TestRunOpOnRoot_CASAndBinaryAndReadSlice(t *testing.T) {
 	// CAS success
 	eResp, err := RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
 		Op:             contracts.FSOpEdit,
-		Target:         "slot-1",
+		SlotID:         "slot-1",
 		Path:           "code.txt",
 		ExpectedSHA256: rSlice.SHA256,
-		OldText:        "line2",
-		NewText:        "LINE2",
+		EditTarget:     "line2",
+		Replacement:    "LINE2",
 	}, nil)
 	if err != nil {
 		t.Fatalf("expected CAS edit success, got %v", err)
@@ -270,7 +270,7 @@ func TestRunOpOnRoot_CASAndBinaryAndReadSlice(t *testing.T) {
 	rawBin := []byte{0x00, 0x01, 0xfe, 0xff, 'a', 'b'}
 	pResp, err := RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
 		Op:         contracts.FSOpPut,
-		Target:     "slot-1",
+		SlotID:     "slot-1",
 		Path:       "assets/logo.bin",
 		DataBase64: base64.StdEncoding.EncodeToString(rawBin),
 	}, nil)
@@ -279,7 +279,7 @@ func TestRunOpOnRoot_CASAndBinaryAndReadSlice(t *testing.T) {
 	}
 	gResp, err := RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
 		Op:     contracts.FSOpGet,
-		Target: "slot-1",
+		SlotID: "slot-1",
 		Path:   "assets/logo.bin",
 	}, nil)
 	if err != nil {
@@ -293,7 +293,7 @@ func TestRunOpOnRoot_CASAndBinaryAndReadSlice(t *testing.T) {
 	// Grep & Glob
 	grepResp, err := RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
 		Op:      contracts.FSOpGrep,
-		Target:  "slot-1",
+		SlotID:  "slot-1",
 		Pattern: "LINE2",
 	}, nil)
 	if err != nil || len(grepResp.Matches) != 1 || grepResp.Matches[0] != "code.txt:2:LINE2" {
@@ -302,7 +302,7 @@ func TestRunOpOnRoot_CASAndBinaryAndReadSlice(t *testing.T) {
 
 	globResp, err := RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
 		Op:      contracts.FSOpGlob,
-		Target:  "slot-1",
+		SlotID:  "slot-1",
 		Pattern: "**/*.bin",
 	}, nil)
 	if err != nil || len(globResp.Matches) != 1 || globResp.Matches[0] != "assets/logo.bin" {
@@ -339,7 +339,7 @@ func TestRunOpOnRoot_DiffWithSubdir(t *testing.T) {
 
 	resp, err := RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
 		Op:     contracts.FSOpDiff,
-		Target: "slot-1",
+		SlotID: "slot-1",
 		Subdir: "repo-b",
 	}, nil)
 	if err != nil {
@@ -425,7 +425,7 @@ func TestManagerExecute_MainAndLeaseStates(t *testing.T) {
 	for _, op := range []contracts.FSOperation{contracts.FSOpWrite, contracts.FSOpEdit, contracts.FSOpPut} {
 		_, err := mgr.Execute(ctx, contracts.SlotFSRequest{
 			Op:      op,
-			Target:  "@main",
+			SlotID:  "@main",
 			Project: projDir,
 			Path:    "README.md",
 		})
@@ -437,7 +437,7 @@ func TestManagerExecute_MainAndLeaseStates(t *testing.T) {
 	// @main read invokes helper with --network none and :ro mount
 	resp, err := mgr.Execute(ctx, contracts.SlotFSRequest{
 		Op:      contracts.FSOpRead,
-		Target:  "@main",
+		SlotID:  "@main",
 		Project: projDir,
 		Path:    "README.md",
 	})
@@ -455,7 +455,7 @@ func TestManagerExecute_MainAndLeaseStates(t *testing.T) {
 	// Parked slot rejected
 	_, err = mgr.Execute(ctx, contracts.SlotFSRequest{
 		Op:     contracts.FSOpRead,
-		Target: "slot-parked",
+		SlotID: "slot-parked",
 		Path:   "README.md",
 	})
 	if !contracts.IsCode(err, contracts.ErrInvalidState) {
@@ -465,7 +465,7 @@ func TestManagerExecute_MainAndLeaseStates(t *testing.T) {
 	// Active slot write uses :rw and touches activity
 	_, err = mgr.Execute(ctx, contracts.SlotFSRequest{
 		Op:      contracts.FSOpWrite,
-		Target:  "slot-active",
+		SlotID:  "slot-active",
 		Path:    "note.txt",
 		Content: "ok",
 	})
@@ -500,7 +500,7 @@ func TestRunHelper_StdinStdout(t *testing.T) {
 		Root: root,
 		Req: contracts.SlotFSRequest{
 			Op:     contracts.FSOpRead,
-			Target: "slot-1",
+			SlotID: "slot-1",
 			Path:   "hello.txt",
 		},
 	})
@@ -642,7 +642,7 @@ func TestManagerExecute_MainMountTranslationBindVolumeRetryAndOwnerRepo(t *testi
 	// First call: inspect fails -> falls back to id.CanonicalRoot, does NOT poison cache.
 	resp, err := mgr.Execute(ctx, contracts.SlotFSRequest{
 		Op:      contracts.FSOpRead,
-		Target:  "@main",
+		SlotID:  "@main",
 		Project: "hanzhad/pin-vault",
 		Path:    "README.md",
 	})
@@ -662,7 +662,7 @@ func TestManagerExecute_MainMountTranslationBindVolumeRetryAndOwnerRepo(t *testi
 	prevInspects := runner.inspectCalls
 	resp, err = mgr.Execute(ctx, contracts.SlotFSRequest{
 		Op:      contracts.FSOpRead,
-		Target:  "@main",
+		SlotID:  "@main",
 		Project: "hanzhad/pin-vault",
 		Path:    "README.md",
 	})
@@ -683,7 +683,7 @@ func TestManagerExecute_MainMountTranslationBindVolumeRetryAndOwnerRepo(t *testi
 	inspBeforeCached := runner.inspectCalls
 	_, err = mgr.Execute(ctx, contracts.SlotFSRequest{
 		Op:      contracts.FSOpRead,
-		Target:  "@main",
+		SlotID:  "@main",
 		Project: "hanzhad/pin-vault",
 		Path:    "README.md",
 	})
@@ -713,7 +713,7 @@ func TestManagerExecute_MainMountTranslationBindVolumeRetryAndOwnerRepo(t *testi
 	})
 	_, err = volMgr.Execute(ctx, contracts.SlotFSRequest{
 		Op:      contracts.FSOpRead,
-		Target:  "@main",
+		SlotID:  "@main",
 		Project: "hanzhad/pin-vault",
 		Path:    "README.md",
 	})
@@ -761,7 +761,7 @@ func TestManagerExecute_MainMountTranslationBindVolumeRetryAndOwnerRepo(t *testi
 	})
 	slugResp, err := slugMgr.Execute(ctx, contracts.SlotFSRequest{
 		Op:      contracts.FSOpRead,
-		Target:  "@main",
+		SlotID:  "@main",
 		Project: "hanzhad/pin-vault",
 		Path:    "README.md",
 	})
@@ -795,7 +795,7 @@ func TestRunOpOnRoot_GlobAndGrepHideAdoRepos(t *testing.T) {
 
 	globResp, err := RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
 		Op:      contracts.FSOpGlob,
-		Target:  "slot-1",
+		SlotID:  "slot-1",
 		Pattern: "**/*",
 	}, nil)
 	if err != nil {
@@ -807,7 +807,7 @@ func TestRunOpOnRoot_GlobAndGrepHideAdoRepos(t *testing.T) {
 
 	globSubResp, err := RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
 		Op:      contracts.FSOpGlob,
-		Target:  "slot-1",
+		SlotID:  "slot-1",
 		Subdir:  ".ado-repos/nested",
 		Pattern: "**/*",
 	}, nil)
@@ -820,7 +820,7 @@ func TestRunOpOnRoot_GlobAndGrepHideAdoRepos(t *testing.T) {
 
 	grepResp, err := RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
 		Op:      contracts.FSOpGrep,
-		Target:  "slot-1",
+		SlotID:  "slot-1",
 		Pattern: "NEEDLE_TOKEN",
 	}, nil)
 	if err != nil {
@@ -832,7 +832,7 @@ func TestRunOpOnRoot_GlobAndGrepHideAdoRepos(t *testing.T) {
 
 	grepSubResp, err := RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
 		Op:      contracts.FSOpGrep,
-		Target:  "slot-1",
+		SlotID:  "slot-1",
 		Subdir:  ".ado-repos",
 		Pattern: "NEEDLE_TOKEN",
 	}, nil)
@@ -900,7 +900,7 @@ func TestManagerExecute_MainUsesEnsureRepoAndMapsRAMLocked(t *testing.T) {
 
 	resp, err := mgr.Execute(ctx, contracts.SlotFSRequest{
 		Op:      contracts.FSOpRead,
-		Target:  "@main",
+		SlotID:  "@main",
 		Project: "acme/app",
 		Path:    "HELLO.md",
 	})
@@ -919,7 +919,7 @@ func TestManagerExecute_MainUsesEnsureRepoAndMapsRAMLocked(t *testing.T) {
 		WithLocation("", 0, "acme-key")
 	_, err = mgr.Execute(ctx, contracts.SlotFSRequest{
 		Op:      contracts.FSOpRead,
-		Target:  "@main",
+		SlotID:  "@main",
 		Project: "acme/app",
 		Path:    "HELLO.md",
 	})
@@ -979,7 +979,7 @@ func TestManagerExecute_MainAutoFetchLocalOrigin(t *testing.T) {
 
 	resp, err := mgr.Execute(ctx, contracts.SlotFSRequest{
 		Op:      contracts.FSOpRead,
-		Target:  "@main",
+		SlotID:  "@main",
 		Project: "acme/demo",
 		Path:    "VER.txt",
 	})
@@ -988,5 +988,172 @@ func TestManagerExecute_MainAutoFetchLocalOrigin(t *testing.T) {
 	}
 	if resp.Content != "v2\n" {
 		t.Fatalf("expected @main EnsureRepo fetch to pull v2, got %q", resp.Content)
+	}
+}
+
+func TestRunOpOnRoot_AtomicBatchEditAndRollback(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+
+	initial := "alpha = \"1\"\nbeta = '2'\ngamma = $3 > out\n"
+	wResp, err := RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
+		Op:      contracts.FSOpWrite,
+		SlotID:  "slot-1",
+		Path:    "config.txt",
+		Content: initial,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Mutually exclusive target/replacement and edits rejected.
+	_, err = RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
+		Op:             contracts.FSOpEdit,
+		SlotID:         "slot-1",
+		Path:           "config.txt",
+		ExpectedSHA256: wResp.SHA256,
+		EditTarget:     "alpha",
+		Replacement:    "ALPHA",
+		Edits:          []contracts.SlotFSEdit{{Target: "beta", Replacement: "BETA"}},
+	}, nil)
+	if !contracts.IsCode(err, contracts.ErrInvalidArgument) {
+		t.Fatalf("expected ERR_INVALID_ARGUMENT when both target and edits are set, got %v", err)
+	}
+
+	// Atomic rollback: second edit fails -> file on disk must remain unchanged.
+	_, err = RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
+		Op:             contracts.FSOpEdit,
+		SlotID:         "slot-1",
+		Path:           "config.txt",
+		ExpectedSHA256: wResp.SHA256,
+		Edits: []contracts.SlotFSEdit{
+			{Target: "alpha = \"1\"", Replacement: "alpha = \"ONE\""},
+			{Target: "nonexistent", Replacement: "boom"},
+		},
+	}, nil)
+	if !contracts.IsCode(err, contracts.ErrInvalidArgument) {
+		t.Fatalf("expected ERR_INVALID_ARGUMENT for failing batch edit, got %v", err)
+	}
+	checkRead, err := RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
+		Op:     contracts.FSOpRead,
+		SlotID: "slot-1",
+		Path:   "config.txt",
+	}, nil)
+	if err != nil || checkRead.Content != initial || checkRead.SHA256 != wResp.SHA256 {
+		t.Fatalf("file was modified despite failed batch edit: resp=%+v err=%v", checkRead, err)
+	}
+
+	// Batch edit success with special characters and CAS.
+	eResp, err := RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
+		Op:             contracts.FSOpEdit,
+		SlotID:         "slot-1",
+		Path:           "config.txt",
+		ExpectedSHA256: wResp.SHA256,
+		Edits: []contracts.SlotFSEdit{
+			{Target: "alpha = \"1\"", Replacement: "alpha = \"ONE\""},
+			{Target: "gamma = $3 > out", Replacement: "gamma = '$3' >> out2"},
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("batch edit failed: %v", err)
+	}
+	afterRead, err := RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
+		Op:     contracts.FSOpRead,
+		SlotID: "slot-1",
+		Path:   "config.txt",
+	}, nil)
+	want := "alpha = \"ONE\"\nbeta = '2'\ngamma = '$3' >> out2\n"
+	if err != nil || afterRead.Content != want || afterRead.SHA256 != eResp.SHA256 {
+		t.Fatalf("unexpected content after batch edit: got=%q want=%q err=%v", afterRead.Content, want, err)
+	}
+}
+
+func TestManager_SessionOwnershipMatrix(t *testing.T) {
+	ctx := context.Background()
+	workDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(workDir, "hello.txt"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ownerHash := hashSessionID("owner-sess")
+	coordHash := hashSessionID("coord-sess")
+	leases := map[string]*contracts.LeaseRecord{
+		"slot-owned": {
+			SlotID:            "slot-owned",
+			State:             contracts.SlotStateActive,
+			SessionSHA256:     ownerHash,
+			RootSessionSHA256: coordHash,
+			WorkspaceVolume:   "vol-slot-owned",
+		},
+	}
+
+	runner := &fakeRunner{workDir: workDir}
+	mgr := New(Config{
+		EngineImage: "devcontainer-orchestrator:test",
+		DockerBin:   "docker",
+		LeaseLookup: func(id string) (*contracts.LeaseRecord, bool) {
+			rec, ok := leases[id]
+			return rec, ok
+		},
+		Runner: runner,
+	})
+
+	// Read is open to foreign session and coordinator.
+	for _, sess := range []string{"", "foreign-sess", "coord-sess", "owner-sess"} {
+		resp, err := mgr.Execute(ctx, contracts.SlotFSRequest{
+			Op:        contracts.FSOpRead,
+			SlotID:    "slot-owned",
+			SessionID: sess,
+			Path:      "hello.txt",
+		})
+		if err != nil || resp.Content != "hello\n" {
+			t.Fatalf("read with session %q failed: resp=%+v err=%v", sess, resp, err)
+		}
+	}
+
+	// Mutating ops (write/edit/put) rejected for foreign, coordinator, and missing session.
+	for _, sess := range []string{"", "foreign-sess", "coord-sess"} {
+		_, err := mgr.Execute(ctx, contracts.SlotFSRequest{
+			Op:        contracts.FSOpWrite,
+			SlotID:    "slot-owned",
+			SessionID: sess,
+			Path:      "hello.txt",
+			Content:   "blocked\n",
+		})
+		if !contracts.IsCode(err, contracts.ErrForeignSession) {
+			t.Fatalf("expected ERR_FOREIGN_SESSION for write with session %q, got %v", sess, err)
+		}
+		_, err = mgr.Execute(ctx, contracts.SlotFSRequest{
+			Op:         contracts.FSOpPut,
+			SlotID:     "slot-owned",
+			SessionID:  sess,
+			Path:       "bin.dat",
+			DataBase64: base64.StdEncoding.EncodeToString([]byte("x")),
+		})
+		if !contracts.IsCode(err, contracts.ErrForeignSession) {
+			t.Fatalf("expected ERR_FOREIGN_SESSION for put with session %q, got %v", sess, err)
+		}
+	}
+
+	// Owner write succeeds.
+	if _, err := mgr.Execute(ctx, contracts.SlotFSRequest{
+		Op:        contracts.FSOpWrite,
+		SlotID:    "slot-owned",
+		SessionID: "owner-sess",
+		Path:      "hello.txt",
+		Content:   "updated\n",
+	}); err != nil {
+		t.Fatalf("owner write failed: %v", err)
+	}
+
+	// Operator write succeeds without session.
+	if _, err := mgr.Execute(ctx, contracts.SlotFSRequest{
+		Op:       contracts.FSOpWrite,
+		SlotID:   "slot-owned",
+		Operator: true,
+		Path:     "hello.txt",
+		Content:  "operator\n",
+	}); err != nil {
+		t.Fatalf("operator write failed: %v", err)
 	}
 }

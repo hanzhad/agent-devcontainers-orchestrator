@@ -63,6 +63,7 @@ type AcquireRequest struct {
 	Project           string            `json:"project,omitempty"`
 	Holder            string            `json:"holder"`
 	SessionID         string            `json:"session_id,omitempty"`
+	RootSessionID     string            `json:"root_session_id,omitempty"`
 	SlotID            string            `json:"slot_id,omitempty"`
 	Ephemeral         bool              `json:"ephemeral,omitempty"`
 	Wait              bool              `json:"wait,omitempty"`
@@ -76,10 +77,11 @@ type AcquireRequest struct {
 	ProjectRemoteHint string            `json:"project_remote_hint,omitempty"`
 }
 
-// AcquireResponse returns the active slot lease and one-time raw lease token.
+// AcquireResponse returns the active slot lease details.
+// LeaseToken is kept internal to the daemon and omitted from client responses.
 type AcquireResponse struct {
 	SlotID             string            `json:"slot_id"`
-	LeaseToken         string            `json:"lease_token"`
+	LeaseToken         string            `json:"lease_token,omitempty"`
 	ProjectKey         string            `json:"project_key"`
 	ProjectLabel       string            `json:"project_label"`
 	Holder             string            `json:"holder"`
@@ -97,9 +99,13 @@ type AcquireResponse struct {
 
 // ReleaseRequest requests returning or discarding a slot lease.
 type ReleaseRequest struct {
-	SlotID  string `json:"slot_id"`
-	Holder  string `json:"holder"`
-	Discard bool   `json:"discard,omitempty"`
+	SlotID        string `json:"slot_id"`
+	Holder        string `json:"holder,omitempty"`
+	SessionID     string `json:"session_id,omitempty"`
+	RootSessionID string `json:"root_session_id,omitempty"`
+	Takeover      bool   `json:"takeover,omitempty"`
+	Discard       bool   `json:"discard,omitempty"`
+	Operator      bool   `json:"operator,omitempty"`
 }
 
 // ReleaseResponse reports slot release completion.
@@ -112,9 +118,13 @@ type ReleaseResponse struct {
 
 // ParkRequest requests suspending an active slot while preserving its lease.
 type ParkRequest struct {
-	SlotID string `json:"slot_id"`
-	Holder string `json:"holder"`
-	Reason string `json:"reason,omitempty"`
+	SlotID        string `json:"slot_id"`
+	Holder        string `json:"holder,omitempty"`
+	SessionID     string `json:"session_id,omitempty"`
+	RootSessionID string `json:"root_session_id,omitempty"`
+	Takeover      bool   `json:"takeover,omitempty"`
+	Reason        string `json:"reason,omitempty"`
+	Operator      bool   `json:"operator,omitempty"`
 }
 
 // ParkResponse reports slot parking completion.
@@ -125,11 +135,15 @@ type ParkResponse struct {
 
 // ResumeRequest requests resuming an existing slot, rescue archive, or remote branch.
 type ResumeRequest struct {
-	Target     string   `json:"target"`
-	Project    string   `json:"project,omitempty"`
-	Holder     string   `json:"holder"`
-	SessionID  string   `json:"session_id,omitempty"`
-	AllowHosts []string `json:"allow_hosts,omitempty"`
+	Target        string   `json:"target,omitempty"`
+	SlotID        string   `json:"slot_id,omitempty"`
+	Project       string   `json:"project,omitempty"`
+	Holder        string   `json:"holder,omitempty"`
+	SessionID     string   `json:"session_id,omitempty"`
+	RootSessionID string   `json:"root_session_id,omitempty"`
+	Takeover      bool     `json:"takeover,omitempty"`
+	AllowHosts    []string `json:"allow_hosts,omitempty"`
+	Operator      bool     `json:"operator,omitempty"`
 }
 
 // ResumeResponse returns the resumed slot lease details.
@@ -140,12 +154,16 @@ type ResumeResponse struct {
 
 // ExecRequest requests running a command inside an active slot via the Admission Queue.
 type ExecRequest struct {
-	SlotID     string            `json:"slot_id"`
-	LeaseToken string            `json:"lease_token"`
-	Cwd        string            `json:"cwd,omitempty"`
-	Command    []string          `json:"command"`
-	Env        map[string]string `json:"env,omitempty"`
-	TimeoutSec int64             `json:"timeout_sec,omitempty"`
+	SlotID        string            `json:"slot_id"`
+	SessionID     string            `json:"session_id,omitempty"`
+	RootSessionID string            `json:"root_session_id,omitempty"`
+	Holder        string            `json:"holder,omitempty"`
+	LeaseToken    string            `json:"lease_token,omitempty"`
+	Cwd           string            `json:"cwd,omitempty"`
+	Command       []string          `json:"command"`
+	Env           map[string]string `json:"env,omitempty"`
+	TimeoutSec    int64             `json:"timeout_sec,omitempty"`
+	Operator      bool              `json:"operator,omitempty"`
 }
 
 // ExecResponse captures command exit status and output from slot execution.
@@ -177,25 +195,35 @@ const (
 	FSOpGet     FSOperation = "get"
 )
 
+// SlotFSEdit describes a single find-and-replace edit applied atomically by slotfs edit.
+type SlotFSEdit struct {
+	Target      string `json:"target"`
+	Replacement string `json:"replacement"`
+}
+
 // SlotFSRequest carries parameters for any slotfs operation on a slot or @main.
 type SlotFSRequest struct {
-	Op             FSOperation `json:"op"`
-	Target         string      `json:"target"`
-	Project        string      `json:"project,omitempty"`
-	Path           string      `json:"path,omitempty"`
-	Subdir         string      `json:"subdir,omitempty"`
-	Pattern        string      `json:"pattern,omitempty"`
-	StartLine      int         `json:"start_line,omitempty"`
-	EndLine        int         `json:"end_line,omitempty"`
-	Content        string      `json:"content,omitempty"`
-	OldText        string      `json:"old_text,omitempty"`
-	NewText        string      `json:"new_text,omitempty"`
-	ExpectedSHA256 string      `json:"expected_sha256,omitempty"`
-	DataBase64     string      `json:"data_base64,omitempty"`
-	MaxBytes       int64       `json:"max_bytes,omitempty"`
-	BaseRef        string      `json:"base_ref,omitempty"`
-	BaseOID        string      `json:"base_oid,omitempty"`
-	HeadOID        string      `json:"head_oid,omitempty"`
+	Op             FSOperation  `json:"op"`
+	SlotID         string       `json:"slot_id"`
+	Project        string       `json:"project,omitempty"`
+	SessionID      string       `json:"session_id,omitempty"`
+	RootSessionID  string       `json:"root_session_id,omitempty"`
+	Operator       bool         `json:"operator,omitempty"`
+	Path           string       `json:"path,omitempty"`
+	Subdir         string       `json:"subdir,omitempty"`
+	Pattern        string       `json:"pattern,omitempty"`
+	StartLine      int          `json:"start_line,omitempty"`
+	EndLine        int          `json:"end_line,omitempty"`
+	Content        string       `json:"content,omitempty"`
+	EditTarget     string       `json:"target,omitempty"`
+	Replacement    string       `json:"replacement,omitempty"`
+	Edits          []SlotFSEdit `json:"edits,omitempty"`
+	ExpectedSHA256 string       `json:"expected_sha256,omitempty"`
+	DataBase64     string       `json:"data_base64,omitempty"`
+	MaxBytes       int64        `json:"max_bytes,omitempty"`
+	BaseRef        string       `json:"base_ref,omitempty"`
+	BaseOID        string       `json:"base_oid,omitempty"`
+	HeadOID        string       `json:"head_oid,omitempty"`
 }
 
 // CommitInfo describes a single commit returned by slotfs log.
@@ -229,12 +257,13 @@ type LeaseCheckRequest struct {
 
 // LeaseCheckResponse reports whether the queried slot lease is valid and active.
 type LeaseCheckResponse struct {
-	Valid         bool      `json:"valid"`
-	SlotID        string    `json:"slot_id"`
-	State         SlotState `json:"state,omitempty"`
-	Holder        string    `json:"holder,omitempty"`
-	SessionSHA256 string    `json:"session_sha256,omitempty"`
-	Reason        string    `json:"reason,omitempty"`
+	Valid             bool      `json:"valid"`
+	SlotID            string    `json:"slot_id"`
+	State             SlotState `json:"state,omitempty"`
+	Holder            string    `json:"holder,omitempty"`
+	SessionSHA256     string    `json:"session_sha256,omitempty"`
+	RootSessionSHA256 string    `json:"root_session_sha256,omitempty"`
+	Reason            string    `json:"reason,omitempty"`
 }
 
 // StatusRequest queries pool or project slot status.

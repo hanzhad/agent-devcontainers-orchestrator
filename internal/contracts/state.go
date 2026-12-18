@@ -178,6 +178,7 @@ type LeaseRecord struct {
 	State              SlotState         `json:"state"`
 	Holder             string            `json:"holder,omitempty"`
 	SessionSHA256      string            `json:"session_sha256,omitempty"`
+	RootSessionSHA256  string            `json:"root_session_sha256,omitempty"`
 	LeaseTokenSHA256   string            `json:"lease_token_sha256,omitempty"`
 	Ephemeral          bool              `json:"ephemeral"`
 	IdleLimitSec       int64             `json:"idle_limit_sec"`
