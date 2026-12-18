@@ -164,7 +164,7 @@ Agent Commands (stateless, unified with MCP):`)
 	}
 	fmt.Fprintln(w, `
 Operator & Utility Commands (TTY-guarded where privileged):
-  auth-unlock          Read RAM forge or signing secret from stdin for a key or project (requires owner TTY)
+  auth-unlock          Read RAM forge or signing secret from stdin for a key or project (stdin pipe supported)
   operator             Operator controls (pool, status, fs, acquire, resume, park, release, exec, lease-check, logs, pause, quota, cache, rescue; requires owner TTY)
   rescue               Inspect, annotate, list, or purge rescue archives (purge requires owner TTY)
   lease-check          Verify active session lease ownership

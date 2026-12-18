@@ -44,6 +44,10 @@ case "$1" in
     usage
     ;;
   *)
-    exec docker exec -i "${CONTAINER_NAME}" devcontainer-orchestrator "$@"
+    if [[ -t 0 && ( -t 1 || -t 2 ) ]]; then
+      exec docker exec -it "${CONTAINER_NAME}" devcontainer-orchestrator "$@"
+    else
+      exec docker exec -i "${CONTAINER_NAME}" devcontainer-orchestrator "$@"
+    fi
     ;;
 esac
