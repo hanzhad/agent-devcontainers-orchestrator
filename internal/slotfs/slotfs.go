@@ -20,6 +20,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"unicode"
 
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/contracts"
 )
@@ -154,11 +155,12 @@ func (m *Manager) Execute(ctx context.Context, req contracts.SlotFSRequest) (*co
 			return nil, contracts.NewError(contracts.ErrSlotNotFound, fmt.Sprintf("slot %q was not found", req.Target)).
 				WithHint("Run slot_status to list active or parked slots.")
 		}
-		if lease.State != contracts.SlotStateActive {
+		allowParked := req.Op == contracts.FSOpLog || req.Op == contracts.FSOpCompare
+		if lease.State != contracts.SlotStateActive && !(allowParked && lease.State == contracts.SlotStateParked) {
 			return nil, contracts.NewError(contracts.ErrInvalidState, fmt.Sprintf("slot %q is in state %q; must be active", req.Target, lease.State)).
 				WithHint("Resume or acquire an active slot before running slotfs operations.")
 		}
-		if m.cfg.TouchActivity != nil {
+		if lease.State == contracts.SlotStateActive && m.cfg.TouchActivity != nil {
 			m.cfg.TouchActivity(req.Target)
 		}
 		mountSrc = lease.WorkspaceVolume
@@ -431,6 +433,10 @@ func RunOpOnRoot(ctx context.Context, rootDir string, req contracts.SlotFSReques
 		return opGlob(canonRoot, req)
 	case contracts.FSOpDiff:
 		return opDiff(ctx, canonRoot, req, repos)
+	case contracts.FSOpLog:
+		return opLog(ctx, canonRoot, req, repos)
+	case contracts.FSOpCompare:
+		return opCompare(ctx, canonRoot, req, repos)
 	default:
 		return nil, contracts.NewError(contracts.ErrInvalidArgument, fmt.Sprintf("unsupported op %q", req.Op))
 	}
@@ -806,31 +812,54 @@ func opGlob(canonRoot string, req contracts.SlotFSRequest) (*contracts.SlotFSRes
 	}, nil
 }
 
-func opDiff(ctx context.Context, canonRoot string, req contracts.SlotFSRequest, repos []contracts.RepoStatus) (*contracts.SlotFSResponse, error) {
-	var diffDirs []string
-	if strings.TrimSpace(req.Subdir) != "" {
-		targetDir, _, err := resolveSafeDirPath(canonRoot, req.Subdir)
+func resolveGitRepoDirs(canonRoot, subdir string, repos []contracts.RepoStatus) ([]string, error) {
+	if strings.TrimSpace(subdir) != "" {
+		targetDir, _, err := resolveSafeDirPath(canonRoot, subdir)
 		if err != nil {
 			return nil, err
 		}
-		diffDirs = []string{targetDir}
-	} else if dirExists(filepath.Join(canonRoot, ".git")) {
-		diffDirs = []string{canonRoot}
-	} else if len(repos) > 0 {
+		return []string{targetDir}, nil
+	}
+	if dirExists(filepath.Join(canonRoot, ".git")) {
+		return []string{canonRoot}, nil
+	}
+	if len(repos) > 0 {
+		var dirs []string
 		for _, r := range repos {
 			rel := normalizeRepoRel(r)
 			if rel != "" {
 				candidate := filepath.Join(canonRoot, filepath.FromSlash(rel))
 				if dirExists(filepath.Join(candidate, ".git")) {
-					diffDirs = append(diffDirs, candidate)
+					dirs = append(dirs, candidate)
 				}
 			}
 		}
-		if len(diffDirs) == 0 {
-			diffDirs = []string{canonRoot}
+		if len(dirs) > 0 {
+			return dirs, nil
 		}
-	} else {
-		diffDirs = []string{canonRoot}
+	}
+	return []string{canonRoot}, nil
+}
+
+func validateGitRef(field, raw string) error {
+	if raw == "" {
+		return nil
+	}
+	if strings.HasPrefix(raw, "-") {
+		return contracts.NewError(contracts.ErrInvalidArgument, fmt.Sprintf("%s %q cannot start with '-'", field, raw))
+	}
+	for _, r := range raw {
+		if r == 0 || unicode.IsSpace(r) || unicode.IsControl(r) {
+			return contracts.NewError(contracts.ErrInvalidArgument, fmt.Sprintf("%s contains invalid whitespace or control characters", field))
+		}
+	}
+	return nil
+}
+
+func opDiff(ctx context.Context, canonRoot string, req contracts.SlotFSRequest, repos []contracts.RepoStatus) (*contracts.SlotFSResponse, error) {
+	diffDirs, err := resolveGitRepoDirs(canonRoot, req.Subdir, repos)
+	if err != nil {
+		return nil, err
 	}
 
 	var combined strings.Builder
@@ -858,6 +887,115 @@ func opDiff(ctx context.Context, canonRoot string, req contracts.SlotFSRequest, 
 	}
 
 	diffText := combined.String()
+	maxB := req.MaxBytes
+	if maxB <= 0 {
+		maxB = defaultMaxBytes
+	}
+	truncated := false
+	if int64(len(diffText)) > maxB {
+		diffText = diffText[:maxB]
+		truncated = true
+	}
+
+	return &contracts.SlotFSResponse{
+		Target:    req.Target,
+		Path:      req.Subdir,
+		Diff:      diffText,
+		Truncated: truncated,
+	}, nil
+}
+
+func opLog(ctx context.Context, canonRoot string, req contracts.SlotFSRequest, repos []contracts.RepoStatus) (*contracts.SlotFSResponse, error) {
+	if err := validateGitRef("base_ref", req.BaseRef); err != nil {
+		return nil, err
+	}
+	dirs, err := resolveGitRepoDirs(canonRoot, req.Subdir, repos)
+	if err != nil {
+		return nil, err
+	}
+	dir := dirs[0]
+
+	rev := "HEAD"
+	if req.BaseRef != "" {
+		rev = req.BaseRef + "..HEAD"
+	}
+
+	cmd := exec.CommandContext(ctx, "git",
+		"-c", "safe.directory=*",
+		"-c", "core.hooksPath=/dev/null",
+		"-c", "core.fsmonitor=false",
+		"-C", dir,
+		"log", "--reverse", "--format=%x1e%H%x1f%P%x1f%B", rev, "--",
+	)
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		return nil, contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("git log failed in %s: %s", dir, strings.TrimSpace(errBuf.String())), err)
+	}
+
+	var commits []contracts.CommitInfo
+	for _, rec := range strings.Split(outBuf.String(), "\x1e") {
+		if rec == "" {
+			continue
+		}
+		parts := strings.SplitN(rec, "\x1f", 3)
+		if len(parts) < 3 {
+			continue
+		}
+		sha := strings.TrimSpace(parts[0])
+		if sha == "" {
+			continue
+		}
+		commits = append(commits, contracts.CommitInfo{
+			SHA:     sha,
+			Parents: strings.Fields(parts[1]),
+			Message: strings.TrimRight(parts[2], "\r\n"),
+		})
+	}
+
+	return &contracts.SlotFSResponse{
+		Target:  req.Target,
+		Path:    req.Subdir,
+		Commits: commits,
+	}, nil
+}
+
+func opCompare(ctx context.Context, canonRoot string, req contracts.SlotFSRequest, repos []contracts.RepoStatus) (*contracts.SlotFSResponse, error) {
+	if req.BaseOID == "" {
+		return nil, contracts.NewError(contracts.ErrInvalidArgument, "base_oid is required for compare")
+	}
+	if req.HeadOID == "" {
+		return nil, contracts.NewError(contracts.ErrInvalidArgument, "head_oid is required for compare")
+	}
+	if err := validateGitRef("base_oid", req.BaseOID); err != nil {
+		return nil, err
+	}
+	if err := validateGitRef("head_oid", req.HeadOID); err != nil {
+		return nil, err
+	}
+
+	dirs, err := resolveGitRepoDirs(canonRoot, req.Subdir, repos)
+	if err != nil {
+		return nil, err
+	}
+	dir := dirs[0]
+
+	cmd := exec.CommandContext(ctx, "git",
+		"-c", "safe.directory=*",
+		"-c", "core.hooksPath=/dev/null",
+		"-c", "core.fsmonitor=false",
+		"-C", dir,
+		"diff", "-M", "--no-color", "--no-ext-diff", req.BaseOID, req.HeadOID, "--",
+	)
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		return nil, contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("git diff failed in %s: %s", dir, strings.TrimSpace(errBuf.String())), err)
+	}
+
+	diffText := outBuf.String()
 	maxB := req.MaxBytes
 	if maxB <= 0 {
 		maxB = defaultMaxBytes
@@ -1167,6 +1305,7 @@ func hasHiddenMetadataSegment(relPath string) bool {
 func isValidOp(op contracts.FSOperation) bool {
 	switch op {
 	case contracts.FSOpRead, contracts.FSOpGrep, contracts.FSOpGlob, contracts.FSOpDiff,
+		contracts.FSOpLog, contracts.FSOpCompare,
 		contracts.FSOpWrite, contracts.FSOpEdit, contracts.FSOpPut, contracts.FSOpGet:
 		return true
 	default:
