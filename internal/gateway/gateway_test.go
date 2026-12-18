@@ -617,3 +617,95 @@ func TestPauseAndResumeGateway(t *testing.T) {
 		t.Fatalf("expected recreated gateway, got cid=%q recreated=%v", cid2, recreated2)
 	}
 }
+
+func TestPauseAndResumeGateway_ReleasesAndRecreatesNetwork(t *testing.T) {
+	stateDir := t.TempDir()
+	netExists := true
+	var calls []string
+
+	runner := &mockDockerRunner{
+		hook: func(name string, args []string) (string, string, error) {
+			joined := strings.Join(args, " ")
+			calls = append(calls, joined)
+			switch {
+			case strings.HasPrefix(joined, "ps -a --filter network=agent-slot-slot-net"):
+				return "dev-cid-123 dev-container\ngw-cid-456 gateway-slot-net\n", "", nil
+			case strings.HasPrefix(joined, "network rm agent-slot-slot-net"):
+				netExists = false
+				return "agent-slot-slot-net\n", "", nil
+			case strings.HasPrefix(joined, "network inspect agent-slot-slot-net"):
+				if !netExists {
+					return "", "Error: No such network: agent-slot-slot-net", fmt.Errorf("exit status 1")
+				}
+				return "[]\n", "", nil
+			case strings.HasPrefix(joined, "network create"):
+				netExists = true
+				return "new-net-id\n", "", nil
+			case strings.HasPrefix(joined, "start gateway-slot-net"):
+				return "gateway-slot-net\n", "", nil
+			case strings.HasPrefix(joined, "inspect --format {{.Id}} gateway-slot-net"):
+				return "gw-cid-456\n", "", nil
+			case strings.HasPrefix(joined, "port gateway-slot-net"):
+				return "8080/tcp -> 127.0.0.1:48080\n", "", nil
+			default:
+				return "", "", nil
+			}
+		},
+	}
+
+	mgr := New(Config{
+		EngineImage: "devcontainer-orchestrator:test",
+		StateDir:    stateDir,
+		Runner:      runner,
+	})
+
+	if err := mgr.PauseGateway(context.Background(), "slot-net"); err != nil {
+		t.Fatalf("PauseGateway failed: %v", err)
+	}
+	if netExists {
+		t.Fatal("expected PauseGateway to remove agent-slot-slot-net")
+	}
+
+	parkedFile := filepath.Join(stateDir, "gateway", "slot-net", parkedContainersFileName)
+	raw, err := os.ReadFile(parkedFile)
+	if err != nil {
+		t.Fatalf("expected parked_containers.json to be written: %v", err)
+	}
+	if !strings.Contains(string(raw), "dev-cid-123") || strings.Contains(string(raw), "gw-cid-456") {
+		t.Fatalf("unexpected parked_containers.json contents: %s", string(raw))
+	}
+
+	cid, netName, mappings, recreated, err := mgr.ResumeGateway(context.Background(), "slot-net", []string{"example.com"}, []contracts.PortSpec{{Port: 8080}})
+	if err != nil {
+		t.Fatalf("ResumeGateway failed: %v", err)
+	}
+	if recreated || cid != "gw-cid-456" || netName != "agent-slot-slot-net" || mappings["8080"] != "127.0.0.1:48080" {
+		t.Fatalf("unexpected resume result: cid=%q net=%q recreated=%v mappings=%+v", cid, netName, recreated, mappings)
+	}
+	if !netExists {
+		t.Fatal("expected ResumeGateway to recreate agent-slot-slot-net")
+	}
+	if _, err := os.Stat(parkedFile); !os.IsNotExist(err) {
+		t.Fatalf("expected parked_containers.json to be removed after resume, stat err=%v", err)
+	}
+
+	var sawDisconnectDev, sawCreateNet, sawConnectGW, sawConnectDev bool
+	for _, c := range calls {
+		if c == "network disconnect -f agent-slot-slot-net dev-cid-123" {
+			sawDisconnectDev = true
+		}
+		if strings.HasPrefix(c, "network create --driver bridge --internal") && strings.HasSuffix(c, "agent-slot-slot-net") {
+			sawCreateNet = true
+		}
+		if c == "network connect --alias gateway-slot-net agent-slot-slot-net gateway-slot-net" {
+			sawConnectGW = true
+		}
+		if c == "network connect agent-slot-slot-net dev-cid-123" {
+			sawConnectDev = true
+		}
+	}
+	if !sawDisconnectDev || !sawCreateNet || !sawConnectGW || !sawConnectDev {
+		t.Fatalf("missing expected docker network calls: disconnectDev=%v createNet=%v connectGW=%v connectDev=%v calls=%+v",
+			sawDisconnectDev, sawCreateNet, sawConnectGW, sawConnectDev, calls)
+	}
+}
