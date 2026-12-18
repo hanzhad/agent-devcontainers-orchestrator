@@ -20,9 +20,10 @@ import (
 )
 
 const (
-	defaultEngineImage = "devcontainer-orchestrator:local"
-	defaultDockerBin   = "docker"
-	defaultExternalNet = "bridge"
+	defaultEngineImage       = "devcontainer-orchestrator:local"
+	defaultDockerBin         = "docker"
+	defaultExternalNet       = "bridge"
+	parkedContainersFileName = "parked_containers.json"
 )
 
 // CommandRunner executes Docker CLI commands for network, gateway, and port inspection.
@@ -219,17 +220,7 @@ func ContainerName(slotID string) string {
 	return "gateway-" + slotID
 }
 
-// StartGateway creates an internal: true network for the slot, starts the hardened
-// gateway sidecar attached to both the internal network and external bridge,
-// publishes forwardPorts on ephemeral 127.0.0.1 host ports, and returns mappings.
-func (m *Manager) StartGateway(ctx context.Context, slotID string, allowedDomains []string, forwardPorts []contracts.PortSpec) (string, string, map[string]string, error) {
-	if strings.TrimSpace(slotID) == "" {
-		return "", "", nil, contracts.NewError(contracts.ErrInvalidArgument, "slotID is required")
-	}
-
-	netName := NetworkName(slotID)
-	gwName := ContainerName(slotID)
-
+func (m *Manager) createInternalNetwork(ctx context.Context, slotID, netName string) error {
 	netArgs := []string{
 		"network", "create",
 		"--driver", "bridge",
@@ -242,7 +233,24 @@ func (m *Manager) StartGateway(ctx context.Context, slotID string, allowedDomain
 	netArgs = append(netArgs, netName)
 
 	if _, stderr, err := m.cfg.Runner.Run(ctx, m.cfg.DockerBin, netArgs...); err != nil {
-		return "", "", nil, contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("create internal network %q (%s)", netName, strings.TrimSpace(stderr)), err)
+		return contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("create internal network %q (%s)", netName, strings.TrimSpace(stderr)), err)
+	}
+	return nil
+}
+
+// StartGateway creates an internal: true network for the slot, starts the hardened
+// gateway sidecar attached to both the internal network and external bridge,
+// publishes forwardPorts on ephemeral 127.0.0.1 host ports, and returns mappings.
+func (m *Manager) StartGateway(ctx context.Context, slotID string, allowedDomains []string, forwardPorts []contracts.PortSpec) (string, string, map[string]string, error) {
+	if strings.TrimSpace(slotID) == "" {
+		return "", "", nil, contracts.NewError(contracts.ErrInvalidArgument, "slotID is required")
+	}
+
+	netName := NetworkName(slotID)
+	gwName := ContainerName(slotID)
+
+	if err := m.createInternalNetwork(ctx, slotID, netName); err != nil {
+		return "", "", nil, err
 	}
 
 	rollbackNet := func() {
@@ -398,22 +406,65 @@ func (m *Manager) UpdateAllowedHosts(ctx context.Context, slotID string, allowed
 	return nil
 }
 
-// PauseGateway stops the slot's gateway container while preserving its network and state directory.
+// PauseGateway stops the slot's gateway container and releases its internal bridge network
+// so parked slots do not consume Docker subnet pools, while preserving the gateway container
+// and state directory for fast resume.
 func (m *Manager) PauseGateway(ctx context.Context, slotID string) error {
 	if strings.TrimSpace(slotID) == "" {
 		return contracts.NewError(contracts.ErrInvalidArgument, "slotID is required")
 	}
 	m.StopTokenBroker(slotID)
 	gwName := ContainerName(slotID)
+	netName := NetworkName(slotID)
 	if _, stderr, err := m.cfg.Runner.Run(ctx, m.cfg.DockerBin, "stop", gwName); err != nil {
 		if !isDockerNotFound(stderr) {
 			return contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("stop gateway container %q (%s)", gwName, strings.TrimSpace(stderr)), err)
+		}
+	}
+
+	// Detach stopped slot containers and gateway from the internal network, then remove it
+	// to free the Docker bridge subnet while the slot is parked.
+	var nonGatewayIDs []string
+	if psOut, _, psErr := m.cfg.Runner.Run(ctx, m.cfg.DockerBin, "ps", "-a", "--filter", "network="+netName, "--format", "{{.ID}} {{.Names}}"); psErr == nil {
+		for _, line := range strings.Split(psOut, "\n") {
+			fields := strings.Fields(line)
+			if len(fields) == 0 {
+				continue
+			}
+			cid := fields[0]
+			cname := ""
+			if len(fields) > 1 {
+				cname = strings.TrimPrefix(fields[1], "/")
+			}
+			if cname != gwName {
+				nonGatewayIDs = append(nonGatewayIDs, cid)
+			}
+		}
+	}
+	if m.cfg.StateDir != "" && len(nonGatewayIDs) > 0 {
+		gwDir := filepath.Join(m.cfg.StateDir, "gateway", slotID)
+		if err := os.MkdirAll(gwDir, 0o755); err == nil {
+			if encoded, err := json.Marshal(nonGatewayIDs); err == nil {
+				_ = os.WriteFile(filepath.Join(gwDir, parkedContainersFileName), encoded, 0o600)
+			}
+		}
+	}
+	for _, cid := range nonGatewayIDs {
+		_, _, _ = m.cfg.Runner.Run(ctx, m.cfg.DockerBin, "network", "disconnect", "-f", netName, cid)
+	}
+	_, _, _ = m.cfg.Runner.Run(ctx, m.cfg.DockerBin, "network", "disconnect", "-f", netName, gwName)
+
+	if _, stderr, err := m.cfg.Runner.Run(ctx, m.cfg.DockerBin, "network", "rm", netName); err != nil {
+		if !isDockerNotFound(stderr) {
+			return contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("remove slot network %q (%s)", netName, strings.TrimSpace(stderr)), err)
 		}
 	}
 	return nil
 }
 
 // ResumeGateway restarts a stopped gateway container or recreates it if vanished.
+// If the slot's internal network was released on park, ResumeGateway recreates it
+// and reconnects the gateway and parked slot containers before starting them.
 // It returns (containerID, networkName, mappings, recreated, err).
 func (m *Manager) ResumeGateway(ctx context.Context, slotID string, allowedDomains []string, forwardPorts []contracts.PortSpec) (string, string, map[string]string, bool, error) {
 	if strings.TrimSpace(slotID) == "" {
@@ -441,6 +492,29 @@ func (m *Manager) ResumeGateway(ctx context.Context, slotID string, allowedDomai
 
 	gwName := ContainerName(slotID)
 	netName := NetworkName(slotID)
+
+	// Recreate the internal bridge network if it was released during PauseGateway (or pruned).
+	if _, _, inspectErr := m.cfg.Runner.Run(ctx, m.cfg.DockerBin, "network", "inspect", netName); inspectErr != nil {
+		if err := m.createInternalNetwork(ctx, slotID, netName); err != nil {
+			return "", "", nil, false, err
+		}
+		_, _, _ = m.cfg.Runner.Run(ctx, m.cfg.DockerBin, "network", "connect", "--alias", gwName, netName, gwName)
+		if m.cfg.StateDir != "" {
+			parkedFile := filepath.Join(m.cfg.StateDir, "gateway", slotID, parkedContainersFileName)
+			if raw, rErr := os.ReadFile(parkedFile); rErr == nil {
+				var cids []string
+				if json.Unmarshal(raw, &cids) == nil {
+					for _, cid := range cids {
+						if strings.TrimSpace(cid) != "" {
+							_, _, _ = m.cfg.Runner.Run(ctx, m.cfg.DockerBin, "network", "connect", netName, cid)
+						}
+					}
+				}
+				_ = os.Remove(parkedFile)
+			}
+		}
+	}
+
 	if _, _, err := m.cfg.Runner.Run(ctx, m.cfg.DockerBin, "start", gwName); err == nil {
 		// Signal SIGHUP in case the container was already running with an older allowlist.
 		_, _, _ = m.cfg.Runner.Run(ctx, m.cfg.DockerBin, "kill", "-s", "HUP", gwName)
