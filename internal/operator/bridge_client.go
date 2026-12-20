@@ -53,6 +53,8 @@ type StdioProxyClient struct {
 	cfg        StdioProxyConfig
 	unixClient *IPCClient
 	seq        atomic.Uint64
+	retryMu    sync.RWMutex
+	retryCfg   RetryConfig
 }
 
 var _ contracts.EngineClient = (*StdioProxyClient)(nil)
@@ -70,7 +72,30 @@ func NewStdioProxyClient(cfg StdioProxyConfig) (*StdioProxyClient, error) {
 	return &StdioProxyClient{
 		cfg:        normalized,
 		unixClient: unixClient,
+		retryCfg:   DefaultRetryConfig(),
 	}, nil
+}
+
+// SetRetryConfig overrides the restart retry backoff settings for subsequent Call invocations.
+func (c *StdioProxyClient) SetRetryConfig(cfg RetryConfig) {
+	normalized := normalizeRetryConfig(cfg)
+	c.retryMu.Lock()
+	c.retryCfg = normalized
+	uc := c.unixClient
+	c.retryMu.Unlock()
+	if uc != nil {
+		uc.SetRetryConfig(normalized)
+	}
+}
+
+func (c *StdioProxyClient) getRetryConfig() RetryConfig {
+	c.retryMu.RLock()
+	cfg := c.retryCfg
+	c.retryMu.RUnlock()
+	if cfg.InitialBackoff == 0 && cfg.MaxBackoff == 0 && cfg.MaxElapsed == 0 {
+		return DefaultRetryConfig()
+	}
+	return cfg
 }
 
 // ValidateContainerName verifies that name is a safe Docker container identifier.
@@ -264,6 +289,7 @@ func (c *StdioProxyClient) Call(ctx context.Context, method string, req any, res
 		uc := c.unixClient
 		if uc == nil {
 			uc = NewIPCClient(cfg.SocketPath)
+			uc.SetRetryConfig(c.getRetryConfig())
 		}
 		return uc.Call(ctx, method, req, resp)
 	}
@@ -280,6 +306,36 @@ func (c *StdioProxyClient) Call(ctx context.Context, method string, req any, res
 		rawPayload = b
 	}
 
+	retryCfg := c.getRetryConfig()
+	start := time.Now()
+	backoff := retryCfg.InitialBackoff
+
+	for {
+		err, retryable := c.callOnce(ctx, cfg, method, rawPayload, resp)
+		if err == nil {
+			return nil
+		}
+		if ctx.Err() != nil {
+			if contracts.IsCode(err, contracts.ErrCallerCancelled) {
+				return err
+			}
+			return contracts.WrapError(contracts.ErrCallerCancelled, "request cancelled", ctx.Err())
+		}
+		if !retryable {
+			return err
+		}
+		delay, ok := computeRetryDelay(start, retryCfg, backoff)
+		if !ok {
+			return err
+		}
+		if sErr := sleepWithContext(ctx, delay); sErr != nil {
+			return contracts.WrapError(contracts.ErrCallerCancelled, "request cancelled during restart retry backoff", sErr)
+		}
+		backoff = nextRetryBackoff(backoff, retryCfg.MaxBackoff)
+	}
+}
+
+func (c *StdioProxyClient) callOnce(ctx context.Context, cfg StdioProxyConfig, method string, rawPayload json.RawMessage, resp any) (error, bool) {
 	reqID := fmt.Sprintf("req-%d", c.seq.Add(1))
 	env := contracts.IPCRequest{
 		Method:    method,
@@ -288,13 +344,13 @@ func (c *StdioProxyClient) Call(ctx context.Context, method string, req any, res
 	}
 	line, err := json.Marshal(env)
 	if err != nil {
-		return contracts.WrapError(contracts.ErrInternal, "marshal IPC envelope", err)
+		return contracts.WrapError(contracts.ErrInternal, "marshal IPC envelope", err), false
 	}
 	line = append(line, '\n')
 
 	cmd, err := c.BuildCommand(ctx)
 	if err != nil {
-		return err
+		return err, false
 	}
 	if cmd.WaitDelay == 0 {
 		cmd.WaitDelay = cfg.WaitDelay
@@ -302,12 +358,12 @@ func (c *StdioProxyClient) Call(ctx context.Context, method string, req any, res
 
 	stdinPipe, err := cmd.StdinPipe()
 	if err != nil {
-		return contracts.WrapError(contracts.ErrInternal, "open IPC bridge stdin pipe", err)
+		return contracts.WrapError(contracts.ErrInternal, "open IPC bridge stdin pipe", err), false
 	}
 	stdoutPipe, err := cmd.StdoutPipe()
 	if err != nil {
 		_ = stdinPipe.Close()
-		return contracts.WrapError(contracts.ErrInternal, "open IPC bridge stdout pipe", err)
+		return contracts.WrapError(contracts.ErrInternal, "open IPC bridge stdout pipe", err), false
 	}
 	var stderrBuf bytes.Buffer
 	if cmd.Stderr == nil {
@@ -331,7 +387,7 @@ func (c *StdioProxyClient) Call(ctx context.Context, method string, req any, res
 
 	if err := cmd.Start(); err != nil {
 		closeStdin()
-		return contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("start %s IPC bridge", cfg.Transport), err)
+		return contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("start %s IPC bridge", cfg.Transport), err), false
 	}
 
 	done := make(chan struct{})
@@ -355,9 +411,10 @@ func (c *StdioProxyClient) Call(ctx context.Context, method string, req any, res
 	if _, err := stdinPipe.Write(line); err != nil {
 		waitErr := finishCmd()
 		if ctx.Err() != nil {
-			return contracts.WrapError(contracts.ErrCallerCancelled, "request cancelled while writing IPC bridge request", ctx.Err())
+			return contracts.WrapError(contracts.ErrCallerCancelled, "request cancelled while writing IPC bridge request", ctx.Err()), false
 		}
-		return formatBridgeError("write IPC bridge request", err, waitErr, stderrBuf.String())
+		stderrText := stderrBuf.String()
+		return formatBridgeError("write IPC bridge request", err, waitErr, stderrText), isRetryableBridgeStderr(stderrText)
 	}
 
 	reader := bufio.NewReader(stdoutPipe)
@@ -372,43 +429,46 @@ func (c *StdioProxyClient) Call(ctx context.Context, method string, req any, res
 		if readErr != nil {
 			waitErr := finishCmd()
 			if ctx.Err() != nil {
-				return contracts.WrapError(contracts.ErrCallerCancelled, "request cancelled while awaiting IPC bridge response", ctx.Err())
+				return contracts.WrapError(contracts.ErrCallerCancelled, "request cancelled while awaiting IPC bridge response", ctx.Err()), false
 			}
+			stderrText := stderrBuf.String()
+			retryable := isRetryableBridgeStderr(stderrText)
 			if errors.Is(readErr, io.EOF) {
 				if waitErr != nil {
-					return formatBridgeError("IPC bridge exited without response", waitErr, nil, stderrBuf.String())
+					return formatBridgeError("IPC bridge exited without response", waitErr, nil, stderrText), retryable
 				}
-				return formatBridgeError("IPC bridge closed stdout without response", readErr, nil, stderrBuf.String())
+				return formatBridgeError("IPC bridge closed stdout without response", readErr, nil, stderrText), retryable
 			}
-			return formatBridgeError("read IPC bridge response", readErr, waitErr, stderrBuf.String())
+			return formatBridgeError("read IPC bridge response", readErr, waitErr, stderrText), retryable
 		}
 	}
 
 	waitErr := finishCmd()
 	if ctx.Err() != nil {
-		return contracts.WrapError(contracts.ErrCallerCancelled, "request cancelled while awaiting IPC bridge response", ctx.Err())
+		return contracts.WrapError(contracts.ErrCallerCancelled, "request cancelled while awaiting IPC bridge response", ctx.Err()), false
 	}
 
 	var ipcResp contracts.IPCResponse
 	if err := json.Unmarshal(respLine, &ipcResp); err != nil {
-		return formatBridgeError("decode IPC bridge response", err, waitErr, stderrBuf.String())
+		stderrText := stderrBuf.String()
+		return formatBridgeError("decode IPC bridge response", err, waitErr, stderrText), isRetryableBridgeStderr(stderrText)
 	}
 	if !ipcResp.OK {
 		if ipcResp.Error != nil {
-			return ipcResp.Error
+			return ipcResp.Error, ipcResp.Error.Code == contracts.ErrRestarting
 		}
-		return contracts.NewError(contracts.ErrInternal, "daemon returned failure without error details")
+		return contracts.NewError(contracts.ErrInternal, "daemon returned failure without error details"), false
 	}
 	if waitErr != nil {
-		return formatBridgeError("IPC bridge exited with error", waitErr, nil, stderrBuf.String())
+		return formatBridgeError("IPC bridge exited with error", waitErr, nil, stderrBuf.String()), false
 	}
 
 	if resp != nil && len(ipcResp.Payload) > 0 && string(ipcResp.Payload) != "null" {
 		if err := json.Unmarshal(ipcResp.Payload, resp); err != nil {
-			return contracts.WrapError(contracts.ErrInternal, "decode IPC bridge response payload", err)
+			return contracts.WrapError(contracts.ErrInternal, "decode IPC bridge response payload", err), false
 		}
 	}
-	return nil
+	return nil, false
 }
 
 // CallStream executes an IPC call and writes ExecResponse stdout/stderr streams if applicable.

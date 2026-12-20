@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/contracts"
@@ -23,6 +24,12 @@ const (
 	defaultGitListenAddr = ":3129"
 	gitPolicyFileName    = "git_policy.json"
 	tokenSocketFileName  = "token.sock"
+)
+
+var (
+	tokenRetryInitialBackoff = 200 * time.Millisecond
+	tokenRetryMaxBackoff     = 1 * time.Second
+	tokenRetryMaxElapsed     = 10 * time.Second
 )
 
 // GitRepoRule defines one repository allowed through a slot's GitHub reverse-proxy.
@@ -146,9 +153,75 @@ func (b *tokenBroker) Close() {
 }
 
 func fetchTokenFromUnixSocket(ctx context.Context, sockPath string) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if strings.TrimSpace(sockPath) == "" {
 		return "", contracts.NewError(contracts.ErrAuthFailed, "git token socket is not configured")
 	}
+
+	initial := tokenRetryInitialBackoff
+	if initial <= 0 {
+		initial = 200 * time.Millisecond
+	}
+	maxBackoff := tokenRetryMaxBackoff
+	if maxBackoff <= 0 {
+		maxBackoff = 1 * time.Second
+	}
+	if maxBackoff < initial {
+		maxBackoff = initial
+	}
+	maxElapsed := tokenRetryMaxElapsed
+	if maxElapsed <= 0 {
+		maxElapsed = 10 * time.Second
+	}
+
+	start := time.Now()
+	backoff := initial
+
+	for {
+		tok, err, retryable := fetchTokenFromUnixSocketOnce(ctx, sockPath)
+		if err == nil {
+			return tok, nil
+		}
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		if !retryable {
+			return "", err
+		}
+		remaining := maxElapsed - time.Since(start)
+		if remaining <= 0 {
+			return "", err
+		}
+		delay := backoff
+		if delay > remaining {
+			delay = remaining
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return "", ctx.Err()
+		case <-timer.C:
+		}
+		backoff *= 2
+		if backoff <= 0 || backoff > maxBackoff {
+			backoff = maxBackoff
+		}
+	}
+}
+
+func isRetryableTokenDialError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, os.ErrNotExist) ||
+		errors.Is(err, syscall.ENOENT) ||
+		errors.Is(err, syscall.ECONNREFUSED)
+}
+
+func fetchTokenFromUnixSocketOnce(ctx context.Context, sockPath string) (string, error, bool) {
 	dialer := &net.Dialer{Timeout: 5 * time.Second}
 	tr := &http.Transport{
 		DialContext: func(dctx context.Context, _, _ string) (net.Conn, error) {
@@ -169,30 +242,30 @@ func fetchTokenFromUnixSocket(ctx context.Context, sockPath string) (string, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://unix/token", nil)
 	if err != nil {
-		return "", err
+		return "", err, false
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("request slot git token: %w", err)
+		return "", fmt.Errorf("request slot git token: %w", err), isRetryableTokenDialError(err)
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 	if err != nil {
-		return "", fmt.Errorf("read slot git token response: %w", err)
+		return "", fmt.Errorf("read slot git token response: %w", err), false
 	}
 	var payload tokenBrokerResponse
 	if err := json.Unmarshal(body, &payload); err != nil {
-		return "", fmt.Errorf("decode slot git token response (status %d)", resp.StatusCode)
+		return "", fmt.Errorf("decode slot git token response (status %d)", resp.StatusCode), false
 	}
 	if resp.StatusCode != http.StatusOK {
 		msg := strings.TrimSpace(payload.Error)
 		if msg == "" {
 			msg = fmt.Sprintf("token broker returned status %d", resp.StatusCode)
 		}
-		return "", fmt.Errorf("%s", msg)
+		return "", fmt.Errorf("%s", msg), false
 	}
-	return strings.TrimSpace(payload.Token), nil
+	return strings.TrimSpace(payload.Token), nil, false
 }
 
 // shortUnixSocketPath avoids the 108-byte Linux sun_path limit for deeply nested
