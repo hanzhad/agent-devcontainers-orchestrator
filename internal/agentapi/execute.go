@@ -166,15 +166,28 @@ func ExecuteWithOptions(ctx context.Context, client contracts.EngineClient, acti
 		return out, nil
 
 	case "status":
-		var req contracts.StatusRequest
+		var req struct {
+			Project string `json:"project,omitempty"`
+			SlotID  string `json:"slot_id,omitempty"`
+		}
 		if err := decodeStrictJSON(rawJSON, &req); err != nil {
 			return nil, err
 		}
 		var out contracts.PoolStatusV1
-		if err := client.Call(ctx, contracts.MethodStatus, req, &out); err != nil {
+		if err := client.Call(ctx, contracts.MethodStatus, contracts.StatusRequest{Project: req.Project}, &out); err != nil {
 			return nil, err
 		}
-		return projectSlotStatusForAgent(out), nil
+		resp := projectSlotStatusForAgent(out)
+		if slotFilter := strings.TrimSpace(req.SlotID); slotFilter != "" {
+			filtered := make([]AgentSlotStatus, 0, 1)
+			for _, sl := range resp.Slots {
+				if sl.SlotID == slotFilter {
+					filtered = append(filtered, sl)
+				}
+			}
+			resp.Slots = filtered
+		}
+		return resp, nil
 
 	case "acquire":
 		var req contracts.AcquireRequest

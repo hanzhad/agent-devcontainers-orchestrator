@@ -255,3 +255,78 @@ func TestStableErrorCodes(t *testing.T) {
 		t.Fatalf("missing required stable error codes: %v", want)
 	}
 }
+
+func TestExecute_StatusOptionalSlotIDFilter(t *testing.T) {
+	t.Run("schema exposes optional slot_id", func(t *testing.T) {
+		spec, ok := Lookup("status")
+		if !ok {
+			t.Fatal("status action not found in catalog")
+		}
+		schema := spec.InputSchema()
+		props, _ := schema["properties"].(map[string]any)
+		if _, hasSlotID := props["slot_id"]; !hasSlotID {
+			t.Fatalf("status action schema missing optional slot_id property: %v", props)
+		}
+		if reqFields, _ := schema["required"].([]string); len(reqFields) > 0 {
+			for _, f := range reqFields {
+				if f == "slot_id" {
+					t.Fatal("status slot_id parameter must be optional")
+				}
+			}
+		}
+	})
+
+	client := &mockClient{
+		respByMeth: map[string]any{
+			contracts.MethodStatus: contracts.PoolStatusV1{
+				Version: contracts.OperatorAPIVersion,
+				Slots: []contracts.SlotTelemetryV1{
+					{SlotID: "slot-a", Holder: "team-a/alice", State: contracts.SlotStateActive},
+					{SlotID: "slot-b", Holder: "team-b/bob", State: contracts.SlotStateParked},
+				},
+			},
+		},
+	}
+
+	t.Run("filters to matching slot_id", func(t *testing.T) {
+		out, err := Execute(context.Background(), client, "status", json.RawMessage(`{"slot_id":"slot-b"}`))
+		if err != nil {
+			t.Fatalf("status with slot_id failed: %v", err)
+		}
+		st, ok := out.(AgentStatusResponse)
+		if !ok {
+			t.Fatalf("expected AgentStatusResponse, got %T", out)
+		}
+		if len(st.Slots) != 1 || st.Slots[0].SlotID != "slot-b" {
+			t.Fatalf("expected only slot-b, got %+v", st.Slots)
+		}
+	})
+
+	t.Run("non-matching slot_id returns empty slots", func(t *testing.T) {
+		out, err := Execute(context.Background(), client, "status", json.RawMessage(`{"slot_id":"slot-missing"}`))
+		if err != nil {
+			t.Fatalf("status with missing slot_id failed: %v", err)
+		}
+		st, ok := out.(AgentStatusResponse)
+		if !ok {
+			t.Fatalf("expected AgentStatusResponse, got %T", out)
+		}
+		if len(st.Slots) != 0 {
+			t.Fatalf("expected 0 slots for non-matching slot_id, got %+v", st.Slots)
+		}
+	})
+
+	t.Run("omitted slot_id returns all slots", func(t *testing.T) {
+		out, err := Execute(context.Background(), client, "status", json.RawMessage(`{}`))
+		if err != nil {
+			t.Fatalf("status without slot_id failed: %v", err)
+		}
+		st, ok := out.(AgentStatusResponse)
+		if !ok {
+			t.Fatalf("expected AgentStatusResponse, got %T", out)
+		}
+		if len(st.Slots) != 2 {
+			t.Fatalf("expected 2 slots when slot_id omitted, got %+v", st.Slots)
+		}
+	})
+}

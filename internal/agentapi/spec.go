@@ -365,6 +365,7 @@ var catalog = []ActionSpec{
 		SupportsStdinJSON: true,
 		Params: []ParamSpec{
 			paramProjectOpt,
+			{Name: "slot_id", CLIFlag: "slot", CLIAliases: []string{"slot-id"}, Type: ParamString, Description: "Optional slot ID to filter returned slots"},
 		},
 	},
 	{

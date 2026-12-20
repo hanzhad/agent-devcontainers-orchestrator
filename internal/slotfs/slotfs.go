@@ -697,9 +697,41 @@ func opGrep(canonRoot string, req contracts.SlotFSRequest) (*contracts.SlotFSRes
 	if sub == "" {
 		sub = req.Path
 	}
-	walkRoot, baseRel, err := resolveSafeDirPath(canonRoot, sub)
-	if err != nil {
-		return nil, err
+
+	var walkRoot, baseRel string
+	trimmed := strings.TrimSpace(sub)
+	if trimmed == "" || trimmed == "." {
+		walkRoot = canonRoot
+	} else {
+		f, rel, openErr := openFileReadSafe(canonRoot, trimmed)
+		if openErr != nil {
+			return nil, openErr
+		}
+		info, statErr := f.Stat()
+		if statErr != nil {
+			_ = f.Close()
+			return nil, contracts.WrapError(contracts.ErrInternal, "stat grep target", statErr)
+		}
+		if hasHiddenMetadataSegment(rel) {
+			_ = f.Close()
+			return &contracts.SlotFSResponse{Target: req.SlotID}, nil
+		}
+		if !info.IsDir() {
+			defer f.Close()
+			if !info.Mode().IsRegular() || info.Size() > defaultGrepMaxBytes {
+				return &contracts.SlotFSResponse{Target: req.SlotID}, nil
+			}
+			var matches []string
+			truncated := grepOpenFile(f, filepath.ToSlash(rel), re, &matches)
+			return &contracts.SlotFSResponse{
+				Target:    req.SlotID,
+				Matches:   matches,
+				Truncated: truncated,
+			}, nil
+		}
+		_ = f.Close()
+		walkRoot = filepath.Join(canonRoot, filepath.FromSlash(rel))
+		baseRel = rel
 	}
 	if hasHiddenMetadataSegment(baseRel) {
 		return &contracts.SlotFSResponse{Target: req.SlotID}, nil
@@ -740,30 +772,11 @@ func opGrep(canonRoot string, req contracts.SlotFSRequest) (*contracts.SlotFSRes
 		if fErr != nil {
 			return nil
 		}
-		defer f.Close()
-
-		head := make([]byte, 512)
-		n, _ := f.Read(head)
-		if bytes.IndexByte(head[:n], 0) >= 0 {
-			return nil // skip binary files
-		}
-		if _, sErr := f.Seek(0, io.SeekStart); sErr != nil {
-			return nil
-		}
-
-		scanner := bufio.NewScanner(f)
-		scanner.Buffer(make([]byte, 64*1024), 1024*1024)
-		lineNo := 0
-		for scanner.Scan() {
-			lineNo++
-			line := scanner.Text()
-			if re.MatchString(line) {
-				matches = append(matches, fmt.Sprintf("%s:%d:%s", rel, lineNo, line))
-				if len(matches) >= defaultMaxMatches {
-					truncated = true
-					return fs.SkipAll
-				}
-			}
+		hitLimit := grepOpenFile(f, rel, re, &matches)
+		_ = f.Close()
+		if hitLimit {
+			truncated = true
+			return fs.SkipAll
 		}
 		return nil
 	})
@@ -776,6 +789,32 @@ func opGrep(canonRoot string, req contracts.SlotFSRequest) (*contracts.SlotFSRes
 		Matches:   matches,
 		Truncated: truncated,
 	}, nil
+}
+
+func grepOpenFile(f *os.File, rel string, re *regexp.Regexp, matches *[]string) bool {
+	head := make([]byte, 512)
+	n, _ := f.Read(head)
+	if bytes.IndexByte(head[:n], 0) >= 0 {
+		return false // skip binary files
+	}
+	if _, sErr := f.Seek(0, io.SeekStart); sErr != nil {
+		return false
+	}
+
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
+	lineNo := 0
+	for scanner.Scan() {
+		lineNo++
+		line := scanner.Text()
+		if re.MatchString(line) {
+			*matches = append(*matches, fmt.Sprintf("%s:%d:%s", rel, lineNo, line))
+			if len(*matches) >= defaultMaxMatches {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func opGlob(canonRoot string, req contracts.SlotFSRequest) (*contracts.SlotFSResponse, error) {
