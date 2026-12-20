@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/agentapi"
@@ -23,8 +24,11 @@ import (
 )
 
 var (
-	utf8BOM     = []byte{0xef, 0xbb, 0xbf}
-	hasOwnerTTY = detectOwnerTTY
+	utf8BOM                   = []byte{0xef, 0xbb, 0xbf}
+	hasOwnerTTY               = detectOwnerTTY
+	cliIPCRetryInitialBackoff = 100 * time.Millisecond
+	cliIPCRetryMaxBackoff     = 500 * time.Millisecond
+	cliIPCRetryMaxElapsed     = 10 * time.Second
 )
 
 type stringListFlag []string
@@ -663,8 +667,7 @@ func cliIPC(ctx context.Context, args []string, stdin io.Reader, stdout io.Write
 		return 1, nil
 	}
 
-	var dialer net.Dialer
-	conn, err := dialer.DialContext(ctx, "unix", sockPath)
+	conn, err := dialCLIIPCWithRetry(ctx, sockPath)
 	if err != nil {
 		var ee *contracts.EngineError
 		if ctx.Err() != nil {
@@ -751,6 +754,69 @@ func cliIPC(ctx context.Context, args []string, stdin io.Reader, stdout io.Write
 		return 1, nil
 	}
 	return 0, nil
+}
+
+func dialCLIIPCWithRetry(ctx context.Context, sockPath string) (net.Conn, error) {
+	initial := cliIPCRetryInitialBackoff
+	if initial <= 0 {
+		initial = 100 * time.Millisecond
+	}
+	maxBackoff := cliIPCRetryMaxBackoff
+	if maxBackoff <= 0 {
+		maxBackoff = 500 * time.Millisecond
+	}
+	if maxBackoff < initial {
+		maxBackoff = initial
+	}
+	maxElapsed := cliIPCRetryMaxElapsed
+	if maxElapsed <= 0 {
+		maxElapsed = 10 * time.Second
+	}
+
+	var dialer net.Dialer
+	start := time.Now()
+	backoff := initial
+
+	for {
+		conn, err := dialer.DialContext(ctx, "unix", sockPath)
+		if err == nil {
+			return conn, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if !isCLIIPCRetryableDialError(err) {
+			return nil, err
+		}
+		remaining := maxElapsed - time.Since(start)
+		if remaining <= 0 {
+			return nil, err
+		}
+		delay := backoff
+		if delay > remaining {
+			delay = remaining
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+		backoff *= 2
+		if backoff <= 0 || backoff > maxBackoff {
+			backoff = maxBackoff
+		}
+	}
+}
+
+func isCLIIPCRetryableDialError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, os.ErrNotExist) ||
+		errors.Is(err, syscall.ENOENT) ||
+		errors.Is(err, syscall.ECONNREFUSED)
 }
 
 func cliQuiesce(ctx context.Context, args []string, getClient func(string) contracts.EngineClient, stdout io.Writer) (int, error) {

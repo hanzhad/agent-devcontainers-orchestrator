@@ -257,6 +257,7 @@ func TestDaemonQuiesce_RPCMode_InFlightRejectControlWaitDisableAndMemoryOnly(t *
 	}
 	sockPath := startTestIPCServer(t, handlers)
 	client := operator.NewIPCClient(sockPath)
+	client.SetRetryConfig(operator.RetryConfig{MaxElapsed: -1})
 	ctx := context.Background()
 
 	// 1. Start an in-flight non-control RPC (exec) and wait until it enters the handler.
@@ -431,6 +432,7 @@ func TestDaemonQuiesce_RPCMode_TTLAutoExpires(t *testing.T) {
 	}
 	sockPath := startTestIPCServer(t, handlers)
 	client := operator.NewIPCClient(sockPath)
+	client.SetRetryConfig(operator.RetryConfig{MaxElapsed: -1})
 	ctx := context.Background()
 
 	var qResp contracts.QuiesceStatusV1
@@ -497,6 +499,7 @@ func TestDaemonQuiesce_SlotsMode_BlocksNewAcquiresAllowsInFlightAndWaitsForNonPa
 	}
 	sockPath := startTestIPCServer(t, handlers)
 	client := operator.NewIPCClient(sockPath)
+	client.SetRetryConfig(operator.RetryConfig{MaxElapsed: -1})
 	ctx := context.Background()
 
 	// 1. Start slots-mode quiesce with wait=true; it must block while active/transitioning slots exist.
