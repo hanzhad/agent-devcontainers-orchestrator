@@ -22,6 +22,7 @@ RUN apt-get update \
       git \
       gnupg \
       openssh-client \
+      tini \
  && install -m 0755 -d /etc/apt/keyrings \
  && curl -fsSL https://download.docker.com/linux/debian/gpg | gpg --dearmor -o /etc/apt/keyrings/docker.gpg \
  && chmod a+r /etc/apt/keyrings/docker.gpg \
@@ -51,5 +52,5 @@ ENV PROJECTS_ROOT=/projects \
     DEVCONTAINER_ORCHESTRATOR_SOCKET=/run/devcontainer-orchestrator/orchestrator.sock \
     DOCKER_BUILDKIT=1
 
-ENTRYPOINT ["/usr/local/bin/devcontainer-orchestrator"]
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/devcontainer-orchestrator"]
 CMD ["daemon"]
