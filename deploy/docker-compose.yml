@@ -2,6 +2,7 @@ services:
   devcontainer-orchestrator:
     image: ${DEVCONTAINER_ORCHESTRATOR_IMAGE:-ghcr.io/hanzhad/agent-devcontainers-orchestrator:latest}
     container_name: ${DEVCONTAINER_ORCHESTRATOR_CONTAINER:-devcontainer-orchestrator}
+    init: true
     restart: unless-stopped
     cgroup: host
     environment:
