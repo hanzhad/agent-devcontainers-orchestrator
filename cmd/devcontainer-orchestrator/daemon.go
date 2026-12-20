@@ -39,6 +39,303 @@ type DaemonHandlers struct {
 	DockerBin    string
 	CgroupBase   string
 	CgroupRoot   string
+
+	quiesce rpcQuiesceGate
+}
+
+const (
+	quiesceModeRPC    = "rpc"
+	quiesceModeSlots  = "slots"
+	defaultQuiesceTTL = 120 * time.Second
+)
+
+type rpcQuiesceGate struct {
+	mu          sync.Mutex
+	enabled     bool
+	mode        string
+	expiresAt   time.Time
+	inFlight    int
+	drainNotify chan struct{}
+	timer       *time.Timer
+	gen         uint64
+}
+
+func isQuiesceControlMethod(method string) bool {
+	switch method {
+	case contracts.MethodOperatorQuiesce,
+		contracts.MethodOperatorPool,
+		contracts.MethodStatus,
+		contracts.MethodDoctor:
+		return true
+	default:
+		return false
+	}
+}
+
+func isActiveOrTransitioningSlot(state contracts.SlotState) bool {
+	switch state {
+	case contracts.SlotStateActive,
+		contracts.SlotStateCreating,
+		contracts.SlotStateReleasing,
+		contracts.SlotStateEvicting:
+		return true
+	default:
+		return false
+	}
+}
+
+func (g *rpcQuiesceGate) notifyLocked() {
+	if g.drainNotify != nil {
+		close(g.drainNotify)
+		g.drainNotify = nil
+	}
+}
+
+func (g *rpcQuiesceGate) checkExpiryLocked(now time.Time) {
+	if !g.enabled || g.expiresAt.IsZero() || now.Before(g.expiresAt) {
+		return
+	}
+	if g.timer != nil {
+		g.timer.Stop()
+		g.timer = nil
+	}
+	g.enabled = false
+	g.mode = ""
+	g.expiresAt = time.Time{}
+	g.notifyLocked()
+}
+
+func (g *rpcQuiesceGate) expire(gen uint64) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.gen != gen || !g.enabled {
+		return
+	}
+	g.enabled = false
+	g.mode = ""
+	g.expiresAt = time.Time{}
+	g.timer = nil
+	g.notifyLocked()
+}
+
+func (g *rpcQuiesceGate) snapshotLocked() contracts.QuiesceStatusV1 {
+	st := contracts.QuiesceStatusV1{
+		Version:      contracts.OperatorAPIVersion,
+		Quiesced:     g.enabled,
+		Mode:         g.mode,
+		InFlightRPCs: g.inFlight,
+	}
+	if g.enabled && !g.expiresAt.IsZero() {
+		exp := g.expiresAt
+		st.ExpiresAt = &exp
+	}
+	return st
+}
+
+func (g *rpcQuiesceGate) snapshot() contracts.QuiesceStatusV1 {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.checkExpiryLocked(time.Now())
+	return g.snapshotLocked()
+}
+
+func (g *rpcQuiesceGate) isActive() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.checkExpiryLocked(time.Now())
+	return g.enabled
+}
+
+func (g *rpcQuiesceGate) enable(mode string, ttl time.Duration) contracts.QuiesceStatusV1 {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.timer != nil {
+		g.timer.Stop()
+		g.timer = nil
+	}
+	g.gen++
+	gen := g.gen
+	g.enabled = true
+	g.mode = mode
+	g.expiresAt = time.Now().UTC().Add(ttl)
+	g.timer = time.AfterFunc(ttl, func() {
+		g.expire(gen)
+	})
+	g.notifyLocked()
+	return g.snapshotLocked()
+}
+
+func (g *rpcQuiesceGate) disable() contracts.QuiesceStatusV1 {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.timer != nil {
+		g.timer.Stop()
+		g.timer = nil
+	}
+	g.gen++
+	g.enabled = false
+	g.mode = ""
+	g.expiresAt = time.Time{}
+	g.notifyLocked()
+	return g.snapshotLocked()
+}
+
+func (g *rpcQuiesceGate) enter(method string) (func(), error) {
+	if isQuiesceControlMethod(method) {
+		return func() {}, nil
+	}
+	g.mu.Lock()
+	g.checkExpiryLocked(time.Now())
+	if g.enabled {
+		switch g.mode {
+		case quiesceModeSlots:
+			if method == contracts.MethodAcquire || method == contracts.MethodResume {
+				g.mu.Unlock()
+				return nil, contracts.NewError(contracts.ErrRestarting, "daemon is quiescing slots for restart")
+			}
+		default:
+			g.mu.Unlock()
+			return nil, contracts.NewError(contracts.ErrRestarting, "daemon is quiescing for restart")
+		}
+	}
+	g.inFlight++
+	g.mu.Unlock()
+
+	return func() {
+		g.mu.Lock()
+		if g.inFlight > 0 {
+			g.inFlight--
+		}
+		if g.inFlight == 0 {
+			g.notifyLocked()
+		}
+		g.mu.Unlock()
+	}, nil
+}
+
+func (g *rpcQuiesceGate) waitInFlight(ctx context.Context) (contracts.QuiesceStatusV1, error) {
+	for {
+		g.mu.Lock()
+		g.checkExpiryLocked(time.Now())
+		if g.inFlight == 0 {
+			st := g.snapshotLocked()
+			g.mu.Unlock()
+			return st, nil
+		}
+		if g.drainNotify == nil {
+			g.drainNotify = make(chan struct{})
+		}
+		ch := g.drainNotify
+		g.mu.Unlock()
+
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return contracts.QuiesceStatusV1{}, contracts.WrapError(contracts.ErrTimeout, "timed out waiting for in-flight RPCs to drain", ctx.Err())
+			}
+			return contracts.QuiesceStatusV1{}, contracts.WrapError(contracts.ErrCallerCancelled, "quiesce wait cancelled", ctx.Err())
+		}
+	}
+}
+
+func countActiveSlots(ctx context.Context, op contracts.OperatorService) (int, error) {
+	if op == nil {
+		return 0, nil
+	}
+	pool, err := op.PoolStatus(ctx, "")
+	if err != nil {
+		return 0, err
+	}
+	if pool == nil {
+		return 0, nil
+	}
+	count := 0
+	for _, sl := range pool.Slots {
+		if isActiveOrTransitioningSlot(sl.State) {
+			count++
+		}
+	}
+	return count, nil
+}
+
+func handleOperatorQuiesce(ctx context.Context, h *DaemonHandlers, req contracts.OperatorQuiesceRequest) (*contracts.QuiesceStatusV1, error) {
+	if !req.Enabled {
+		st := h.quiesce.disable()
+		return &st, nil
+	}
+
+	mode := strings.ToLower(strings.TrimSpace(req.Mode))
+	if mode == "" {
+		mode = quiesceModeRPC
+	}
+	if mode != quiesceModeRPC && mode != quiesceModeSlots {
+		return nil, contracts.NewError(contracts.ErrInvalidArgument, fmt.Sprintf("invalid quiesce mode %q (must be rpc or slots)", req.Mode))
+	}
+	if req.TTLSec < 0 {
+		return nil, contracts.NewError(contracts.ErrInvalidArgument, "ttl_sec must be >= 0")
+	}
+	if req.TimeoutSec < 0 {
+		return nil, contracts.NewError(contracts.ErrInvalidArgument, "timeout_sec must be >= 0")
+	}
+
+	ttl := defaultQuiesceTTL
+	if req.TTLSec > 0 {
+		ttl = time.Duration(req.TTLSec) * time.Second
+	}
+
+	st := h.quiesce.enable(mode, ttl)
+	if !req.Wait {
+		if mode == quiesceModeSlots && h.Operator != nil {
+			if count, err := countActiveSlots(ctx, h.Operator); err == nil {
+				st.ActiveSlots = count
+			}
+		}
+		return &st, nil
+	}
+
+	waitCtx := ctx
+	var cancel context.CancelFunc
+	if req.TimeoutSec > 0 {
+		waitCtx, cancel = context.WithTimeout(ctx, time.Duration(req.TimeoutSec)*time.Second)
+		defer cancel()
+	}
+
+	if mode == quiesceModeRPC {
+		drained, err := h.quiesce.waitInFlight(waitCtx)
+		if err != nil {
+			return nil, err
+		}
+		return &drained, nil
+	}
+
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		count, err := countActiveSlots(waitCtx, h.Operator)
+		if err != nil {
+			if waitCtx.Err() != nil {
+				if errors.Is(waitCtx.Err(), context.DeadlineExceeded) {
+					return nil, contracts.WrapError(contracts.ErrTimeout, "timed out waiting for active slots to drain", waitCtx.Err())
+				}
+				return nil, contracts.WrapError(contracts.ErrCallerCancelled, "quiesce wait cancelled", waitCtx.Err())
+			}
+			return nil, err
+		}
+		if count == 0 {
+			drained := h.quiesce.snapshot()
+			drained.ActiveSlots = 0
+			return &drained, nil
+		}
+		select {
+		case <-ticker.C:
+		case <-waitCtx.Done():
+			if errors.Is(waitCtx.Err(), context.DeadlineExceeded) {
+				return nil, contracts.WrapError(contracts.ErrTimeout, "timed out waiting for active slots to drain", waitCtx.Err())
+			}
+			return nil, contracts.WrapError(contracts.ErrCallerCancelled, "quiesce wait cancelled", waitCtx.Err())
+		}
+	}
 }
 
 type daemonRuntimeConfig struct {
@@ -162,6 +459,7 @@ func serveIPC(ctx context.Context, socketPath string, handlers *DaemonHandlers) 
 		return contracts.WrapError(contracts.ErrInternal, "chmod unix socket 0600", err)
 	}
 	defer func() {
+		handlers.quiesce.disable()
 		_ = ln.Close()
 		_ = os.Remove(socketPath)
 	}()
@@ -269,6 +567,12 @@ func writeIPCResponse(w io.Writer, resp contracts.IPCResponse) {
 }
 
 func dispatchIPC(ctx context.Context, daemonCtx context.Context, h *DaemonHandlers, req contracts.IPCRequest) (any, error) {
+	leave, err := h.quiesce.enter(req.Method)
+	if err != nil {
+		return nil, err
+	}
+	defer leave()
+
 	unmarshal := func(dst any) error {
 		if len(req.Payload) == 0 || string(req.Payload) == "null" {
 			return nil
@@ -364,7 +668,18 @@ func dispatchIPC(ctx context.Context, daemonCtx context.Context, h *DaemonHandle
 				filter = id.ProjectKey
 			}
 		}
-		return h.Operator.PoolStatus(ctx, filter)
+		st, err := h.Operator.PoolStatus(ctx, filter)
+		if err == nil && st != nil {
+			st.Quiescing = h.quiesce.isActive()
+		}
+		return st, err
+
+	case contracts.MethodOperatorQuiesce:
+		var in contracts.OperatorQuiesceRequest
+		if err := unmarshal(&in); err != nil {
+			return nil, err
+		}
+		return handleOperatorQuiesce(ctx, h, in)
 
 	case contracts.MethodOperatorLogs:
 		var in contracts.OperatorLogsRequest

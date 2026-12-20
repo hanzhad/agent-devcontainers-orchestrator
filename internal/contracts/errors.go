@@ -38,6 +38,7 @@ const (
 	ErrArchiveInvalid     ErrorCode = "ERR_ARCHIVE_INVALID"
 	ErrEgressDenied       ErrorCode = "ERR_EGRESS_DENIED"
 	ErrSSRFBlocked        ErrorCode = "ERR_SSRF_BLOCKED"
+	ErrRestarting         ErrorCode = "ERR_RESTARTING"
 	ErrInternal           ErrorCode = "ERR_INTERNAL"
 )
 
@@ -82,27 +83,35 @@ func DefaultHint(code ErrorCode) string {
 		return "Run 'devcontainer-orchestrator auth-unlock --key <key>' (or add '--kind signing' for signing keys)."
 	case ErrForeignSession:
 		return "Use the owning session, coordinator root session, or run 'resume --slot <slot_id> --session <session_id> --takeover' to take over an idle slot."
+	case ErrRestarting:
+		return "Wait briefly and retry the request after the daemon completes its restart or quiesce window."
 	default:
 		return ""
 	}
 }
 
+func defaultRetryable(code ErrorCode) bool {
+	return code == ErrRestarting
+}
+
 // NewError builds a new EngineError with the given code and message.
 func NewError(code ErrorCode, message string) *EngineError {
 	return &EngineError{
-		Code:    code,
-		Message: message,
-		Hint:    DefaultHint(code),
+		Code:      code,
+		Message:   message,
+		Hint:      DefaultHint(code),
+		Retryable: defaultRetryable(code),
 	}
 }
 
 // WrapError wraps an underlying error into an EngineError.
 func WrapError(code ErrorCode, message string, cause error) *EngineError {
 	return &EngineError{
-		Code:    code,
-		Message: message,
-		Hint:    DefaultHint(code),
-		Cause:   cause,
+		Code:      code,
+		Message:   message,
+		Hint:      DefaultHint(code),
+		Retryable: defaultRetryable(code),
+		Cause:     cause,
 	}
 }
 

@@ -32,6 +32,7 @@ const (
 	MethodOperatorQuotaSet   = "operator_quota_set"
 	MethodOperatorQuotaGet   = "operator_quota_get"
 	MethodOperatorCachePrune = "operator_cache_prune"
+	MethodOperatorQuiesce    = "operator_quiesce"
 )
 
 // IPCRequest is the wire envelope sent by devcontainer-orchestrator CLI and agent-devcontainers-orchestrator-mcp to the daemon.
@@ -434,4 +435,13 @@ type OperatorQuotaRequest struct {
 // OperatorCachePruneRequest triggers an immediate asynchronous or synchronous cache prune pass.
 type OperatorCachePruneRequest struct {
 	Wait bool `json:"wait,omitempty"`
+}
+
+// OperatorQuiesceRequest toggles the daemon's in-memory quiesce gate.
+type OperatorQuiesceRequest struct {
+	Enabled    bool   `json:"enabled"`
+	Mode       string `json:"mode,omitempty"`
+	Wait       bool   `json:"wait,omitempty"`
+	TimeoutSec int64  `json:"timeout_sec,omitempty"`
+	TTLSec     int64  `json:"ttl_sec,omitempty"`
 }

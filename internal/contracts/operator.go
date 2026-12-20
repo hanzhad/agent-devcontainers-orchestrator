@@ -9,6 +9,7 @@ const OperatorAPIVersion = "v1"
 type PoolStatusV1 struct {
 	Version               string               `json:"version"`
 	Paused                bool                 `json:"paused"`
+	Quiescing             bool                 `json:"quiescing,omitempty"`
 	IdleLimitSec          int64                `json:"idle_limit_sec"`
 	EphemeralIdleLimitSec int64                `json:"ephemeral_idle_limit_sec"`
 	PoolCPULimit          float64              `json:"pool_cpu_limit"`
@@ -111,4 +112,14 @@ type CachePruneResponseV1 struct {
 type QuotaResponseV1 struct {
 	Version      string         `json:"version"`
 	HolderQuotas map[string]int `json:"holder_quotas"`
+}
+
+// QuiesceStatusV1 reports the daemon's in-memory quiesce gate state and drain progress.
+type QuiesceStatusV1 struct {
+	Version      string     `json:"version,omitempty"`
+	Quiesced     bool       `json:"quiesced"`
+	Mode         string     `json:"mode,omitempty"`
+	InFlightRPCs int        `json:"in_flight_rpcs"`
+	ActiveSlots  int        `json:"active_slots,omitempty"`
+	ExpiresAt    *time.Time `json:"expires_at,omitempty"`
 }
