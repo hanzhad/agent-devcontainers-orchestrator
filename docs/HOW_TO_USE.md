@@ -44,6 +44,25 @@ To cap pool CPU cores, uncomment `POOL_CPU_LIMIT: "10"` in `docker-compose.yml` 
    ./devcontainer-orchestrator.sh down
    ```
 
+### Graceful Restart and Update
+
+Use `restart` or `update` to bounce or upgrade the daemon without dropping in-flight RPCs.
+
+- **Graceful restart:**
+  ```bash
+  ./devcontainer-orchestrator.sh restart [--mode rpc|slots] [--timeout <sec>]
+  ```
+  `restart` drains the daemon (`--mode rpc` by default, `--timeout 60` seconds), runs `docker compose restart`, and polls `status --json` until ready.
+  Pass `--mode slots` to wait until all active slots finish before restarting.
+- **Graceful update:**
+  ```bash
+  ./devcontainer-orchestrator.sh update [--mode rpc|slots] [--timeout <sec>] [--build] [--force]
+  ```
+  `update` runs `docker compose pull` (or `docker compose build` with `--build`) before quiescing.
+  If the running container already uses the target image ID and `--force` is omitted, `update` exits `0` without restarting.
+  Otherwise, `update` quiesces the daemon, recreates the container with `docker compose up -d`, and polls `status --json` until ready.
+- **Automatic rollback:** If `quiesce --wait` times out or fails, the script runs `quiesce --off` and exits non-zero without restarting the container.
+
 The Compose file mounts `/var/run/docker.sock`, `${PROJECTS_ROOT:-ado-projects}:/projects`, and `${STATE_DIR:-./state}:/state`.
 It also mounts `/run/devcontainer-orchestrator` as `tmpfs` (`mode=0700,uid=0,gid=0`) for the socket and RAM tokens.
 Use `DEVCONTAINER_ORCHESTRATOR_COMPOSE_FILE` or `DEVCONTAINER_ORCHESTRATOR_CONTAINER` to override the default Compose path or container name (`devcontainer-orchestrator`).
