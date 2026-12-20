@@ -165,7 +165,8 @@ Agent Commands (stateless, unified with MCP):`)
 	fmt.Fprintln(w, `
 Operator & Utility Commands (TTY-guarded where privileged):
   auth-unlock          Read RAM forge or signing secret from stdin for a key or project (stdin pipe supported)
-  operator             Operator controls (pool, status, fs, acquire, resume, park, release, exec, lease-check, logs, pause, quota, cache, rescue; requires owner TTY)
+  quiesce              Toggle in-memory daemon quiesce gate for zero-downtime restarts (non-TTY supported)
+  operator             Operator controls (pool, status, fs, acquire, resume, park, release, exec, lease-check, logs, pause, quiesce, quota, cache, rescue; requires owner TTY except quiesce)
   rescue               Inspect, annotate, list, or purge rescue archives (purge requires owner TTY)
   lease-check          Verify active session lease ownership
   ipc                  Bridge one JSON IPC request/response between stdio and Unix socket`)

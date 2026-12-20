@@ -119,8 +119,10 @@ func dispatchCLI(ctx context.Context, args []string, client contracts.EngineClie
 		return 0, nil
 	case "auth-unlock":
 		return cliAuthUnlock(ctx, rest, getClient, stdin, stdout)
+	case "quiesce":
+		return cliQuiesce(ctx, rest, getClient, stdout)
 	case "operator":
-		if !isHelpOnly(rest) {
+		if !isHelpOnly(rest) && !(len(rest) > 0 && rest[0] == "quiesce") {
 			if err := requireOwnerTTY("operator"); err != nil {
 				return 1, err
 			}
@@ -141,12 +143,12 @@ func dispatchCLI(ctx context.Context, args []string, client contracts.EngineClie
 		return cliIPC(ctx, rest, stdin, stdout)
 	default:
 		if strings.HasPrefix(sub, "operator-") || strings.HasPrefix(sub, "operator_") {
-			if !isHelpOnly(rest) {
+			opSub := strings.TrimPrefix(strings.TrimPrefix(sub, "operator-"), "operator_")
+			if !isHelpOnly(rest) && opSub != "quiesce" {
 				if err := requireOwnerTTY(sub); err != nil {
 					return 1, err
 				}
 			}
-			opSub := strings.TrimPrefix(strings.TrimPrefix(sub, "operator-"), "operator_")
 			return cliOperator(ctx, append([]string{opSub}, rest...), getClient, stdin, stdout, stderr)
 		}
 		return 1, contracts.NewError(contracts.ErrInvalidArgument, fmt.Sprintf("unknown subcommand %q", sub))
@@ -751,18 +753,77 @@ func cliIPC(ctx context.Context, args []string, stdin io.Reader, stdout io.Write
 	return 0, nil
 }
 
+func cliQuiesce(ctx context.Context, args []string, getClient func(string) contracts.EngineClient, stdout io.Writer) (int, error) {
+	fsFlags := newFlagSet("quiesce")
+	socket := fsFlags.String("socket", defaultSocket(), "daemon socket path")
+	offFlag := fsFlags.Bool("off", false, "disable quiesce mode")
+	modeFlag := fsFlags.String("mode", "rpc", "quiesce mode (rpc or slots)")
+	waitFlag := fsFlags.Bool("wait", false, "wait for in-flight RPCs or active slots to drain")
+	timeoutStr := fsFlags.String("timeout", "", "drain wait timeout duration (e.g. 30s)")
+	ttlStr := fsFlags.String("ttl", "", "quiesce auto-expiry TTL duration (default 120s)")
+	jsonOut := fsFlags.Bool("json", false, "output JSON")
+	if helped, err := parseFlexibleFlags(fsFlags, args, map[string]bool{
+		"socket": true, "mode": true, "timeout": true, "ttl": true,
+	}, stdout, "Usage: devcontainer-orchestrator quiesce [--off] [--mode rpc|slots] [--wait] [--timeout <dur>] [--ttl <dur>] [--json]"); err != nil {
+		return 1, err
+	} else if helped {
+		return 0, nil
+	}
+	mode := strings.ToLower(strings.TrimSpace(*modeFlag))
+	if mode == "" {
+		mode = "rpc"
+	}
+	if mode != "rpc" && mode != "slots" {
+		return 1, contracts.NewError(contracts.ErrInvalidArgument, fmt.Sprintf("invalid --mode %q (must be rpc or slots)", *modeFlag))
+	}
+	timeoutSec, err := parseDurationSeconds(*timeoutStr)
+	if err != nil {
+		return 1, err
+	}
+	if timeoutSec < 0 {
+		return 1, contracts.NewError(contracts.ErrInvalidArgument, "--timeout must be >= 0")
+	}
+	ttlSec, err := parseDurationSeconds(*ttlStr)
+	if err != nil {
+		return 1, err
+	}
+	if ttlSec < 0 {
+		return 1, contracts.NewError(contracts.ErrInvalidArgument, "--ttl must be >= 0")
+	}
+	req := contracts.OperatorQuiesceRequest{
+		Enabled:    !*offFlag,
+		Mode:       mode,
+		Wait:       *waitFlag,
+		TimeoutSec: timeoutSec,
+		TTLSec:     ttlSec,
+	}
+	if *offFlag {
+		req.Mode = ""
+		req.Wait = false
+		req.TimeoutSec = 0
+		req.TTLSec = 0
+	}
+	var resp contracts.QuiesceStatusV1
+	if err := getClient(*socket).Call(ctx, contracts.MethodOperatorQuiesce, req, &resp); err != nil {
+		return 1, err
+	}
+	return 0, writeResult(stdout, *jsonOut, resp)
+}
+
 func cliOperator(ctx context.Context, args []string, getClient func(string) contracts.EngineClient, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
 	if len(args) > 0 && isHelpFlag(args[0]) {
-		_, _ = fmt.Fprintln(stdout, "Usage: devcontainer-orchestrator operator <subcommand> [flags]\n\nSubcommands:\n  pool|status|fs|acquire|resume|park|release|exec|lease-check|logs|pause|quota|cache|rescue")
+		_, _ = fmt.Fprintln(stdout, "Usage: devcontainer-orchestrator operator <subcommand> [flags]\n\nSubcommands:\n  pool|status|fs|acquire|resume|park|release|exec|lease-check|logs|pause|quiesce|quota|cache|rescue")
 		return 0, nil
 	}
 	if len(args) == 0 {
-		return 1, contracts.NewError(contracts.ErrInvalidArgument, "operator subcommand required (pool|status|fs|acquire|resume|park|release|exec|lease-check|logs|pause|quota|cache|rescue)")
+		return 1, contracts.NewError(contracts.ErrInvalidArgument, "operator subcommand required (pool|status|fs|acquire|resume|park|release|exec|lease-check|logs|pause|quiesce|quota|cache|rescue)")
 	}
 	sub := args[0]
 	rest := args[1:]
 
 	switch sub {
+	case "quiesce":
+		return cliQuiesce(ctx, rest, getClient, stdout)
 	case "status":
 		return opStatus(ctx, rest, getClient, stdout)
 	case "fs":
