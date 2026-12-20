@@ -381,7 +381,7 @@ func TestStdioProxyClient_TransparentRetryOnRestartingAndContainerRestart(t *tes
 						mode = tc.secondMode
 					}
 					cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=TestRetryBridgeHelperProcess", "--", mode)
-					cmd.Env = append(os.Environ(), "GO_WANT_RETRY_BRIDGE_HELPER=1")
+					cmd.Env = append(os.Environ(), "GO_WANT_RETRY_BRIDGE_HELPER=1", "GORACE=atexit_sleep_ms=0")
 					return cmd, nil
 				},
 			})
