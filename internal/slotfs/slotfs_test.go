@@ -5,12 +5,12 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
-	"errors"
 	"testing"
 
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/contracts"
@@ -544,6 +544,7 @@ func TestRunHelper_StdinStdout(t *testing.T) {
 		t.Fatalf("unexpected RunHelper output: %+v", out)
 	}
 }
+
 type stubProjectResolver struct {
 	id  *contracts.ProjectIdentity
 	err error
@@ -1156,4 +1157,139 @@ func TestManager_SessionOwnershipMatrix(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("operator write failed: %v", err)
 	}
+}
+
+func TestRunOpOnRoot_GrepSingleFile(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	outsideDir := t.TempDir()
+
+	if err := os.MkdirAll(filepath.Join(root, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "sub", "target.go"), []byte("package main\n// NEEDLE one\nfunc main() {}\n// NEEDLE two\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "sub", "other.go"), []byte("// NEEDLE in sibling file\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "sub", "binary.bin"), []byte("NEEDLE\x00binary\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".git", "config"), []byte("NEEDLE in git\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outsideDir, "secret.txt"), []byte("NEEDLE outside\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outsideDir, "secret.txt"), filepath.Join(root, "escape.txt")); err != nil {
+		t.Fatal(err)
+	}
+
+	wantMatches := []string{
+		"sub/target.go:2:// NEEDLE one",
+		"sub/target.go:4:// NEEDLE two",
+	}
+
+	t.Run("via path field", func(t *testing.T) {
+		resp, err := RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
+			Op:      contracts.FSOpGrep,
+			SlotID:  "slot-1",
+			Path:    "sub/target.go",
+			Pattern: "NEEDLE",
+		}, nil)
+		if err != nil {
+			t.Fatalf("grep on single file via path failed: %v", err)
+		}
+		if len(resp.Matches) != len(wantMatches) || resp.Matches[0] != wantMatches[0] || resp.Matches[1] != wantMatches[1] {
+			t.Fatalf("unexpected matches: got=%v want=%v", resp.Matches, wantMatches)
+		}
+	})
+
+	t.Run("via subdir field", func(t *testing.T) {
+		resp, err := RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
+			Op:      contracts.FSOpGrep,
+			SlotID:  "slot-1",
+			Subdir:  "sub/target.go",
+			Pattern: "NEEDLE",
+		}, nil)
+		if err != nil {
+			t.Fatalf("grep on single file via subdir failed: %v", err)
+		}
+		if len(resp.Matches) != len(wantMatches) || resp.Matches[0] != wantMatches[0] || resp.Matches[1] != wantMatches[1] {
+			t.Fatalf("unexpected matches: got=%v want=%v", resp.Matches, wantMatches)
+		}
+	})
+
+	t.Run("no match in single file", func(t *testing.T) {
+		resp, err := RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
+			Op:      contracts.FSOpGrep,
+			SlotID:  "slot-1",
+			Path:    "sub/target.go",
+			Pattern: "NO_SUCH_TOKEN",
+		}, nil)
+		if err != nil {
+			t.Fatalf("grep on single file with no match failed: %v", err)
+		}
+		if len(resp.Matches) != 0 {
+			t.Fatalf("expected 0 matches, got %v", resp.Matches)
+		}
+	})
+
+	t.Run("binary single file skipped", func(t *testing.T) {
+		resp, err := RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
+			Op:      contracts.FSOpGrep,
+			SlotID:  "slot-1",
+			Path:    "sub/binary.bin",
+			Pattern: "NEEDLE",
+		}, nil)
+		if err != nil {
+			t.Fatalf("grep on binary single file failed: %v", err)
+		}
+		if len(resp.Matches) != 0 {
+			t.Fatalf("expected 0 matches for binary file, got %v", resp.Matches)
+		}
+	})
+
+	t.Run("hidden metadata file returns empty", func(t *testing.T) {
+		resp, err := RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
+			Op:      contracts.FSOpGrep,
+			SlotID:  "slot-1",
+			Path:    ".git/config",
+			Pattern: "NEEDLE",
+		}, nil)
+		if err != nil {
+			t.Fatalf("grep on hidden metadata file failed: %v", err)
+		}
+		if len(resp.Matches) != 0 {
+			t.Fatalf("expected 0 matches for hidden metadata file, got %v", resp.Matches)
+		}
+	})
+
+	t.Run("symlink escape rejected", func(t *testing.T) {
+		_, err := RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
+			Op:      contracts.FSOpGrep,
+			SlotID:  "slot-1",
+			Path:    "escape.txt",
+			Pattern: "NEEDLE",
+		}, nil)
+		if !contracts.IsCode(err, contracts.ErrPathEscape) {
+			t.Fatalf("expected ERR_PATH_ESCAPE for symlink escape, got %v", err)
+		}
+	})
+
+	t.Run("missing file returns invalid argument", func(t *testing.T) {
+		_, err := RunOpOnRoot(ctx, root, contracts.SlotFSRequest{
+			Op:      contracts.FSOpGrep,
+			SlotID:  "slot-1",
+			Path:    "sub/missing.go",
+			Pattern: "NEEDLE",
+		}, nil)
+		if !contracts.IsCode(err, contracts.ErrInvalidArgument) {
+			t.Fatalf("expected ERR_INVALID_ARGUMENT for missing file, got %v", err)
+		}
+	})
 }
