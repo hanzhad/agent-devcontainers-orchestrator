@@ -981,6 +981,50 @@ func TestProjectProfileJSON_BVAMatrixAndStaticFilterSeam(t *testing.T) {
 		t.Fatalf("expected Eyjolfur/eyjolfur non-JWT name and email to pass, got prof=%+v err=%v", eyjNameProf, err)
 	}
 
+	// Short identifiers and paths starting with ghs_/ghp_/ghu_/github_pat_ must not false-positive as inline tokens.
+	shortIDCases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			name: "ram_secret_key_ghs_app",
+			raw:  `{"version":1,"auth":"app","app_id":"123456","git_user_name":"demo-app[bot]","git_user_email":"1+demo-app[bot]@users.noreply.github.com","secret_source":"ram","secret_key":"ghs_app"}`,
+			want: "ghs_app",
+		},
+		{
+			name: "ram_secret_key_prod_ghp_key",
+			raw:  `{"version":1,"auth":"app","app_id":"123456","git_user_name":"demo-app[bot]","git_user_email":"1+demo-app[bot]@users.noreply.github.com","secret_source":"ram","secret_key":"prod-ghp_key"}`,
+			want: "prod-ghp_key",
+		},
+		{
+			name: "file_secret_file_secrets_ghs_app_pem",
+			raw:  `{"version":1,"auth":"app","app_id":"123456","git_user_name":"demo-app[bot]","git_user_email":"1+demo-app[bot]@users.noreply.github.com","secret_source":"file","secret_file":"secrets/ghs_app.pem"}`,
+			want: "secrets/ghs_app.pem",
+		},
+		{
+			name: "token_ghu_bot_and_uppercase_signing_key",
+			raw:  `{"version":1,"auth":"token","git_user_name":"ghu_bot","git_user_email":"1+ghu_bot@users.noreply.github.com","secret_source":"ram","secret_key":"github_pat_short","signing_source":"ram","signing_key":"GHU_bot"}`,
+			want: "GHU_bot",
+		},
+	}
+	for _, tc := range shortIDCases {
+		prof, err := contracts.ParseProjectProfileJSON([]byte(tc.raw))
+		if err != nil {
+			t.Fatalf("%s: expected valid short identifier/path to pass, got %v", tc.name, err)
+		}
+		gotField := prof.SecretKey
+		if prof.SecretFile != "" {
+			gotField = prof.SecretFile
+		}
+		if prof.SigningKey != "" {
+			gotField = prof.SigningKey
+		}
+		if gotField != tc.want {
+			t.Fatalf("%s: got %q, want %q", tc.name, gotField, tc.want)
+		}
+	}
+
 	// 3. Cross-package static filter alignment: every legal secret_file / signing_file is blocked by IsForbiddenDevcontainerSecretPath.
 	validSecretFiles := []string{
 		"secrets/github-app",
@@ -1033,9 +1077,10 @@ func TestProjectProfileJSON_BVAMatrixAndStaticFilterSeam(t *testing.T) {
 		{name: "email_missing_at", raw: `{"version":1,"auth":"app","app_id":"123","git_user_name":"b","git_user_email":"invalid-email","secret_source":"ram","secret_key":"k"}`},
 		{name: "email_control_newline", raw: "{\"version\":1,\"auth\":\"app\",\"app_id\":\"123\",\"git_user_name\":\"b\",\"git_user_email\":\"a@b\\nc\",\"secret_source\":\"ram\",\"secret_key\":\"k\"}"},
 		{name: "inline_pem_marker", raw: `{"version":1,"auth":"app","app_id":"123","git_user_name":"-----BEGIN RSA PRIVATE KEY-----","git_user_email":"1+b@users.noreply.github.com","secret_source":"ram","secret_key":"k"}`},
-		{name: "inline_ghp_token", raw: `{"version":1,"auth":"app","app_id":"123","git_user_name":"b","git_user_email":"1+b@users.noreply.github.com","secret_source":"ram","secret_key":"ghp_1234567890abcdefghij"}`},
-		{name: "inline_github_pat", raw: `{"version":1,"auth":"app","app_id":"123","git_user_name":"b","git_user_email":"1+b@users.noreply.github.com","secret_source":"ram","secret_key":"github_pat_1234567890abcdefghij"}`},
-		{name: "inline_jwt_eyJ", raw: `{"version":1,"auth":"app","app_id":"123","git_user_name":"b","git_user_email":"1+b@users.noreply.github.com","secret_source":"ram","secret_key":"eyJhbGciOiJSUzI1NiJ9"}`},
+		{name: "inline_ghp_token", raw: fmt.Sprintf(`{"version":1,"auth":"app","app_id":"123","git_user_name":"b","git_user_email":"1+b@users.noreply.github.com","secret_source":"ram","secret_key":%q}`, "ghp_"+strings.Repeat("a", 36))},
+		{name: "inline_ghs_token", raw: fmt.Sprintf(`{"version":1,"auth":"app","app_id":"123","git_user_name":"b","git_user_email":"1+b@users.noreply.github.com","secret_source":"ram","secret_key":%q}`, "ghs_"+strings.Repeat("B", 36))},
+		{name: "inline_github_pat", raw: fmt.Sprintf(`{"version":1,"auth":"app","app_id":"123","git_user_name":"b","git_user_email":"1+b@users.noreply.github.com","secret_source":"ram","secret_key":%q}`, "github_pat_"+strings.Repeat("c", 22)+"_"+strings.Repeat("d", 59))},
+		{name: "inline_jwt_eyJ", raw: fmt.Sprintf(`{"version":1,"auth":"app","app_id":"123","git_user_name":"b","git_user_email":"1+b@users.noreply.github.com","secret_source":"ram","secret_key":%q}`, "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiIxMjM0NTYiLCJpYXQiOjE3MDAwMDAwMDB9."+strings.Repeat("s", 16))},
 		{name: "signing_source_auto_rejected", raw: `{"version":1,"auth":"token","git_user_name":"b","git_user_email":"1+b@users.noreply.github.com","secret_source":"ram","secret_key":"k","signing_source":"auto"}`},
 		{name: "secret_source_auto_rejected", raw: `{"version":1,"auth":"app","app_id":"123","git_user_name":"b","git_user_email":"1+b@users.noreply.github.com","secret_source":"auto","secret_key":"k"}`},
 		{name: "signing_forbidden_in_app_mode", raw: `{"version":1,"auth":"app","app_id":"123","git_user_name":"b","git_user_email":"1+b@users.noreply.github.com","secret_source":"ram","secret_key":"k","signing_source":"ram","signing_key":"s"}`},
