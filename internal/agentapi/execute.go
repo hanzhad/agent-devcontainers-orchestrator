@@ -81,16 +81,23 @@ func ExecuteWithOptions(ctx context.Context, client contracts.EngineClient, acti
 	holderPrefix := strings.Trim(strings.TrimSpace(opts.HolderPrefix), "/")
 
 	switch action {
+	case "profile_init":
+		return executeProfileInit(ctx, client, opts, rawJSON)
+
 	case "project_clone":
-		var req contracts.ProjectCloneRequest
-		if err := decodeStrictJSON(rawJSON, &req); err != nil {
+		var in projectCloneActionInput
+		if err := decodeStrictJSON(rawJSON, &in); err != nil {
 			return nil, err
 		}
-		if strings.TrimSpace(req.Repo) == "" {
+		if strings.TrimSpace(in.Repo) == "" {
 			return nil, contracts.NewError(contracts.ErrInvalidArgument, "repo is required")
 		}
+		prof, creds, err := resolveProjectCloneProfile(ctx, client, opts, in)
+		if err != nil {
+			return nil, err
+		}
 		var out contracts.ProjectCloneResponse
-		if err := client.Call(ctx, contracts.MethodProjectClone, req, &out); err != nil {
+		if err := client.Call(ctx, contracts.MethodProjectClone, contracts.ProjectCloneRequest{Repo: in.Repo, Profile: prof, Credentials: creds}, &out); err != nil {
 			return nil, err
 		}
 		return out, nil
@@ -148,6 +155,10 @@ func ExecuteWithOptions(ctx context.Context, client contracts.EngineClient, acti
 		if strings.TrimSpace(req.Project) == "" {
 			return nil, contracts.NewError(contracts.ErrInvalidArgument, "project is required")
 		}
+		var err error
+		if req.Profile, req.Credentials, err = LoadClientProfile(ctx, client, opts, req.Project, ""); err != nil {
+			return nil, err
+		}
 		var out contracts.InitResponse
 		if err := client.Call(ctx, contracts.MethodInit, req, &out); err != nil {
 			return nil, err
@@ -158,6 +169,17 @@ func ExecuteWithOptions(ctx context.Context, client contracts.EngineClient, acti
 		var req contracts.DoctorRequest
 		if err := decodeStrictJSON(rawJSON, &req); err != nil {
 			return nil, err
+		}
+		var loadErr error
+		if strings.TrimSpace(req.Project) != "" {
+			req.Profile, req.Credentials, loadErr = LoadClientProfile(ctx, client, opts, req.Project, "")
+		} else if strings.TrimSpace(opts.WorkspaceRoot) != "" {
+			req.Profile, req.Credentials, loadErr = loadWorkspaceProfile(opts.WorkspaceRoot, true)
+		}
+		if ee, ok := contracts.AsEngineError(loadErr); ok {
+			req.ProfileLoadError = ee
+		} else if loadErr != nil {
+			req.ProfileLoadError = contracts.NewError(contracts.ErrInvalidArgument, loadErr.Error())
 		}
 		var out contracts.DoctorResponse
 		if err := client.Call(ctx, contracts.MethodDoctor, req, &out); err != nil {
@@ -173,8 +195,12 @@ func ExecuteWithOptions(ctx context.Context, client contracts.EngineClient, acti
 		if err := decodeStrictJSON(rawJSON, &req); err != nil {
 			return nil, err
 		}
+		stProf, _, err := LoadClientProfile(ctx, client, opts, req.Project, "")
+		if err != nil {
+			return nil, err
+		}
 		var out contracts.PoolStatusV1
-		if err := client.Call(ctx, contracts.MethodStatus, contracts.StatusRequest{Project: req.Project}, &out); err != nil {
+		if err := client.Call(ctx, contracts.MethodStatus, contracts.StatusRequest{Project: req.Project, Profile: stProf}, &out); err != nil {
 			return nil, err
 		}
 		resp := projectSlotStatusForAgent(out)
@@ -208,8 +234,10 @@ func ExecuteWithOptions(ctx context.Context, client contracts.EngineClient, acti
 			return nil, contracts.NewError(contracts.ErrInvalidArgument, "holder is required")
 		}
 		var err error
-		req, err = PrepareAcquireRequest(req, opts.WorkspaceRoot)
-		if err != nil {
+		if req, err = PrepareAcquireRequest(req, opts.WorkspaceRoot); err != nil {
+			return nil, err
+		}
+		if req.Profile, req.Credentials, err = LoadClientProfile(ctx, client, opts, req.Project, ""); err != nil {
 			return nil, err
 		}
 		var out contracts.AcquireResponse
@@ -232,17 +260,21 @@ func ExecuteWithOptions(ctx context.Context, client contracts.EngineClient, acti
 		if strings.TrimSpace(req.SlotID) == "" && strings.TrimSpace(req.Target) == "" {
 			return nil, contracts.NewError(contracts.ErrInvalidArgument, "slot_id or target is required")
 		}
+		target := strings.TrimSpace(req.SlotID)
+		if target == "" {
+			target = strings.TrimSpace(req.Target)
+		}
 		if holderPrefix != "" {
-			target := strings.TrimSpace(req.SlotID)
-			if target == "" {
-				target = strings.TrimSpace(req.Target)
-			}
 			if !req.Takeover {
 				if err := verifyTargetSlotOwnershipIfLive(ctx, client, holderPrefix, target); err != nil {
 					return nil, err
 				}
 			}
 			req.Holder = ApplyHolderPrefix(holderPrefix, req.Holder)
+		}
+		var err error
+		if req.Profile, req.Credentials, err = LoadClientProfile(ctx, client, opts, req.Project, target); err != nil {
+			return nil, err
 		}
 		var out contracts.ResumeResponse
 		if err := client.Call(ctx, contracts.MethodResume, req, &out); err != nil {
@@ -318,22 +350,8 @@ func ExecuteWithOptions(ctx context.Context, client contracts.EngineClient, acti
 		}
 		return out, nil
 
-	case "read":
-		return executeFS(ctx, client, contracts.FSOpRead, rawJSON, holderPrefix)
-	case "glob":
-		return executeFS(ctx, client, contracts.FSOpGlob, rawJSON, holderPrefix)
-	case "grep":
-		return executeFS(ctx, client, contracts.FSOpGrep, rawJSON, holderPrefix)
-	case "diff":
-		return executeFS(ctx, client, contracts.FSOpDiff, rawJSON, holderPrefix)
-	case "get":
-		return executeFS(ctx, client, contracts.FSOpGet, rawJSON, holderPrefix)
-	case "write":
-		return executeFS(ctx, client, contracts.FSOpWrite, rawJSON, holderPrefix)
-	case "edit":
-		return executeFS(ctx, client, contracts.FSOpEdit, rawJSON, holderPrefix)
-	case "put":
-		return executeFS(ctx, client, contracts.FSOpPut, rawJSON, holderPrefix)
+	case "read", "glob", "grep", "diff", "get", "write", "edit", "put":
+		return executeFS(ctx, client, contracts.FSOperation(action), rawJSON, opts, holderPrefix)
 
 	case "exec":
 		var req contracts.ExecRequest
@@ -401,7 +419,7 @@ func ExecuteWithOptions(ctx context.Context, client contracts.EngineClient, acti
 	}
 }
 
-func executeFS(ctx context.Context, client contracts.EngineClient, op contracts.FSOperation, rawJSON json.RawMessage, holderPrefix string) (any, error) {
+func executeFS(ctx context.Context, client contracts.EngineClient, op contracts.FSOperation, rawJSON json.RawMessage, opts ExecOptions, holderPrefix string) (any, error) {
 	var req contracts.SlotFSRequest
 	if err := decodeStrictJSON(rawJSON, &req); err != nil {
 		return nil, err
@@ -450,6 +468,12 @@ func executeFS(ctx context.Context, client contracts.EngineClient, op contracts.
 
 	if holderPrefix != "" && isMutatingFSOp(op) && req.SlotID != "@main" {
 		if _, err := verifySlotOwnership(ctx, client, holderPrefix, req.SlotID); err != nil {
+			return nil, err
+		}
+	}
+	if strings.TrimSpace(req.SlotID) == "@main" {
+		var err error
+		if req.Profile, req.Credentials, err = LoadClientProfile(ctx, client, opts, req.Project, ""); err != nil {
 			return nil, err
 		}
 	}
