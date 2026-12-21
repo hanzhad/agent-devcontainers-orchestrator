@@ -49,7 +49,7 @@ func (m *Manager) SetTokenResolver(fn func(ctx context.Context, remoteOrSlug str
 }
 
 // SetRepoTokenResolver configures an optional callback that resolves RAM forge credentials
-// for an existing repository directory (respecting per-repo agent.env overrides) before fetch operations.
+// for an existing repository directory before fetch operations.
 func (m *Manager) SetRepoTokenResolver(fn func(ctx context.Context, repoRoot string, remoteOrSlug string) (token string, ramKey string, ramLocked bool, err error)) {
 	if m == nil {
 		return
@@ -72,9 +72,49 @@ func (m *Manager) resolveToken(ctx context.Context, remoteOrSlug string) (string
 	return fn(ctx, remoteOrSlug)
 }
 
+func clearEphemeralCredentials(creds *contracts.EphemeralCredentials) {
+	if creds != nil {
+		*creds = contracts.EphemeralCredentials{}
+	}
+}
+
+// HasTransitionalRemoteAuth reports whether a transitional pre-3D token resolver matches remoteOrSlug.
+func (m *Manager) HasTransitionalRemoteAuth(ctx context.Context, remoteOrSlug string) bool {
+	if m == nil {
+		return false
+	}
+	spec, err := m.parseCloneSpecIfRemoteOrSlug(remoteOrSlug)
+	if err != nil || spec == nil {
+		return false
+	}
+	return m.hasTransitionalSpecAuth(ctx, spec)
+}
+
+func (m *Manager) hasTransitionalSpecAuth(ctx context.Context, spec *cloneSpec) bool {
+	if m == nil || spec == nil {
+		return false
+	}
+	primary, secondary := specLookupPair(spec, false)
+	tok, key, locked, err := m.resolveTokenForSpec(ctx, primary, secondary)
+	return err != nil || locked || strings.TrimSpace(tok) != "" || strings.TrimSpace(key) != ""
+}
+
+func specLookupPair(spec *cloneSpec, hasProfile bool) (string, string) {
+	if spec == nil {
+		return "", ""
+	}
+	if (hasProfile || spec.InputWasSlug) && spec.Owner != "" && spec.Repo != "" && spec.Slug != "" {
+		return spec.Slug, spec.CloneURL
+	}
+	return spec.CloneURL, ""
+}
+
 func (m *Manager) resolveRepoToken(ctx context.Context, repoRoot, remoteOrSlug string) (string, string, bool, error) {
 	if m == nil {
 		return "", "", false, nil
+	}
+	if prof, _ := contracts.ProfileAuthFromContext(ctx); prof != nil {
+		return m.resolveToken(ctx, remoteOrSlug)
 	}
 	m.tokenResolverMu.RLock()
 	repoFn := m.repoTokenResolver
@@ -141,12 +181,26 @@ func (m *Manager) resolveTokenWithLookup(
 // Clone clones a repository (owner/repo slug or remote URL) into PROJECTS_ROOT/<owner>/<repo>
 // or fetches origin updates into an existing matching mirror.
 func (m *Manager) Clone(ctx context.Context, req contracts.ProjectCloneRequest) (*contracts.ProjectCloneResponse, error) {
+	defer clearEphemeralCredentials(req.Credentials)
 	spec, err := m.normalizeCloneSpec(req.Repo)
 	if err != nil {
 		return nil, err
 	}
 	if strings.TrimSpace(m.projectsRoot) == "" {
 		return nil, contracts.NewError(contracts.ErrInvalidArgument, "PROJECTS_ROOT is not configured")
+	}
+	prof, creds := req.Profile, req.Credentials
+	if prof == nil {
+		prof, creds = contracts.ProfileAuthFromContext(ctx)
+	}
+	if prof != nil {
+		if err := contracts.ValidateProjectProfile(prof); err != nil {
+			return nil, err
+		}
+		ctx = contracts.WithProfileAuth(ctx, prof, creds)
+	} else if !m.hasTransitionalSpecAuth(ctx, spec) {
+		return nil, contracts.NewError(contracts.ErrIdentityMissing, fmt.Sprintf("identity profile is required to clone %q", spec.Slug)).
+			WithHint("Configure .devcontainer/agent-devcontainer/profile.json with 'profile init', or pass explicit profile flags to project_clone.")
 	}
 
 	resolvedDir := m.resolveOriginFirst(spec)
@@ -312,12 +366,13 @@ func (m *Manager) EnsureRepo(ctx context.Context, projectRef string, remoteHint 
 }
 
 func (m *Manager) cloneMirror(ctx context.Context, targetDir string, spec *cloneSpec) error {
-	primaryLookup := spec.CloneURL
-	secondaryLookup := ""
-	if spec.InputWasSlug && spec.Slug != "" {
-		primaryLookup = spec.Slug
-		secondaryLookup = spec.CloneURL
+	prof, _ := contracts.ProfileAuthFromContext(ctx)
+	if prof != nil {
+		if err := contracts.ValidateProjectProfile(prof); err != nil {
+			return err
+		}
 	}
+	primaryLookup, secondaryLookup := specLookupPair(spec, prof != nil)
 
 	token, ramKey, ramLocked, err := m.resolveTokenForSpec(ctx, primaryLookup, secondaryLookup)
 	if err != nil {
@@ -325,6 +380,10 @@ func (m *Manager) cloneMirror(ctx context.Context, targetDir string, spec *clone
 	}
 	if ramLocked {
 		return contracts.NewRAMLockedError(ramKey, contracts.SecretKindForge, "")
+	}
+	if strings.TrimSpace(token) == "" {
+		return contracts.NewError(contracts.ErrIdentityMissing, fmt.Sprintf("identity profile is required to clone %q", spec.Slug)).
+			WithHint("Configure .devcontainer/agent-devcontainer/profile.json with 'profile init'.")
 	}
 
 	uid, gid, applyOwner := resolveTargetOwner(filepath.Dir(targetDir), m.projectsRoot)
@@ -390,16 +449,34 @@ func (m *Manager) syncExistingRepo(ctx context.Context, repoDir string, spec *cl
 		return nil
 	}
 
-	secondary := ""
-	if spec != nil && spec.Slug != "" {
-		secondary = spec.Slug
+	prof, _ := contracts.ProfileAuthFromContext(ctx)
+	if prof != nil {
+		if err := contracts.ValidateProjectProfile(prof); err != nil {
+			return err
+		}
 	}
-	token, ramKey, ramLocked, err := m.resolveTokenForRepo(ctx, repoDir, originURL, secondary)
+	primary, secondary := originURL, ""
+	if spec != nil && spec.Slug != "" {
+		if prof != nil && spec.Owner != "" && spec.Repo != "" {
+			primary, secondary = spec.Slug, originURL
+		} else {
+			secondary = spec.Slug
+		}
+	} else if prof != nil {
+		if oSpec, oErr := m.parseCloneSpecIfRemoteOrSlug(originURL); oErr == nil && oSpec != nil && oSpec.Owner != "" && oSpec.Repo != "" {
+			primary, secondary = oSpec.Slug, originURL
+		}
+	}
+	token, ramKey, ramLocked, err := m.resolveTokenForRepo(ctx, repoDir, primary, secondary)
 	if err != nil {
 		return err
 	}
 	if ramLocked {
 		return contracts.NewRAMLockedError(ramKey, contracts.SecretKindForge, "")
+	}
+	if strictFetch && strings.TrimSpace(token) == "" {
+		return contracts.NewError(contracts.ErrIdentityMissing, "identity profile is required to refresh repository mirror").
+			WithHint("Configure .devcontainer/agent-devcontainer/profile.json with 'profile init'.")
 	}
 
 	extraHeaderKey := extraHeaderKeyForURL(originURL)

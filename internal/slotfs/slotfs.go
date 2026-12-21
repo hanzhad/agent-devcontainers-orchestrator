@@ -107,8 +107,18 @@ type helperOutput struct {
 	Error *contracts.EngineError    `json:"error,omitempty"`
 }
 
+func clearSlotFSCredentials(creds *contracts.EphemeralCredentials) {
+	if creds != nil {
+		*creds = contracts.EphemeralCredentials{}
+	}
+}
+
 // Execute validates slot/target permissions and executes the requested SlotFS operation in a helper container.
 func (m *Manager) Execute(ctx context.Context, req contracts.SlotFSRequest) (*contracts.SlotFSResponse, error) {
+	callerCreds := req.Credentials
+	defer clearSlotFSCredentials(callerCreds)
+	req.Credentials = nil
+
 	if req.SlotID == "" {
 		return nil, contracts.NewError(contracts.ErrInvalidArgument, "slot_id (slot_id or @main) is required")
 	}
@@ -139,10 +149,38 @@ func (m *Manager) Execute(ctx context.Context, req contracts.SlotFSRequest) (*co
 			id  *contracts.ProjectIdentity
 			err error
 		)
-		if cloner, ok := m.cfg.ProjectResolver.(contracts.ProjectCloner); ok {
-			id, err = cloner.EnsureRepo(ctx, req.Project, "")
+		prof, creds := req.Profile, callerCreds
+		if prof == nil {
+			prof, creds = contracts.ProfileAuthFromContext(ctx)
+		}
+		if prof != nil {
+			if err = contracts.ValidateProjectProfile(prof); err != nil {
+				return nil, err
+			}
+			mainCtx := contracts.WithProfileAuth(ctx, prof, creds)
+			if cloner, ok := m.cfg.ProjectResolver.(contracts.ProjectCloner); ok {
+				id, err = cloner.EnsureRepo(mainCtx, req.Project, "")
+			} else {
+				id, err = m.cfg.ProjectResolver.ResolveIdentity(mainCtx, req.Project)
+			}
 		} else {
 			id, err = m.cfg.ProjectResolver.ResolveIdentity(ctx, req.Project)
+			if err == nil {
+				if cloner, ok := m.cfg.ProjectResolver.(contracts.ProjectCloner); ok {
+					id, err = cloner.EnsureRepo(ctx, req.Project, "")
+				}
+			} else if contracts.IsCode(err, contracts.ErrProjectNotFound) {
+				if legacy, ok := m.cfg.ProjectResolver.(interface {
+					HasTransitionalRemoteAuth(context.Context, string) bool
+				}); ok && legacy.HasTransitionalRemoteAuth(ctx, req.Project) {
+					if cloner, cOK := m.cfg.ProjectResolver.(contracts.ProjectCloner); cOK {
+						id, err = cloner.EnsureRepo(ctx, req.Project, "")
+					}
+				} else {
+					err = contracts.NewError(contracts.ErrIdentityMissing, "identity profile is required to clone @main repository").
+						WithHint("Configure .devcontainer/agent-devcontainer/profile.json with 'profile init'.")
+				}
+			}
 		}
 		if err != nil {
 			return nil, mapAuthLockedToRAMLocked(err)

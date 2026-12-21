@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/auth"
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/contracts"
 )
 
@@ -117,33 +118,6 @@ func (m *mockCache) Telemetry(context.Context) (contracts.CacheTelemetryV1, erro
 	}, nil
 }
 
-type mockAuth struct {
-	unlocked        map[string]bool
-	signingUnlocked map[string]bool
-	cfg             *contracts.ProjectAuthConfig
-}
-
-func (m mockAuth) ResolveAuthConfig(_ context.Context, _ string, projectKey string) (*contracts.ProjectAuthConfig, error) {
-	if m.cfg != nil {
-		return m.cfg, nil
-	}
-	return &contracts.ProjectAuthConfig{
-		GitUserName:   "Demo",
-		GitUserEmail:  "demo@example.com",
-		AuthMode:      contracts.AuthModeToken,
-		SecretSource:  contracts.SecretSourceRAM,
-		SecretKey:     projectKey,
-		SigningSource: contracts.SigningSourceAuto,
-	}, nil
-}
-
-func (m mockAuth) IsRAMUnlocked(kind contracts.SecretKind, key string) bool {
-	if kind == contracts.SecretKindSigning {
-		return m.signingUnlocked[key]
-	}
-	return m.unlocked[key]
-}
-
 type mockLogs struct{}
 
 func (mockLogs) ContainerLogs(_ context.Context, containerID string, _ string, tail int) (string, error) {
@@ -161,7 +135,6 @@ func TestOperatorService_PoolStatusAndControls(t *testing.T) {
 	stateDir := t.TempDir()
 	projRoot := t.TempDir()
 
-	// Seed a registered project label and agent.env
 	labelsDir := filepath.Join(stateDir, "labels")
 	if err := os.MkdirAll(labelsDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -174,15 +147,18 @@ func TestOperatorService_PoolStatusAndControls(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(labelsDir, "demo.json"), claimBytes, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	agentDir := filepath.Join(projRoot, ".devcontainer", "agent-devcontainer")
-	if err := os.MkdirAll(agentDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(agentDir, "agent.env"), []byte("GIT_USER_NAME=Demo\nGIT_USER_EMAIL=demo@example.com\nFORGE_AUTH=token\nFORGE_SECRET_SOURCE=ram\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
 
 	now := time.Date(2026, 12, 15, 16, 0, 0, 0, time.UTC)
+	slotProfile := &contracts.ProjectProfile{
+		Version:       1,
+		Auth:          contracts.AuthModeToken,
+		GitUserName:   "Demo Agent",
+		GitUserEmail:  "1+demo@users.noreply.github.com",
+		SecretSource:  contracts.SecretSourceRAM,
+		SecretKey:     "demo-forge-key",
+		SigningSource: contracts.SigningSourceRAM,
+		SigningKey:    "demo-sign-key",
+	}
 	leaseStore := &mockLeaseStore{
 		quotas: map[string]int{"alice": 2},
 		leases: []contracts.LeaseRecord{
@@ -203,6 +179,7 @@ func TestOperatorService_PoolStatusAndControls(t *testing.T) {
 				RAMLimitBytes:      2 << 30,
 				ForwardPorts:       map[string]string{"3000": "127.0.0.1:42103"},
 				AllowedHosts:       []string{"api.example.com"},
+				Profile:            slotProfile,
 				Repos: []contracts.RepoStatus{
 					{Name: "demo", Path: "/workspaces/demo", Mode: contracts.RepoModeRW, Branch: "feat/x", Dirty: true},
 				},
@@ -216,13 +193,17 @@ func TestOperatorService_PoolStatusAndControls(t *testing.T) {
 		},
 	}
 	cacheMock := &mockCache{}
+	authMgr := auth.New(auth.Config{StateDir: stateDir})
+	if err := authMgr.UnlockRAM(ctx, contracts.SecretKindForge, "demo-forge-key", "ghp_demoSecretToken1234"); err != nil {
+		t.Fatal(err)
+	}
 
 	svc := New(Dependencies{
 		StateDir:     stateDir,
 		Lease:        leaseStore,
 		RAM:          mockRAM{},
 		Cache:        cacheMock,
-		Auth:         mockAuth{unlocked: map[string]bool{"abcd1234": true}},
+		Auth:         authMgr,
 		Logs:         mockLogs{},
 		ContainerRAM: mockContainerRAM{},
 		Now:          func() time.Time { return now },
@@ -259,8 +240,22 @@ func TestOperatorService_PoolStatusAndControls(t *testing.T) {
 	if s0.LeaseAgeSec != 120 || s0.Branch != "feat/x" || s0.RAMCurrentBytes != 512<<20 || s0.ForwardPorts["3000"] != "127.0.0.1:42103" {
 		t.Fatalf("unexpected slot telemetry: %+v", s0)
 	}
-	if len(status.Projects) != 1 || !status.Projects[0].RAMUnlocked || status.Projects[0].AuthMode != contracts.AuthModeToken || status.Projects[0].SecretSource != contracts.SecretSourceRAM || status.Projects[0].SecretKey != "abcd1234" || status.Projects[0].SigningSource != contracts.SigningSourceAuto || status.Projects[0].ActiveSlots != 1 {
-		t.Fatalf("unexpected project telemetry: %+v", status.Projects)
+	if len(status.Projects) != 1 {
+		t.Fatalf("expected 1 project, got %+v", status.Projects)
+	}
+	p0 := status.Projects[0]
+	if p0.AuthMode != contracts.AuthModeToken || p0.SecretSource != contracts.SecretSourceRAM || p0.SecretKey != "demo-forge-key" || !p0.RAMUnlocked ||
+		p0.SigningSource != contracts.SigningSourceRAM || p0.SigningKey != "demo-sign-key" || p0.SigningUnlocked || p0.ActiveSlots != 1 {
+		t.Fatalf("unexpected project telemetry (forge unlocked, signing locked): %+v", p0)
+	}
+
+	// Unlock signing key -> SigningUnlocked becomes true.
+	if err := authMgr.UnlockRAM(ctx, contracts.SecretKindSigning, "demo-sign-key", "ssh-private-key-material"); err != nil {
+		t.Fatal(err)
+	}
+	status2, err := svc.PoolStatus(ctx, "abcd1234")
+	if err != nil || len(status2.Projects) != 1 || !status2.Projects[0].SigningUnlocked {
+		t.Fatalf("expected SigningUnlocked=true after unlock, got %+v err=%v", status2, err)
 	}
 
 	// Pause & Quota controls
@@ -299,19 +294,6 @@ func TestOperatorService_PoolStatusAndControls(t *testing.T) {
 	}
 }
 
-type mockProfileAuth struct {
-	mockAuth
-	remoteCfg *contracts.ProjectAuthConfig
-}
-
-func (m mockProfileAuth) ResolveAuthForRemote(_ context.Context, _ string, _ string) (*contracts.ProjectAuthConfig, error) {
-	return m.remoteCfg, nil
-}
-
-func (m mockProfileAuth) MintGitTokenForRemote(_ context.Context, _ string, _ string) (string, error) {
-	return "", nil
-}
-
 func TestOperatorService_PoolStatusProfileAuthAndNewLeaseFields(t *testing.T) {
 	ctx := context.Background()
 	stateDir := t.TempDir()
@@ -322,20 +304,29 @@ func TestOperatorService_PoolStatusProfileAuthAndNewLeaseFields(t *testing.T) {
 	leaseStore := &mockLeaseStore{
 		leases: []contracts.LeaseRecord{
 			{
-				SlotID:             "slot-profile",
+				SlotID:             "slot-app-ram",
 				ProjectKey:         "1111aaaa",
-				ProjectLabel:       "profile-repo",
-				RepoRoot:           projRoot, // No agent.env on disk; resolved via profile auth.
-				MainRepoName:       "profile-repo",
-				State:              contracts.SlotStateActive,
+				ProjectLabel:       "app-ram-repo",
+				RepoRoot:           projRoot,
+				MainRepoName:       "app-ram-repo",
+				State:              contracts.SlotStateParked,
 				Holder:             "agent-1",
 				CreatedAt:          now.Add(-30 * time.Second),
 				LastActivityAt:     now,
 				DevcontainerSource: "local",
 				DevcontainerSHA256: "sha256-local",
 				DiffersFromRemote:  &differs,
+				Profile: &contracts.ProjectProfile{
+					Version:      1,
+					Auth:         contracts.AuthModeApp,
+					AppID:        "123456",
+					GitUserName:  "demo-bot[bot]",
+					GitUserEmail: "42+demo-bot[bot]@users.noreply.github.com",
+					SecretSource: contracts.SecretSourceRAM,
+					SecretKey:    "app-ram-key",
+				},
 				Repos: []contracts.RepoStatus{
-					{Name: "profile-repo", Path: "/workspaces/profile-repo", Mode: contracts.RepoModeRW, Branch: "main", RemoteURL: "https://github.com/hanzhad/profile-repo.git"},
+					{Name: "app-ram-repo", Path: "/workspaces/app-ram-repo", Mode: contracts.RepoModeRW, Branch: "main", RemoteURL: "https://github.com/acme/app-ram-repo.git"},
 				},
 			},
 			{
@@ -354,51 +345,43 @@ func TestOperatorService_PoolStatusProfileAuthAndNewLeaseFields(t *testing.T) {
 				LastActivityAt:     now,
 			},
 			{
-				SlotID:         "slot-remote-hint",
+				SlotID:         "slot-app-file",
 				ProjectKey:     "3333cccc",
-				ProjectLabel:   "remote-only",
+				ProjectLabel:   "file-mode-repo",
 				RepoRoot:       "",
-				MainRepoName:   "remote-only",
+				MainRepoName:   "file-mode-repo",
 				State:          contracts.SlotStateActive,
 				Holder:         "agent-3",
 				CreatedAt:      now.Add(-10 * time.Second),
 				LastActivityAt: now,
+				Profile: &contracts.ProjectProfile{
+					Version:      1,
+					Auth:         contracts.AuthModeApp,
+					AppID:        "654321",
+					GitUserName:  "file-bot[bot]",
+					GitUserEmail: "88+file-bot[bot]@users.noreply.github.com",
+					SecretSource: contracts.SecretSourceFile,
+					SecretFile:   "secrets/app.pem",
+				},
 				Repos: []contracts.RepoStatus{
-					{Name: "remote-only", Path: "/workspaces/remote-only", Mode: contracts.RepoModeRW, Branch: "main", RemoteURL: "https://github.com/hanzhad/remote-only.git"},
+					{Name: "file-mode-repo", Path: "/workspaces/file-mode-repo", Mode: contracts.RepoModeRW, Branch: "main", RemoteURL: "https://github.com/acme/file-mode-repo.git"},
 				},
 			},
 		},
 	}
 
-	authMock := mockProfileAuth{
-		mockAuth: mockAuth{
-			cfg: &contracts.ProjectAuthConfig{
-				GitUserName:   "Agent Name",
-				GitUserEmail:  "agent@example.com",
-				AuthMode:      contracts.AuthModeToken,
-				SecretSource:  contracts.SecretSourceRAM,
-				SecretKey:     "hanzhad-agent",
-				SigningSource: contracts.SigningSourceRAM,
-				SigningKey:    "hanzhad-sign",
-			},
-			unlocked:        map[string]bool{"hanzhad-agent": true},
-			signingUnlocked: map[string]bool{"hanzhad-sign": true},
-		},
-		remoteCfg: &contracts.ProjectAuthConfig{
-			GitUserName:   "Agent Name",
-			GitUserEmail:  "agent@example.com",
-			AuthMode:      contracts.AuthModeToken,
-			SecretSource:  contracts.SecretSourceRAM,
-			SecretKey:     "hanzhad-agent",
-			SigningSource: contracts.SigningSourceRAM,
-			SigningKey:    "hanzhad-sign",
-		},
+	authMgr := auth.New(auth.Config{StateDir: stateDir})
+	if err := authMgr.UnlockRAM(ctx, contracts.SecretKindForge, "app-ram-key", "rsa-pem"); err != nil {
+		t.Fatal(err)
+	}
+	if err := authMgr.UnlockRAM(ctx, contracts.SecretKindForge, "3333cccc", "unrelated-key"); err != nil {
+		t.Fatal(err)
 	}
 
 	svc := New(Dependencies{
 		StateDir: stateDir,
 		Lease:    leaseStore,
-		Auth:     authMock,
+		Auth:     authMgr,
 		Now:      func() time.Time { return now },
 	})
 
@@ -406,28 +389,50 @@ func TestOperatorService_PoolStatusProfileAuthAndNewLeaseFields(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PoolStatus failed: %v", err)
 	}
-	if len(status.Slots) != 3 {
-		t.Fatalf("expected 3 slots, got %d", len(status.Slots))
+	if len(status.Slots) != 3 || len(status.Projects) != 3 {
+		t.Fatalf("expected 3 slots and 3 projects, got %d / %d", len(status.Slots), len(status.Projects))
 	}
-	if len(status.Projects) != 3 {
-		t.Fatalf("expected 3 projects, got %d", len(status.Projects))
+
+	rawOut, _ := json.Marshal(status)
+	if strings.Contains(string(rawOut), "secrets/app.pem") {
+		t.Fatalf("PoolStatus leaked SecretFile path in JSON: %s", string(rawOut))
 	}
 
 	byKey := make(map[string]contracts.ProjectTelemetryV1, len(status.Projects))
 	for _, p := range status.Projects {
 		byKey[p.ProjectKey] = p
 	}
-	prof := byKey["1111aaaa"]
-	if prof.SecretKey != "hanzhad-agent" || !prof.RAMUnlocked || prof.SigningKey != "hanzhad-sign" || !prof.SigningUnlocked {
-		t.Fatalf("expected profile-backed keys to report unlocked, got %+v", prof)
+	appRAM := byKey["1111aaaa"]
+	if appRAM.AuthMode != contracts.AuthModeApp || appRAM.SecretSource != contracts.SecretSourceRAM || appRAM.SecretKey != "app-ram-key" || !appRAM.RAMUnlocked || appRAM.SigningSource != "" || appRAM.SigningKey != "" || appRAM.SigningUnlocked {
+		t.Fatalf("unexpected app RAM telemetry: %+v", appRAM)
 	}
-	rem := byKey["3333cccc"]
-	if rem.SecretKey != "hanzhad-agent" || !rem.RAMUnlocked || !rem.SigningUnlocked {
-		t.Fatalf("expected ProfileAuthProvider fallback telemetry, got %+v", rem)
+	appFile := byKey["3333cccc"]
+	if appFile.AuthMode != contracts.AuthModeApp || appFile.SecretSource != contracts.SecretSourceFile || appFile.SecretKey != "" || appFile.RAMUnlocked || appFile.SigningUnlocked {
+		t.Fatalf("unexpected app file telemetry: %+v", appFile)
 	}
 	inl := byKey["2222bbbb"]
-	if inl.ParkedSlots != 1 || inl.RAMUnlocked {
+	if inl.ParkedSlots != 1 || inl.AuthMode != "" || inl.RAMUnlocked {
 		t.Fatalf("unexpected inline project telemetry: %+v", inl)
+	}
+
+	// Explicit StatusRequest.Profile via WithProfileAuth overrides stale parked lease profile for matching projectFilter.
+	overrideProf := &contracts.ProjectProfile{
+		Version:       1,
+		Auth:          contracts.AuthModeToken,
+		GitUserName:   "Switched User",
+		GitUserEmail:  "9+switched@users.noreply.github.com",
+		SecretSource:  contracts.SecretSourceRAM,
+		SecretKey:     "new-pat-key",
+		SigningSource: contracts.SigningSourceFile,
+		SigningFile:   "secrets/id_ed25519",
+	}
+	filtered, err := svc.PoolStatus(contracts.WithProfileAuth(ctx, overrideProf, nil), "1111aaaa")
+	if err != nil || len(filtered.Projects) != 1 {
+		t.Fatalf("filtered PoolStatus with profile override failed: %+v err=%v", filtered, err)
+	}
+	fp := filtered.Projects[0]
+	if fp.AuthMode != contracts.AuthModeToken || fp.SecretKey != "new-pat-key" || fp.RAMUnlocked || fp.SigningSource != contracts.SigningSourceFile || fp.SigningKey != "" || fp.SigningUnlocked {
+		t.Fatalf("expected WithProfileAuth override on filtered project, got %+v", fp)
 	}
 }
 

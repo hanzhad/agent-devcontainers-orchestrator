@@ -6,9 +6,9 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -201,6 +201,11 @@ func (m *Manager) ArchiveSlot(ctx context.Context, lease *contracts.LeaseRecord)
 		}
 	}
 
+	var profCopy *contracts.ProjectProfile
+	if lease.Profile != nil {
+		cp := *lease.Profile
+		profCopy = &cp
+	}
 	meta := contracts.RescueMetadata{
 		ArchiveID:    archiveID,
 		SlotID:       lease.SlotID,
@@ -213,6 +218,7 @@ func (m *Manager) ArchiveSlot(ctx context.Context, lease *contracts.LeaseRecord)
 		CreatedAt:    time.Now().UTC(),
 		Repos:        append([]contracts.RepoStatus(nil), repos...),
 		Files:        allFiles,
+		Profile:      profCopy,
 		BundleSHA256: hex.EncodeToString(bundleHasher.Sum(nil)),
 		ArchiveDir:   archiveDir,
 	}
@@ -594,46 +600,36 @@ func (m *Manager) Purge(_ context.Context, req contracts.RescuePurgeRequest) err
 	return nil
 }
 
-// RunSlowClean runs hourly over rescue archives strictly using each project's own credentials.
-// If a project uses RAM pin-vault and IsRAMUnlocked(projectKey) is false, it skips that project
-// without falling back to any global token and without deleting the archive.
+// RunSlowClean verifies rescue archive delivery using each archive's non-secret RAM profile metadata.
+// It skips archives without a profile, file-mode archives, and locked RAM keys without deleting data.
 func (m *Manager) RunSlowClean(ctx context.Context) (int, error) {
 	archives, err := m.List(ctx, "")
 	if err != nil {
 		return 0, err
 	}
+	authV3, _ := m.auth.(contracts.AuthProviderV3)
 
 	cleaned := 0
 	for _, meta := range archives {
 		if ctx.Err() != nil {
 			return cleaned, ctx.Err()
 		}
-		if m.auth == nil {
+		if authV3 == nil || meta.Profile == nil || meta.Profile.SecretSource != contracts.SecretSourceRAM {
 			continue
 		}
-
-		// Check project auth config strictly; never fall back to any global credential.
-		if meta.RepoRoot != "" {
-			cfg, idErr := m.auth.ResolveAuthConfig(ctx, meta.RepoRoot, meta.ProjectKey)
-			if idErr != nil {
+		secretKey := strings.TrimSpace(meta.Profile.SecretKey)
+		if secretKey == "" || !authV3.IsRAMUnlocked(contracts.SecretKindForge, secretKey) {
+			continue
+		}
+		targetRepo := ""
+		if meta.Profile.Auth == contracts.AuthModeApp {
+			targetRepo = m.resolveArchivePrimaryTarget(ctx, &meta)
+			if targetRepo == "" {
 				continue
 			}
-			if cfg.SecretSource == contracts.SecretSourceRAM {
-				secretKey := cfg.SecretKey
-				if secretKey == "" {
-					secretKey = meta.ProjectKey
-				}
-				if !m.auth.IsRAMUnlocked(contracts.SecretKindForge, secretKey) {
-					continue
-				}
-			}
-		} else if !m.auth.IsRAMUnlocked(contracts.SecretKindForge, meta.ProjectKey) {
-			continue
 		}
-
-		token, tokErr := m.auth.MintGitToken(ctx, meta.RepoRoot, meta.ProjectKey)
+		token, _, tokErr := authV3.MintTokenForProfile(ctx, meta.Profile, nil, targetRepo)
 		if tokErr != nil {
-			// Locked RAM or missing project auth: skip without fallback or deletion.
 			continue
 		}
 
@@ -656,6 +652,26 @@ func (m *Manager) RunSlowClean(ctx context.Context) (int, error) {
 		}
 	}
 	return cleaned, nil
+}
+
+func (m *Manager) resolveArchivePrimaryTarget(ctx context.Context, meta *contracts.RescueMetadata) string {
+	for _, repo := range meta.Repos {
+		if repo.Mode == contracts.RepoModeRO {
+			continue
+		}
+		if owner, name, ok := parseGitHubOwnerRepo(repo.RemoteURL); ok {
+			return owner + "/" + name
+		}
+	}
+	if strings.TrimSpace(meta.RepoRoot) != "" {
+		if out, _, err := m.runner(ctx, meta.RepoRoot, []string{"GIT_TERMINAL_PROMPT=0"}, nil,
+			"git", "-c", "safe.directory=*", "-c", "core.hooksPath=/dev/null", "remote", "get-url", "origin"); err == nil {
+			if owner, name, ok := parseGitHubOwnerRepo(strings.TrimSpace(out)); ok {
+				return owner + "/" + name
+			}
+		}
+	}
+	return ""
 }
 
 func (m *Manager) verifyArchiveDelivered(ctx context.Context, meta *contracts.RescueMetadata, token string) (bool, error) {

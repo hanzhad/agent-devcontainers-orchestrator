@@ -23,6 +23,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/config"
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/contracts"
 )
 
@@ -544,12 +545,24 @@ func tryClaimLabelFile(claimPath string, claim labelClaim) (bool, error) {
 
 // Init generates .devcontainer/agent-devcontainer/{.gitignore,devcontainer.json,README.md,AGENTS.md}.
 func (m *Manager) Init(ctx context.Context, req contracts.InitRequest) (*contracts.InitResponse, error) {
+	defer clearEphemeralCredentials(req.Credentials)
 	id, err := m.ResolveIdentity(ctx, req.Project)
 	if err != nil {
 		if contracts.IsCode(err, contracts.ErrProjectNotFound) {
 			norm := strings.ReplaceAll(strings.TrimSpace(req.Project), "\\", "/")
 			if _, _, ok := parseOwnerRepoSlug(norm); ok {
-				id, err = m.EnsureRepo(ctx, req.Project, "")
+				prof, creds := req.Profile, req.Credentials
+				if prof == nil {
+					prof, creds = contracts.ProfileAuthFromContext(ctx)
+				}
+				if prof == nil {
+					return nil, contracts.NewError(contracts.ErrIdentityMissing, fmt.Sprintf("identity profile is required to clone %q for init", norm)).
+						WithHint("Configure .devcontainer/agent-devcontainer/profile.json with 'profile init', or pass an existing local project directory.")
+				}
+				if vErr := contracts.ValidateProjectProfile(prof); vErr != nil {
+					return nil, vErr
+				}
+				id, err = m.EnsureRepo(contracts.WithProfileAuth(ctx, prof, creds), req.Project, "")
 			}
 		}
 		if err != nil {
@@ -894,15 +907,27 @@ func sanitizeSyncRelPath(raw string) (string, error) {
 func isStrippedSyncPath(cleanRel string) bool {
 	parts := strings.Split(cleanRel, "/")
 	for _, seg := range parts {
-		if seg == ".git" {
+		if strings.EqualFold(seg, ".git") {
 			return true
 		}
 	}
-	base := strings.ToLower(parts[len(parts)-1])
-	if base == ".env" || strings.HasSuffix(base, ".env") || strings.HasSuffix(base, ".pem") || strings.HasSuffix(base, ".key") {
+	if len(parts) > 1 && strings.TrimRight(strings.ToLower(parts[0]), ".") == ".devcontainer" &&
+		config.IsForbiddenDevcontainerSecretPath(strings.Join(parts[1:], "/")) {
 		return true
 	}
-	return false
+	base := strings.TrimRight(strings.ToLower(parts[len(parts)-1]), ".")
+	return base == ".env" ||
+		strings.HasSuffix(base, ".env") ||
+		strings.HasPrefix(base, ".env.") ||
+		strings.HasSuffix(base, ".pem") ||
+		strings.HasSuffix(base, ".key") ||
+		strings.HasSuffix(base, ".token") ||
+		strings.HasSuffix(base, ".pat") ||
+		strings.HasSuffix(base, ".secret") ||
+		base == "id_rsa" ||
+		base == "id_ed25519" ||
+		base == "id_ecdsa" ||
+		base == "container_signing"
 }
 
 func validateProjectName(name string) error {
