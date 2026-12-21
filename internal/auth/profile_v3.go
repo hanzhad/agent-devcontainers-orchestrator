@@ -12,8 +12,7 @@ import (
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/contracts"
 )
 
-const verifyCacheTTL = 15 * time.Minute
-const postRestartFileCredsHint = "daemon restarted; park and resume the slot to reload file credentials"
+const verifyCacheTTL, postRestartFileCredsHint = 15 * time.Minute, "daemon restarted; park and resume the slot to reload file credentials"
 
 type (
 	ttlEntry[T any] struct {
@@ -35,7 +34,6 @@ type (
 )
 
 func zeroBytes(buf []byte) { clear(buf[:cap(buf)]) }
-
 func wipeSlotBinding(b *slotCredentialBinding) {
 	if b != nil {
 		zeroBytes(b.forgeSecret)
@@ -46,11 +44,9 @@ func wipeSlotBinding(b *slotCredentialBinding) {
 		}
 	}
 }
-
-func (m *Manager) ValidateProfile(profile *contracts.ProjectProfile) error {
-	return contracts.ValidateProjectProfile(profile)
+func (m *Manager) ValidateProfile(p *contracts.ProjectProfile) error {
+	return contracts.ValidateProjectProfile(p)
 }
-
 func (m *Manager) LockRAM(_ context.Context, secretKey string) error {
 	key := strings.TrimSpace(secretKey)
 	if !isValidSecretKey(key) {
@@ -60,36 +56,52 @@ func (m *Manager) LockRAM(_ context.Context, secretKey string) error {
 	delete(m.ramTokens, key)
 	delete(m.ramSigningKeys, key)
 	m.mu.Unlock()
-	if m.canUseRuntimeDir() {
-		for _, sub := range []string{"ram-tokens", "ram-signing"} {
-			p := filepath.Join(m.runtimeDir, sub, key)
-			if info, err := os.Lstat(p); err == nil && info.Mode().IsRegular() && info.Size() > 0 {
-				_ = os.WriteFile(p, make([]byte, info.Size()), 0o600)
-			}
-			if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
-				return contracts.WrapError(contracts.ErrInternal, "remove RAM secret file during lock", err)
-			}
+	var removeErr error
+	for _, sub := range map[bool][]string{true: {"ram-tokens", "ram-signing"}}[m.canUseRuntimeDir()] {
+		p := filepath.Join(m.runtimeDir, sub, key)
+		if info, err := os.Lstat(p); err == nil && info.Mode().IsRegular() && info.Size() > 0 {
+			_ = os.WriteFile(p, make([]byte, info.Size()), 0o600)
+		}
+		if err := os.Remove(p); err != nil && !os.IsNotExist(err) && removeErr == nil {
+			removeErr = contracts.WrapError(contracts.ErrInternal, "remove RAM secret file during lock", err)
 		}
 	}
-	return nil
+	m.slotMu.Lock()
+	for id, b := range m.slotBindings {
+		if b != nil && ((b.profile.SecretSource == contracts.SecretSourceRAM && b.profile.SecretKey == key) || (b.profile.SigningSource == contracts.SigningSourceRAM && b.profile.SigningKey == key)) {
+			m.slotLocked[id] = b.profile
+			wipeSlotBinding(b)
+			delete(m.slotBindings, id)
+		}
+	}
+	m.slotMu.Unlock()
+	return removeErr
+}
+
+func (m *Manager) lockedSlotErr(id string, signFirst bool) error {
+	lp, errFor := m.slotLocked[id], func(on bool, k contracts.SecretKind, key string) error {
+		if on && !m.IsRAMUnlocked(k, key) {
+			return contracts.NewRAMLockedError(key, k, "")
+		}
+		return nil
+	}
+	fErr, sErr := errFor(lp.SecretSource == contracts.SecretSourceRAM, contracts.SecretKindForge, lp.SecretKey), errFor(lp.SigningSource == contracts.SigningSourceRAM, contracts.SecretKindSigning, lp.SigningKey)
+	return map[bool]error{true: cmp.Or(sErr, fErr), false: cmp.Or(fErr, sErr)}[signFirst]
 }
 
 func (m *Manager) resolveProfileSecrets(p *contracts.ProjectProfile, creds *contracts.EphemeralCredentials, needSigning, checkKeys bool) ([]byte, []byte, error) {
-	if creds == nil {
-		creds = &contracts.EphemeralCredentials{}
-	}
+	creds = cmp.Or(creds, &contracts.EphemeralCredentials{})
 	load := func(kind contracts.SecretKind, src, keyName, fileName, eph string) ([]byte, error) {
 		if src == string(contracts.SecretSourceRAM) {
-			raw, ok := m.loadRAMSecret(kind, keyName)
-			if !ok {
-				return nil, contracts.NewRAMLockedError(keyName, kind, "")
+			if raw, ok := m.loadRAMSecret(kind, keyName); ok {
+				return []byte(strings.TrimSpace(raw)), nil
 			}
-			return []byte(strings.TrimSpace(raw)), nil
+			return nil, contracts.NewRAMLockedError(keyName, kind, "")
 		}
-		if strings.TrimSpace(eph) == "" {
-			return nil, contracts.NewError(contracts.ErrIdentityMissing, fmt.Sprintf("missing ephemeral credential for %q", fileName))
+		if v := strings.TrimSpace(eph); v != "" {
+			return []byte(v), nil
 		}
-		return []byte(strings.TrimSpace(eph)), nil
+		return nil, contracts.NewError(contracts.ErrIdentityMissing, fmt.Sprintf("missing ephemeral credential for %q", fileName))
 	}
 	forge, err := load(contracts.SecretKindForge, string(p.SecretSource), p.SecretKey, p.SecretFile, creds.ForgeSecret)
 	var sign []byte
@@ -107,54 +119,54 @@ func (m *Manager) resolveProfileSecrets(p *contracts.ProjectProfile, creds *cont
 		msg := RedactSecrets(err.Error(), string(forge), string(sign))
 		zeroBytes(forge)
 		zeroBytes(sign)
-		if _, ok := contracts.AsEngineError(err); ok {
-			return nil, nil, err
+		if _, ok := contracts.AsEngineError(err); !ok {
+			err = contracts.NewError(contracts.ErrInvalidArgument, "invalid credential private key: "+msg)
 		}
-		return nil, nil, contracts.NewError(contracts.ErrInvalidArgument, "invalid credential private key: "+msg)
+		return nil, nil, err
 	}
 	return forge, sign, nil
 }
 
-func (m *Manager) bindSlot(slotID, primaryRepo string, p *contracts.ProjectProfile, creds *contracts.EphemeralCredentials, strict bool) (*slotCredentialBinding, error) {
+func (m *Manager) bindSlot(slotID, primaryRepo string, p *contracts.ProjectProfile, creds *contracts.EphemeralCredentials, strict bool) error {
 	id := strings.TrimSpace(slotID)
 	if id == "" {
-		return nil, contracts.NewError(contracts.ErrInvalidArgument, "slotID is required")
+		return contracts.NewError(contracts.ErrInvalidArgument, "slotID is required")
 	}
 	if err := contracts.ValidateProjectProfile(p); err != nil {
-		return nil, err
+		return err
 	}
-	normPrimary := ""
-	if o, r, _, err := parseGitHubOwnerRepo(primaryRepo); err == nil {
-		normPrimary = o + "/" + r
-	} else if strict && strings.TrimSpace(primaryRepo) != "" {
-		return nil, err
+	o, r, _, rErr := parseGitHubOwnerRepo(primaryRepo)
+	if rErr != nil && strict && strings.TrimSpace(primaryRepo) != "" {
+		return rErr
 	}
+	normPrimary := map[bool]string{true: o + "/" + r}[rErr == nil]
 	forge, sign, err := m.resolveProfileSecrets(p, creds, strict, strict || p.Auth == contracts.AuthModeApp)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	b := &slotCredentialBinding{profile: *p, primaryRepo: normPrimary, forgeSecret: forge, signingKey: sign, mintedTokens: make(map[string]*ttlEntry[[]byte])}
 	m.slotMu.Lock()
 	defer m.slotMu.Unlock()
 	if !strict && m.slotBindings[id] != nil {
 		wipeSlotBinding(b)
-		return m.slotBindings[id], nil
+		return nil
 	}
 	wipeSlotBinding(m.slotBindings[id])
 	m.slotBindings[id] = b
-	return b, nil
+	delete(m.slotLocked, id)
+	return nil
 }
 
-func (m *Manager) BindSlotCredentials(_ context.Context, slotID, primaryRepo string, profile *contracts.ProjectProfile, creds *contracts.EphemeralCredentials) error {
-	_, err := m.bindSlot(slotID, primaryRepo, profile, creds, true)
-	return err
+func (m *Manager) BindSlotCredentials(_ context.Context, slotID, primaryRepo string, p *contracts.ProjectProfile, c *contracts.EphemeralCredentials) error {
+	return m.bindSlot(slotID, primaryRepo, p, c, true)
 }
 
 func (m *Manager) ClearSlotCredentials(slotID string) {
-	m.slotMu.Lock()
 	id := strings.TrimSpace(slotID)
+	m.slotMu.Lock()
 	wipeSlotBinding(m.slotBindings[id])
 	delete(m.slotBindings, id)
+	delete(m.slotLocked, id)
 	m.slotMu.Unlock()
 }
 
@@ -164,6 +176,7 @@ func (m *Manager) ClearAllSlotCredentials() {
 		wipeSlotBinding(b)
 		delete(m.slotBindings, id)
 	}
+	clear(m.slotLocked)
 	m.slotMu.Unlock()
 }
 
@@ -173,20 +186,22 @@ func (m *Manager) MintSlotGitToken(ctx context.Context, slotID, targetRepo strin
 		return "", time.Time{}, contracts.NewError(contracts.ErrInvalidArgument, "slotID is required")
 	}
 	m.slotMu.RLock()
-	b := m.slotBindings[id]
-	if b == nil {
+	if m.slotBindings[id] == nil {
+		lErr := m.lockedSlotErr(id, false)
 		m.slotMu.RUnlock()
 		if activeProfile == nil || activeProfile.SecretSource != contracts.SecretSourceRAM {
-			return "", time.Time{}, contracts.NewError(contracts.ErrIdentityMissing, fmt.Sprintf("no active RAM credentials bound for slot %q", id)).WithHint(postRestartFileCredsHint)
+			return "", time.Time{}, cmp.Or(lErr, error(contracts.NewError(contracts.ErrIdentityMissing, fmt.Sprintf("no active RAM credentials bound for slot %q", id)).WithHint(postRestartFileCredsHint)))
 		}
-		if _, err = m.bindSlot(id, targetRepo, activeProfile, nil, false); err != nil {
+		if err = m.bindSlot(id, targetRepo, activeProfile, nil, false); err != nil {
 			return "", time.Time{}, err
 		}
 		m.slotMu.RLock()
-		if b = m.slotBindings[id]; b == nil {
-			m.slotMu.RUnlock()
-			return "", time.Time{}, contracts.NewError(contracts.ErrIdentityMissing, fmt.Sprintf("slot %q credentials were cleared during token mint", id))
-		}
+	}
+	b := m.slotBindings[id]
+	if b == nil {
+		err = cmp.Or(m.lockedSlotErr(id, false), error(contracts.NewError(contracts.ErrIdentityMissing, fmt.Sprintf("slot %q credentials were cleared during token mint", id))))
+		m.slotMu.RUnlock()
+		return "", time.Time{}, err
 	}
 	if b.profile.Auth == contracts.AuthModeToken {
 		tok = string(b.forgeSecret)
@@ -195,11 +210,7 @@ func (m *Manager) MintSlotGitToken(ctx context.Context, slotID, targetRepo strin
 	}
 	effRepo := cmp.Or(strings.TrimSpace(targetRepo), b.primaryRepo)
 	_, _, lower, err := parseGitHubOwnerRepo(effRepo)
-	if err != nil {
-		m.slotMu.RUnlock()
-		return "", time.Time{}, err
-	}
-	if e := b.mintedTokens[lower]; e != nil && len(e.val) > 0 && m.now().UTC().Add(5*time.Minute).Before(e.exp) {
+	if e := b.mintedTokens[lower]; err == nil && e != nil && len(e.val) > 0 && m.now().UTC().Add(5*time.Minute).Before(e.exp) {
 		tok, exp = string(e.val), e.exp
 		m.slotMu.RUnlock()
 		return tok, exp, nil
@@ -207,6 +218,9 @@ func (m *Manager) MintSlotGitToken(ctx context.Context, slotID, targetRepo strin
 	appID, forgeCopy := b.profile.AppID, append([]byte(nil), b.forgeSecret...)
 	m.slotMu.RUnlock()
 	defer zeroBytes(forgeCopy)
+	if err != nil {
+		return "", time.Time{}, err
+	}
 	tokBytes, exp, err := m.exchangeAppRepoToken(ctx, appID, "", "", forgeCopy, effRepo, true, true, map[int64]bool{})
 	if err != nil {
 		return "", time.Time{}, err
@@ -246,7 +260,7 @@ func (m *Manager) ProvisionSlotSigningKey(ctx context.Context, slotID, container
 	case id == "":
 		err = contracts.NewError(contracts.ErrInvalidArgument, "slotID is required")
 	case b == nil:
-		err = contracts.NewError(contracts.ErrIdentityMissing, fmt.Sprintf("no active RAM credentials bound for slot %q", id)).WithHint("Bind slot credentials before provisioning a container signing key.")
+		err = cmp.Or(m.lockedSlotErr(id, true), error(contracts.NewError(contracts.ErrIdentityMissing, fmt.Sprintf("no active RAM credentials bound for slot %q", id)).WithHint("Bind slot credentials before provisioning a container signing key.")))
 	case b.profile.Auth != contracts.AuthModeToken:
 		err = contracts.NewError(contracts.ErrInvalidArgument, fmt.Sprintf("SSH signing key provisioning is not allowed when auth is %q", b.profile.Auth))
 	case len(b.signingKey) == 0 && b.profile.SigningSource != contracts.SigningSourceRAM:

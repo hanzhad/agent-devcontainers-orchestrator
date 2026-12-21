@@ -79,6 +79,7 @@ type Manager struct {
 	now             func() time.Time
 	slotMu, cacheMu sync.RWMutex
 	slotBindings    map[string]*slotCredentialBinding
+	slotLocked      map[string]contracts.ProjectProfile
 	verifiedCache   map[string]ttlEntry[contracts.VerifiedIdentity]
 	installCache    map[string]ttlEntry[int64]
 }
@@ -131,6 +132,7 @@ func New(cfg Config) *Manager {
 		ramSigningKeys: make(map[string]string),
 		now:            cfg.Now,
 		slotBindings:   make(map[string]*slotCredentialBinding),
+		slotLocked:     make(map[string]contracts.ProjectProfile),
 		verifiedCache:  make(map[string]ttlEntry[contracts.VerifiedIdentity]),
 		installCache:   make(map[string]ttlEntry[int64]),
 	}

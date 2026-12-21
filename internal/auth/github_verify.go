@@ -23,9 +23,8 @@ var githubRepoTargetRe = regexp.MustCompile(`(?i)^(?:ado::)?(?:(?:https?|ssh)://
 func errMismatch(msg, hint string) error {
 	return contracts.NewError(contracts.ErrIdentityMismatch, msg).WithHint(hint)
 }
-
-func (m *Manager) VerifyProfile(ctx context.Context, profile *contracts.ProjectProfile, creds *contracts.EphemeralCredentials, targetRepos []string, bypassCache bool) (*contracts.VerifiedIdentity, error) {
-	return m.verifyWithSecrets(ctx, profile, creds, targetRepos, bypassCache, false)
+func (m *Manager) VerifyProfile(ctx context.Context, p *contracts.ProjectProfile, c *contracts.EphemeralCredentials, r []string, b bool) (*contracts.VerifiedIdentity, error) {
+	return m.verifyWithSecrets(ctx, p, c, r, b, false)
 }
 
 func (m *Manager) InitProfile(ctx context.Context, req contracts.ProfileInitRequest) (*contracts.ProfileInitResponse, error) {
@@ -47,8 +46,6 @@ func (m *Manager) verifyWithSecrets(ctx context.Context, p *contracts.ProjectPro
 	cp := *p
 	if discover {
 		cp.GitUserName, cp.GitUserEmail = cmp.Or(p.GitUserName, "auto-discover"), cmp.Or(p.GitUserEmail, "1+auto-discover@users.noreply.github.com")
-	} else {
-		p = &cp
 	}
 	if err := contracts.ValidateProjectProfile(&cp); err != nil {
 		return nil, err
@@ -76,15 +73,15 @@ func (m *Manager) verifyWithSecrets(ctx context.Context, p *contracts.ProjectPro
 	e, ok := m.verifiedCache[computeVerifyCacheKey(p, forge, sign, repos)]
 	m.cacheMu.RUnlock()
 	if !bypassCache && ok && m.now().UTC().Before(e.exp) {
-		out := e.val
-		return &out, nil
+		return &e.val, nil
 	}
-	var v *contracts.VerifiedIdentity
+	verifyFn := func() (*contracts.VerifiedIdentity, error) {
+		return m.verifyTokenProfile(ctx, p, forge, sign, discover)
+	}
 	if p.Auth == contracts.AuthModeApp {
-		v, err = m.verifyAppProfile(ctx, p, forge, repos, discover)
-	} else {
-		v, err = m.verifyTokenProfile(ctx, p, forge, sign, discover)
+		verifyFn = func() (*contracts.VerifiedIdentity, error) { return m.verifyAppProfile(ctx, p, forge, repos, discover) }
 	}
+	v, err := verifyFn()
 	if err != nil {
 		return nil, err
 	}
@@ -103,7 +100,7 @@ func (m *Manager) verifyAppProfile(ctx context.Context, p *contracts.ProjectProf
 	if err != nil {
 		return nil, contracts.WrapError(contracts.ErrAuthFailed, "sign GitHub App JWT", err)
 	}
-	var res ghJSON
+	var res, bot ghJSON
 	if _, err := m.ghCall(ctx, http.MethodGet, m.githubAPIBase+"/app", jwtTok, "", &res, "GitHub rejected App JWT on GET /app", "Verify app_id and the GitHub App private key match the registered GitHub App.", string(forge), jwtTok); err != nil {
 		return nil, err
 	}
@@ -121,21 +118,20 @@ func (m *Manager) verifyAppProfile(ctx context.Context, p *contracts.ProjectProf
 		zeroBytes(tokBytes)
 	}
 	botLogin := slug + "[bot]"
-	res = ghJSON{}
-	if _, err := m.ghCall(ctx, http.MethodGet, m.githubAPIBase+"/users/"+url.PathEscape(botLogin), userBearer, "", &res, fmt.Sprintf("GitHub bot lookup for %q failed", botLogin), fmt.Sprintf("Verify GitHub App %q exists and bot account %q is active.", slug, botLogin), jwtTok, userBearer); err != nil {
+	if _, err := m.ghCall(ctx, http.MethodGet, m.githubAPIBase+"/users/"+url.PathEscape(botLogin), userBearer, "", &bot, fmt.Sprintf("GitHub bot lookup for %q failed", botLogin), fmt.Sprintf("Verify GitHub App %q exists and bot account %q is active.", slug, botLogin), jwtTok, userBearer); err != nil {
 		return nil, err
 	}
-	if res.ID <= 0 {
+	if bot.ID <= 0 {
 		return nil, contracts.NewError(contracts.ErrAuthFailed, fmt.Sprintf("invalid GitHub bot user payload for %q", botLogin))
 	}
-	expName, expEmail := botLogin, fmt.Sprintf("%d+%s@users.noreply.github.com", res.ID, botLogin)
+	expName, expEmail := botLogin, fmt.Sprintf("%d+%s@users.noreply.github.com", bot.ID, botLogin)
 	if discover {
 		p.GitUserName, p.GitUserEmail = cmp.Or(p.GitUserName, expName), cmp.Or(p.GitUserEmail, expEmail)
 	}
 	if p.GitUserName != expName || p.GitUserEmail != expEmail {
 		return nil, errMismatch(fmt.Sprintf("profile Git identity (%q <%s>) does not match GitHub App %q", p.GitUserName, p.GitUserEmail, botLogin), fmt.Sprintf("Update .devcontainer/agent-devcontainer/profile.json: expected git_user_name=%q and git_user_email=%q.", expName, expEmail))
 	}
-	return &contracts.VerifiedIdentity{Login: botLogin, DatabaseID: res.ID, GitName: expName, GitEmail: expEmail}, nil
+	return &contracts.VerifiedIdentity{Login: botLogin, DatabaseID: bot.ID, GitName: expName, GitEmail: expEmail}, nil
 }
 
 func sshPubPrefix(raw string) string {
@@ -161,7 +157,7 @@ func (m *Manager) verifyTokenProfile(ctx context.Context, p *contracts.ProjectPr
 	}
 	allowed := map[string]bool{strings.ToLower(noreply): true, strings.ToLower(pubEm): pubEm != ""}
 	targetEmail := strings.ToLower(strings.TrimSpace(p.GitUserEmail))
-	var list []ghJSON
+	var list, keys []ghJSON
 	if !allowed[targetEmail] {
 		_, _ = m.ghCall(ctx, http.MethodGet, m.githubAPIBase+"/user/emails", pat, "", &list, "", "", pat)
 		for _, e := range list {
@@ -172,12 +168,11 @@ func (m *Manager) verifyTokenProfile(ctx context.Context, p *contracts.ProjectPr
 	if !allowed[targetEmail] {
 		return nil, errMismatch(fmt.Sprintf("git_user_email %q is not a verified email for GitHub account @%s", p.GitUserEmail, login), fmt.Sprintf("Update .devcontainer/agent-devcontainer/profile.json: expected git_user_email=%q (or a verified email on @%s).", noreply, login))
 	}
-	list = nil
 	keyHint := fmt.Sprintf("Register public signing key '%s' under GitHub Settings -> SSH and GPG keys.", normPub)
-	if _, err := m.ghCall(ctx, http.MethodGet, m.githubAPIBase+"/users/"+url.PathEscape(login)+"/ssh_signing_keys?per_page=100", pat, "", &list, "GitHub SSH signing key lookup failed", keyHint, pat); err != nil {
+	if _, err := m.ghCall(ctx, http.MethodGet, m.githubAPIBase+"/users/"+url.PathEscape(login)+"/ssh_signing_keys?per_page=100", pat, "", &keys, "GitHub SSH signing key lookup failed", keyHint, pat); err != nil {
 		return nil, err
 	}
-	for _, entry := range list {
+	for _, entry := range keys {
 		if sshPubPrefix(entry.Key) == normPub {
 			return &contracts.VerifiedIdentity{Login: login, DatabaseID: u.ID, GitName: p.GitUserName, GitEmail: p.GitUserEmail}, nil
 		}
@@ -191,11 +186,9 @@ func (m *Manager) exchangeAppRepoToken(ctx context.Context, appID, appSlug, jwtT
 		return nil, time.Time{}, err
 	}
 	if jwtTok == "" {
-		rsaKey, kErr := parseRSAPrivateKey(forge)
-		if kErr != nil {
+		if rsaKey, kErr := parseRSAPrivateKey(forge); kErr != nil {
 			return nil, time.Time{}, contracts.NewError(contracts.ErrInvalidArgument, "invalid GitHub App RSA private key: "+RedactSecrets(kErr.Error(), string(forge)))
-		}
-		if jwtTok, err = signRS256JWT(appID, rsaKey, m.now().UTC()); err != nil {
+		} else if jwtTok, err = signRS256JWT(appID, rsaKey, m.now().UTC()); err != nil {
 			return nil, time.Time{}, contracts.WrapError(contracts.ErrAuthFailed, "sign GitHub App JWT", err)
 		}
 	}
@@ -208,10 +201,9 @@ func (m *Manager) exchangeAppRepoToken(ctx context.Context, appID, appSlug, jwtT
 		var res ghJSON
 		if !useCache || attempt > 0 || !cached || !m.now().UTC().Before(e.exp) {
 			cached = false
-			if _, err = m.ghCall(ctx, http.MethodGet, fmt.Sprintf("%s/repos/%s/%s/installation", m.githubAPIBase, url.PathEscape(owner), url.PathEscape(repo)), jwtTok, "", &res, fmt.Sprintf("GitHub App %q is not installed on repository %s/%s", label, owner, repo), fmt.Sprintf("Install GitHub App %q on %s/%s in GitHub App settings.", label, owner, repo), jwtTok); err != nil || res.ID <= 0 {
-				if err != nil {
-					return nil, time.Time{}, err
-				}
+			if _, err = m.ghCall(ctx, http.MethodGet, fmt.Sprintf("%s/repos/%s/%s/installation", m.githubAPIBase, url.PathEscape(owner), url.PathEscape(repo)), jwtTok, "", &res, fmt.Sprintf("GitHub App %q is not installed on repository %s/%s", label, owner, repo), fmt.Sprintf("Install GitHub App %q on %s/%s in GitHub App settings.", label, owner, repo), jwtTok); err != nil {
+				return nil, time.Time{}, err
+			} else if res.ID <= 0 {
 				return nil, time.Time{}, contracts.NewError(contracts.ErrAuthFailed, fmt.Sprintf("invalid installation response for %s/%s", owner, repo))
 			}
 			instID = res.ID
@@ -222,11 +214,7 @@ func (m *Manager) exchangeAppRepoToken(ctx context.Context, appID, appSlug, jwtT
 		if minted[instID] {
 			return nil, time.Time{}, nil
 		}
-		reqBody := ""
-		if scopeRepo {
-			reqBody = fmt.Sprintf(`{"repositories":[%q]}`, repo)
-		}
-		res = ghJSON{}
+		reqBody, res := map[bool]string{true: fmt.Sprintf(`{"repositories":[%q]}`, repo)}[scopeRepo], ghJSON{}
 		if _, err = m.ghCall(ctx, http.MethodPost, fmt.Sprintf("%s/app/installations/%d/access_tokens", m.githubAPIBase, instID), jwtTok, reqBody, &res, fmt.Sprintf("GitHub installation %d token mint failed", instID), "Verify the GitHub App installation is active and has repository permissions.", jwtTok); err != nil {
 			if cached && contracts.IsCode(err, contracts.ErrIdentityMismatch) {
 				continue
@@ -237,11 +225,11 @@ func (m *Manager) exchangeAppRepoToken(ctx context.Context, appID, appSlug, jwtT
 			return nil, time.Time{}, contracts.NewError(contracts.ErrAuthFailed, "GitHub installation token response missing token")
 		}
 		minted[instID] = true
-		exp := m.now().UTC().Add(1 * time.Hour)
-		if t, pErr := time.Parse(time.RFC3339Nano, strings.TrimSpace(res.ExpiresAt)); pErr == nil {
-			exp = t.UTC()
+		exp, _ := time.Parse(time.RFC3339Nano, strings.TrimSpace(res.ExpiresAt))
+		if exp.IsZero() {
+			exp = m.now().UTC().Add(1 * time.Hour)
 		}
-		return []byte(strings.TrimSpace(res.Token)), exp, nil
+		return []byte(strings.TrimSpace(res.Token)), exp.UTC(), nil
 	}
 	return nil, time.Time{}, err
 }
@@ -251,13 +239,10 @@ func (m *Manager) ghCall(ctx context.Context, method, reqURL, bearer, reqBody st
 	if err != nil {
 		return 0, contracts.NewError(contracts.ErrAuthFailed, RedactSecrets(err.Error(), redact...))
 	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
-	if bearer != "" {
-		req.Header.Set("Authorization", "Bearer "+bearer)
-	}
-	if reqBody != "" {
-		req.Header.Set("Content-Type", "application/json")
+	for k, v := range map[string]string{"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", "Authorization": map[bool]string{true: "Bearer " + bearer}[bearer != ""], "Content-Type": map[bool]string{true: "application/json"}[reqBody != ""]} {
+		if v != "" {
+			req.Header.Set(k, v)
+		}
 	}
 	resp, err := m.httpClient.Do(req)
 	if err != nil {
@@ -287,7 +272,6 @@ func computeVerifyCacheKey(p *contracts.ProjectProfile, forge, sign []byte, repo
 	fSum, sSum := sha256.Sum256(forge), sha256.Sum256(sign)
 	return fmt.Sprintf("%x", sha256.Sum256(fmt.Appendf(nil, "%s\x00%s\x00%s\x00%s", canon, fSum[:], sSum[:], strings.ToLower(strings.Join(repos, ",")))))
 }
-
 func parseGitHubOwnerRepo(raw string) (string, string, string, error) {
 	m := githubRepoTargetRe.FindStringSubmatch(strings.TrimSpace(raw))
 	if len(m) != 3 || strings.EqualFold(m[1], "github.com") || m[1] == "." || m[1] == ".." || m[2] == "." || m[2] == ".." {
