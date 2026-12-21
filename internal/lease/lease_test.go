@@ -2291,7 +2291,18 @@ func TestAcquireRemoteUserFallbackTokenMintAndGatewayGitPolicy(t *testing.T) {
 
 func runLeaseGit(t *testing.T, dir string, args ...string) string {
 	t.Helper()
-	cmd := exec.Command("git", args...)
+	fullArgs := args
+	for i := 0; i < len(args); i++ {
+		if (args[i] == "-c" || args[i] == "-C") && i+1 < len(args) {
+			i++
+		} else if args[i] == "commit" {
+			fullArgs = append([]string{"-c", "commit.gpgsign=false"}, args...)
+			break
+		} else if !strings.HasPrefix(args[i], "-") {
+			break
+		}
+	}
+	cmd := exec.Command("git", fullArgs...)
 	cmd.Dir = dir
 	out, err := cmd.CombinedOutput()
 	if err != nil {

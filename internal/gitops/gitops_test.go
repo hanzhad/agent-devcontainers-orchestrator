@@ -77,8 +77,15 @@ func (s *slotSim) dockerExec(ctx context.Context, _ string, env []string, stdin 
 func runHostGit(t *testing.T, dir string, args ...string) string {
 	t.Helper()
 	fullArgs := args
-	if len(args) != 0 && args[0] == "commit" {
-		fullArgs = append([]string{"-c", "commit.gpgsign=false"}, args...)
+	for i := 0; i < len(args); i++ {
+		if (args[i] == "-c" || args[i] == "-C") && i+1 < len(args) {
+			i++
+		} else if args[i] == "commit" {
+			fullArgs = append([]string{"-c", "commit.gpgsign=false"}, args...)
+			break
+		} else if !strings.HasPrefix(args[i], "-") {
+			break
+		}
 	}
 	cmd := exec.Command("git", fullArgs...)
 	cmd.Dir = dir
@@ -988,8 +995,9 @@ func TestCheckUnpushedAuthorDriftMatrix(t *testing.T) {
 	}
 	slotLocal := filepath.Join(simLocal.root, "pure-local")
 	_ = os.WriteFile(filepath.Join(slotLocal, "next.txt"), []byte("next\n"), 0o644)
+	runHostGit(t, slotLocal, "config", "--local", "user.signingkey", "/nonexistent/container_signing")
 	runHostGit(t, slotLocal, "add", "next.txt")
-	runHostGit(t, slotLocal, "-c", "user.name=OldLocal", "-c", "user.email=old-local@example.com", "commit", "-m", "local unpushed")
+	runHostGit(t, slotLocal, "-c", "commit.gpgsign=false", "commit", "--author=OldLocal <old-local@example.com>", "-m", "local unpushed")
 	if err := any(mgrLocal).(driftChecker).CheckUnpushedAuthorDrift(ctx, "slot-local-drift", localRepos, "different@example.com"); !contracts.IsCode(err, contracts.ErrIdentityDrift) {
 		t.Fatalf("expected ERR_IDENTITY_DRIFT on post-root local commit, got %v", err)
 	}
