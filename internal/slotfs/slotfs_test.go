@@ -618,7 +618,7 @@ func hasMountAndRoot(args []string, wantMount, wantRoot string) bool {
 func TestManagerExecute_MainMountTranslationBindVolumeRetryAndOwnerRepo(t *testing.T) {
 	ctx := context.Background()
 	workDir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(workDir, "README.md"), []byte("# Pin Vault\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(workDir, "README.md"), []byte("# Demo App\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -634,8 +634,8 @@ func TestManagerExecute_MainMountTranslationBindVolumeRetryAndOwnerRepo(t *testi
 		ProjectResolver: &stubProjectResolver{
 			id: &contracts.ProjectIdentity{
 				ProjectKey:    "abcd1234",
-				ProjectLabel:  "pin-vault",
-				CanonicalRoot: "/projects/pin-vault",
+				ProjectLabel:  "demo-app",
+				CanonicalRoot: "/projects/demo-app",
 			},
 		},
 	})
@@ -644,13 +644,13 @@ func TestManagerExecute_MainMountTranslationBindVolumeRetryAndOwnerRepo(t *testi
 	resp, err := mgr.Execute(ctx, contracts.SlotFSRequest{
 		Op:      contracts.FSOpRead,
 		SlotID:  "@main",
-		Project: "hanzhad/pin-vault",
+		Project: "acme/demo-app",
 		Path:    "README.md",
 	})
-	if err != nil || resp.Content != "# Pin Vault\n" {
+	if err != nil || resp.Content != "# Demo App\n" {
 		t.Fatalf("fallback @main read failed: resp=%+v err=%v", resp, err)
 	}
-	if !hasMountAndRoot(runner.runArgs[0], "/projects/pin-vault:/workspaces:ro", "/workspaces") {
+	if !hasMountAndRoot(runner.runArgs[0], "/projects/demo-app:/workspaces:ro", "/workspaces") {
 		t.Fatalf("expected fallback mount and root, got args: %v", runner.runArgs[0])
 	}
 	if runner.inspectCalls == 0 {
@@ -664,17 +664,17 @@ func TestManagerExecute_MainMountTranslationBindVolumeRetryAndOwnerRepo(t *testi
 	resp, err = mgr.Execute(ctx, contracts.SlotFSRequest{
 		Op:      contracts.FSOpRead,
 		SlotID:  "@main",
-		Project: "hanzhad/pin-vault",
+		Project: "acme/demo-app",
 		Path:    "README.md",
 	})
-	if err != nil || resp.Content != "# Pin Vault\n" {
+	if err != nil || resp.Content != "# Demo App\n" {
 		t.Fatalf("bind-translated @main read failed: resp=%+v err=%v", resp, err)
 	}
 	if runner.inspectCalls <= prevInspects {
 		t.Fatal("expected failed inspect NOT to be cached; second call should retry inspect")
 	}
-	if !hasMountAndRoot(runner.runArgs[1], "/host/Projects/pin-vault:/workspaces:ro", "/workspaces") {
-		t.Fatalf("expected bind-translated mount /host/Projects/pin-vault:/workspaces:ro, got args: %v", runner.runArgs[1])
+	if !hasMountAndRoot(runner.runArgs[1], "/host/Projects/demo-app:/workspaces:ro", "/workspaces") {
+		t.Fatalf("expected bind-translated mount /host/Projects/demo-app:/workspaces:ro, got args: %v", runner.runArgs[1])
 	}
 	if runner.lastInput.Root != "/workspaces" {
 		t.Fatalf("expected helperInput.Root=/workspaces, got %q", runner.lastInput.Root)
@@ -685,7 +685,7 @@ func TestManagerExecute_MainMountTranslationBindVolumeRetryAndOwnerRepo(t *testi
 	_, err = mgr.Execute(ctx, contracts.SlotFSRequest{
 		Op:      contracts.FSOpRead,
 		SlotID:  "@main",
-		Project: "hanzhad/pin-vault",
+		Project: "acme/demo-app",
 		Path:    "README.md",
 	})
 	if err != nil {
@@ -707,36 +707,36 @@ func TestManagerExecute_MainMountTranslationBindVolumeRetryAndOwnerRepo(t *testi
 		ProjectResolver: &stubProjectResolver{
 			id: &contracts.ProjectIdentity{
 				ProjectKey:    "abcd1234",
-				ProjectLabel:  "pin-vault",
-				CanonicalRoot: "/projects/pin-vault",
+				ProjectLabel:  "demo-app",
+				CanonicalRoot: "/projects/demo-app",
 			},
 		},
 	})
 	_, err = volMgr.Execute(ctx, contracts.SlotFSRequest{
 		Op:      contracts.FSOpRead,
 		SlotID:  "@main",
-		Project: "hanzhad/pin-vault",
+		Project: "acme/demo-app",
 		Path:    "README.md",
 	})
 	if err != nil {
 		t.Fatalf("volume @main read failed: %v", err)
 	}
-	if !hasMountAndRoot(volRunner.runArgs[0], "ado-projects:/workspaces:ro", "/workspaces/pin-vault") {
-		t.Fatalf("expected volume mount and /workspaces/pin-vault --root, got args: %v", volRunner.runArgs[0])
+	if !hasMountAndRoot(volRunner.runArgs[0], "ado-projects:/workspaces:ro", "/workspaces/demo-app") {
+		t.Fatalf("expected volume mount and /workspaces/demo-app --root, got args: %v", volRunner.runArgs[0])
 	}
-	if volRunner.lastInput.Root != "/workspaces/pin-vault" {
-		t.Fatalf("expected helperInput.Root=/workspaces/pin-vault, got %q", volRunner.lastInput.Root)
+	if volRunner.lastInput.Root != "/workspaces/demo-app" {
+		t.Fatalf("expected helperInput.Root=/workspaces/demo-app, got %q", volRunner.lastInput.Root)
 	}
 
 	// 3. Real project.Manager owner/repo slug resolution + bind mount translation.
 	projectsRoot := t.TempDir()
 	stateDir := t.TempDir()
-	repoDir := filepath.Join(projectsRoot, "pin-vault")
+	repoDir := filepath.Join(projectsRoot, "demo-app")
 	if err := os.MkdirAll(repoDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	runGit(t, repoDir, "init", "-b", "main")
-	runGit(t, repoDir, "remote", "add", "origin", "https://github.com/hanzhad/pin-vault.git")
+	runGit(t, repoDir, "remote", "add", "origin", "https://github.com/acme/demo-app.git")
 	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("# Slug Demo\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -763,14 +763,14 @@ func TestManagerExecute_MainMountTranslationBindVolumeRetryAndOwnerRepo(t *testi
 	slugResp, err := slugMgr.Execute(ctx, contracts.SlotFSRequest{
 		Op:      contracts.FSOpRead,
 		SlotID:  "@main",
-		Project: "hanzhad/pin-vault",
+		Project: "acme/demo-app",
 		Path:    "README.md",
 	})
 	if err != nil || slugResp.Content != "# Slug Demo\n" {
 		t.Fatalf("owner/repo @main read failed: resp=%+v err=%v", slugResp, err)
 	}
-	if !hasMountAndRoot(slugRunner.runArgs[0], "/host/Projects/pin-vault:/workspaces:ro", "/workspaces") {
-		t.Fatalf("expected /host/Projects/pin-vault:/workspaces:ro for owner/repo, got args: %v", slugRunner.runArgs[0])
+	if !hasMountAndRoot(slugRunner.runArgs[0], "/host/Projects/demo-app:/workspaces:ro", "/workspaces") {
+		t.Fatalf("expected /host/Projects/demo-app:/workspaces:ro for owner/repo, got args: %v", slugRunner.runArgs[0])
 	}
 }
 
@@ -899,11 +899,21 @@ func TestManagerExecute_MainUsesEnsureRepoAndMapsRAMLocked(t *testing.T) {
 		Runner:          runner,
 	})
 
+	mainProf := &contracts.ProjectProfile{
+		Version:      contracts.ProfileJSONVersion,
+		Auth:         contracts.AuthModeApp,
+		AppID:        "123456",
+		GitUserName:  "demo[bot]",
+		GitUserEmail: "1+demo[bot]@users.noreply.github.com",
+		SecretSource: contracts.SecretSourceRAM,
+		SecretKey:    "acme-key",
+	}
 	resp, err := mgr.Execute(ctx, contracts.SlotFSRequest{
 		Op:      contracts.FSOpRead,
 		SlotID:  "@main",
 		Project: "acme/app",
 		Path:    "HELLO.md",
+		Profile: mainProf,
 	})
 	if err != nil {
 		t.Fatalf("@main read with ProjectCloner failed: %v", err)
@@ -923,6 +933,7 @@ func TestManagerExecute_MainUsesEnsureRepoAndMapsRAMLocked(t *testing.T) {
 		SlotID:  "@main",
 		Project: "acme/app",
 		Path:    "HELLO.md",
+		Profile: mainProf,
 	})
 	if !contracts.IsCode(err, contracts.ErrRAMLocked) {
 		t.Fatalf("expected ERR_RAM_LOCKED, got %v", err)
@@ -1292,4 +1303,139 @@ func TestRunOpOnRoot_GrepSingleFile(t *testing.T) {
 			t.Fatalf("expected ERR_INVALID_ARGUMENT for missing file, got %v", err)
 		}
 	})
+}
+
+type spyProjectCloner struct {
+	resolveID    *contracts.ProjectIdentity
+	resolveErr   error
+	ensureID     *contracts.ProjectIdentity
+	ensureErr    error
+	resolveCalls int
+	ensureCalls  int
+	lastProfile  *contracts.ProjectProfile
+	lastCreds    string
+}
+
+func (s *spyProjectCloner) ResolveIdentity(_ context.Context, _ string) (*contracts.ProjectIdentity, error) {
+	s.resolveCalls++
+	if s.resolveErr != nil {
+		return nil, s.resolveErr
+	}
+	return s.resolveID, nil
+}
+
+func (s *spyProjectCloner) Init(context.Context, contracts.InitRequest) (*contracts.InitResponse, error) {
+	return nil, nil
+}
+func (s *spyProjectCloner) Create(context.Context, contracts.ProjectCreateRequest) (*contracts.ProjectCreateResponse, error) {
+	return nil, nil
+}
+func (s *spyProjectCloner) Sync(context.Context, contracts.ProjectSyncRequest) (*contracts.ProjectSyncResponse, error) {
+	return nil, nil
+}
+func (s *spyProjectCloner) SetRemote(context.Context, contracts.SetRemoteRequest) (*contracts.SetRemoteResponse, error) {
+	return nil, nil
+}
+func (s *spyProjectCloner) Clone(context.Context, contracts.ProjectCloneRequest) (*contracts.ProjectCloneResponse, error) {
+	return nil, nil
+}
+func (s *spyProjectCloner) EnsureRepo(ctx context.Context, _ string, _ string) (*contracts.ProjectIdentity, error) {
+	s.ensureCalls++
+	prof, creds := contracts.ProfileAuthFromContext(ctx)
+	s.lastProfile = prof
+	if creds != nil {
+		s.lastCreds = creds.ForgeSecret
+	}
+	if s.ensureErr != nil {
+		return nil, s.ensureErr
+	}
+	return s.ensureID, nil
+}
+
+func TestSlotFS_MainRequiresProfileOnUnclonedAndStripsCredentialsFromHelper(t *testing.T) {
+	ctx := context.Background()
+	workDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(workDir, "README.md"), []byte("# Main Auth v3\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	spy := &spyProjectCloner{
+		resolveErr: contracts.NewError(contracts.ErrProjectNotFound, "not cloned yet"),
+		ensureID: &contracts.ProjectIdentity{
+			ProjectKey:    "1234abcd",
+			ProjectLabel:  "demo-app",
+			CanonicalRoot: workDir,
+		},
+	}
+	runner := &inspectAwareRunner{
+		workDir:    workDir,
+		inspectOut: `[]`,
+	}
+	mgr := New(Config{
+		EngineImage:     "devcontainer-orchestrator:test",
+		DockerBin:       "docker",
+		ProjectResolver: spy,
+		Runner:          runner,
+	})
+
+	// 1. Uncloned @main without Profile fails fast with ERR_IDENTITY_MISSING before calling EnsureRepo.
+	_, err := mgr.Execute(ctx, contracts.SlotFSRequest{
+		Op:      contracts.FSOpRead,
+		SlotID:  "@main",
+		Project: "acme/demo-app",
+		Path:    "README.md",
+	})
+	if !contracts.IsCode(err, contracts.ErrIdentityMissing) {
+		t.Fatalf("expected ERR_IDENTITY_MISSING for uncloned @main without profile, got %v", err)
+	}
+	if spy.ensureCalls != 0 {
+		t.Fatalf("expected EnsureRepo NOT to be called when Profile is nil on uncloned @main, got %d calls", spy.ensureCalls)
+	}
+
+	// 2. Invalid Profile on @main fails fast with ERR_INVALID_ARGUMENT before EnsureRepo.
+	_, err = mgr.Execute(ctx, contracts.SlotFSRequest{
+		Op:      contracts.FSOpRead,
+		SlotID:  "@main",
+		Project: "acme/demo-app",
+		Path:    "README.md",
+		Profile: &contracts.ProjectProfile{Version: 99, Auth: contracts.AuthModeApp},
+	})
+	if !contracts.IsCode(err, contracts.ErrInvalidArgument) {
+		t.Fatalf("expected ERR_INVALID_ARGUMENT for malformed @main profile, got %v", err)
+	}
+	if spy.ensureCalls != 0 {
+		t.Fatalf("expected EnsureRepo NOT called on invalid profile, got %d calls", spy.ensureCalls)
+	}
+
+	// 3. Valid Profile + EphemeralCredentials forwards WithProfileAuth to EnsureRepo and strips Credentials from helper stdin.
+	validProf := &contracts.ProjectProfile{
+		Version:      1,
+		Auth:         contracts.AuthModeApp,
+		AppID:        "123456",
+		GitUserName:  "demo-bot[bot]",
+		GitUserEmail: "99+demo-bot[bot]@users.noreply.github.com",
+		SecretSource: contracts.SecretSourceFile,
+		SecretFile:   "secrets/app.pem",
+	}
+	creds := &contracts.EphemeralCredentials{ForgeSecret: "ephemeral-pem-material"}
+	resp, err := mgr.Execute(ctx, contracts.SlotFSRequest{
+		Op:          contracts.FSOpRead,
+		SlotID:      "@main",
+		Project:     "acme/demo-app",
+		Path:        "README.md",
+		Profile:     validProf,
+		Credentials: creds,
+	})
+	if err != nil || resp.Content != "# Main Auth v3\n" {
+		t.Fatalf("expected @main read with profile to succeed, got resp=%+v err=%v", resp, err)
+	}
+	if spy.ensureCalls != 1 || spy.lastProfile == nil || spy.lastProfile.AppID != "123456" || spy.lastCreds != "ephemeral-pem-material" {
+		t.Fatalf("expected WithProfileAuth forwarded to EnsureRepo, got calls=%d prof=%+v creds=%q", spy.ensureCalls, spy.lastProfile, spy.lastCreds)
+	}
+	if runner.lastInput.Req.Credentials != nil {
+		t.Fatalf("expected helperInput.Req.Credentials stripped before slotfs-helper stdin, got %+v", runner.lastInput.Req.Credentials)
+	}
+	if creds.ForgeSecret != "" {
+		t.Fatalf("expected caller Credentials zero-cleared after Execute, got %q", creds.ForgeSecret)
+	}
 }

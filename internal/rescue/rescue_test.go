@@ -4,6 +4,13 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -337,9 +344,9 @@ func TestRestoreArchiveRejectsMaliciousTarEntries(t *testing.T) {
 }
 
 type fakeGitOpsDelivered struct {
-	calls    int
-	lastTok  string
-	deliver  bool
+	calls   int
+	lastTok string
+	deliver bool
 }
 
 func (f *fakeGitOpsDelivered) SetupSlotRepos(context.Context, string, string, []contracts.AdditionalRepoSpec, string) ([]contracts.RepoStatus, error) {
@@ -375,19 +382,13 @@ func TestRunSlowCleanSkipsLockedRAMWithoutFallbackOrDelete(t *testing.T) {
 	runGit(t, projRoot, "push", "-u", "origin", "main")
 	headSHA := runGit(t, projRoot, "rev-parse", "HEAD")
 
-	agentDir := filepath.Join(projRoot, ".devcontainer", "agent-devcontainer")
-	_ = os.MkdirAll(agentDir, 0o755)
-	envPath := filepath.Join(agentDir, "agent.env")
-	_ = os.WriteFile(envPath, []byte("GIT_USER_NAME=Alice\nGIT_USER_EMAIL=alice@example.com\nFORGE_AUTH=token\nFORGE_SECRET_SOURCE=ram\n"), 0o600)
-	_ = os.Chmod(envPath, 0o600)
-
 	authMgr := auth.New(auth.Config{StateDir: stateDir, RuntimeDir: t.TempDir()})
 	fakeGit := &fakeGitOpsDelivered{deliver: true}
 
 	archiveID := "20261215T010000-slot1-1111"
 	archiveDir := filepath.Join(stateDir, "rescue", archiveID)
 	_ = os.MkdirAll(archiveDir, 0o700)
-	metaJSON := `{"archive_id":"` + archiveID + `","slot_id":"slot1","project_key":"proj1111","project_label":"app","repo_root":` + `"` + projRoot + `"` + `,"main_repo_name":"app","created_at":"` + time.Now().UTC().Format(time.RFC3339) + `","repos":[{"name":"app","path":"/workspaces/app","mode":"rw","branch":"main","head_sha":"` + headSHA + `","has_remote":true,"remote_url":` + `"` + bareDir + `"` + `}]}`
+	metaJSON := `{"archive_id":"` + archiveID + `","slot_id":"slot1","project_key":"proj1111","project_label":"app","repo_root":` + `"` + filepath.ToSlash(projRoot) + `"` + `,"main_repo_name":"app","created_at":"` + time.Now().UTC().Format(time.RFC3339) + `","profile":{"version":1,"auth":"token","git_user_name":"Alice","git_user_email":"1+alice@users.noreply.github.com","secret_source":"ram","secret_key":"proj1111","signing_source":"ram","signing_key":"proj1111"},"repos":[{"name":"app","path":"/workspaces/app","mode":"rw","branch":"main","head_sha":"` + headSHA + `","has_remote":true,"remote_url":` + `"` + filepath.ToSlash(bareDir) + `"` + `}]}`
 	_ = os.WriteFile(filepath.Join(archiveDir, "meta.json"), []byte(metaJSON), 0o600)
 
 	var seenDockerCalls int
@@ -492,7 +493,6 @@ func TestRescueSkipsGatewayContainerWithoutNegatedLabelFilter(t *testing.T) {
 		}
 	}
 }
-
 
 func TestRescuePassesSafeDirectory(t *testing.T) {
 	ctx := context.Background()
@@ -600,11 +600,6 @@ func TestRescuePassesSafeDirectory(t *testing.T) {
 	runGit(t, projRoot, "push", "-u", "origin", "main")
 	headSHA := runGit(t, projRoot, "rev-parse", "HEAD")
 
-	_ = os.MkdirAll(filepath.Join(projRoot, ".devcontainer", "agent-devcontainer"), 0o755)
-	envPath := filepath.Join(projRoot, ".devcontainer", "agent-devcontainer", "agent.env")
-	_ = os.WriteFile(envPath, []byte("GIT_USER_NAME=Alice\nGIT_USER_EMAIL=alice@example.com\nFORGE_AUTH=token\nFORGE_SECRET_SOURCE=ram\n"), 0o600)
-	_ = os.Chmod(envPath, 0o600)
-
 	stateDir2 := t.TempDir()
 	authMgr := auth.New(auth.Config{StateDir: stateDir2, RuntimeDir: t.TempDir()})
 	if err := authMgr.UnlockRAM(ctx, contracts.SecretKindForge, "proj2222", "ghp_tokSafeDir1234"); err != nil {
@@ -613,7 +608,7 @@ func TestRescuePassesSafeDirectory(t *testing.T) {
 	archID := "20261215T020000-slot2-2222"
 	archDir := filepath.Join(stateDir2, "rescue", archID)
 	_ = os.MkdirAll(archDir, 0o700)
-	metaJSON := `{"archive_id":"` + archID + `","slot_id":"slot2","project_key":"proj2222","project_label":"app","repo_root":` + `"` + filepath.ToSlash(projRoot) + `"` + `,"main_repo_name":"app","created_at":"` + time.Now().UTC().Format(time.RFC3339) + `","repos":[{"name":"app","path":"/workspaces/app","mode":"rw","branch":"main","head_sha":"` + headSHA + `","has_remote":true,"remote_url":""}]}`
+	metaJSON := `{"archive_id":"` + archID + `","slot_id":"slot2","project_key":"proj2222","project_label":"app","repo_root":` + `"` + filepath.ToSlash(projRoot) + `"` + `,"main_repo_name":"app","created_at":"` + time.Now().UTC().Format(time.RFC3339) + `","profile":{"version":1,"auth":"token","git_user_name":"Alice","git_user_email":"1+alice@users.noreply.github.com","secret_source":"ram","secret_key":"proj2222","signing_source":"ram","signing_key":"proj2222"},"repos":[{"name":"app","path":"/workspaces/app","mode":"rw","branch":"main","head_sha":"` + headSHA + `","has_remote":true,"remote_url":""}]}`
 	_ = os.WriteFile(filepath.Join(archDir, "meta.json"), []byte(metaJSON), 0o600)
 
 	var gitCalls [][]string
@@ -697,5 +692,192 @@ func TestRescueFallbackDockerRunUsesShellEntrypoint(t *testing.T) {
 	}
 	if imgIdx+2 >= len(args) || args[imgIdx+1] != "-c" {
 		t.Fatalf("expected -c <script> immediately after engine image %q, got %v", engineImg, args)
+	}
+}
+
+func TestArchiveSlotPersistsProfileAndRunSlowCleanFileVsAppRAM(t *testing.T) {
+	ctx := context.Background()
+	stateDir := t.TempDir()
+
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rsaPEM := string(pem.EncodeToMemory(&pem.Block{
+		Type:  "RSA PRIVATE KEY",
+		Bytes: x509.MarshalPKCS1PrivateKey(rsaKey),
+	}))
+
+	const headSHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	mergedAt := "2026-12-21T12:00:00Z"
+	var apiHits int
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		apiHits++
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/demo-app/installation":
+			if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer eyJ") {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_, _ = w.Write([]byte(`{"id":9001}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/app/installations/9001/access_tokens":
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"token":"ghs_appSlowCleanTok123456","expires_at":"2099-01-01T00:00:00Z"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/demo-app/pulls":
+			if r.Header.Get("Authorization") != "Bearer ghs_appSlowCleanTok123456" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_, _ = w.Write([]byte(`[{"merged_at":"` + mergedAt + `","head":{"sha":"` + headSHA + `"}}]`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(ghSrv.Close)
+
+	authMgr := auth.New(auth.Config{
+		StateDir:         stateDir,
+		GitHubAPIBaseURL: ghSrv.URL,
+	})
+	var gitRuns int
+	mgr := rescue.New(rescue.Config{
+		StateDir:      stateDir,
+		Auth:          authMgr,
+		GitHubAPIBase: ghSrv.URL,
+		Runner: func(_ context.Context, _ string, _ []string, _ []byte, name string, args ...string) (string, string, error) {
+			if name == "docker" {
+				if len(args) > 0 && args[0] == "ps" {
+					return "ctr-1\t\n", "", nil
+				}
+				return "", "", nil
+			}
+			if name == "git" {
+				gitRuns++
+				if len(args) > 0 && args[len(args)-1] == "--prune" {
+					return "", "simulated fetch miss -> check merged PR API", os.ErrNotExist
+				}
+			}
+			return "", "", nil
+		},
+	})
+
+	// 1. ArchiveSlot persists non-secret LeaseRecord.Profile in RescueMetadata and meta.json.
+	appRAMProf := &contracts.ProjectProfile{
+		Version:      1,
+		Auth:         contracts.AuthModeApp,
+		AppID:        "123456",
+		GitUserName:  "demo-app[bot]",
+		GitUserEmail: "42+demo-app[bot]@users.noreply.github.com",
+		SecretSource: contracts.SecretSourceRAM,
+		SecretKey:    "app-ram-key",
+	}
+	appArchive, err := mgr.ArchiveSlot(ctx, &contracts.LeaseRecord{
+		SlotID:       "slot-app",
+		ProjectKey:   "aaaa1111",
+		ProjectLabel: "demo-app",
+		MainRepoName: "demo-app",
+		Profile:      appRAMProf,
+		Repos: []contracts.RepoStatus{{
+			Name:      "demo-app",
+			Path:      "/workspaces/demo-app",
+			Mode:      contracts.RepoModeRW,
+			Branch:    "feat/v3",
+			HeadSHA:   headSHA,
+			HasRemote: true,
+			RemoteURL: "https://github.com/acme/demo-app.git",
+		}},
+	})
+	if err != nil {
+		t.Fatalf("ArchiveSlot(app) failed: %v", err)
+	}
+	if appArchive.Profile == nil || appArchive.Profile.AppID != "123456" || appArchive.Profile.SecretKey != "app-ram-key" {
+		t.Fatalf("expected ArchiveSlot to persist Profile, got %+v", appArchive.Profile)
+	}
+	rawMeta, err := os.ReadFile(filepath.Join(appArchive.ArchiveDir, "meta.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var diskMeta contracts.RescueMetadata
+	if err := json.Unmarshal(rawMeta, &diskMeta); err != nil || diskMeta.Profile == nil || diskMeta.Profile.AppID != "123456" {
+		t.Fatalf("expected persisted meta.json to carry Profile, got %+v err=%v", diskMeta.Profile, err)
+	}
+
+	// Also seed a file-mode archive and a nil-profile archive; neither may ever be touched or deleted by RunSlowClean.
+	fileArchive, err := mgr.ArchiveSlot(ctx, &contracts.LeaseRecord{
+		SlotID:       "slot-file",
+		ProjectKey:   "bbbb2222",
+		ProjectLabel: "file-app",
+		MainRepoName: "file-app",
+		Profile: &contracts.ProjectProfile{
+			Version:      1,
+			Auth:         contracts.AuthModeApp,
+			AppID:        "654321",
+			GitUserName:  "file-app[bot]",
+			GitUserEmail: "43+file-app[bot]@users.noreply.github.com",
+			SecretSource: contracts.SecretSourceFile,
+			SecretFile:   "secrets/app.pem",
+		},
+		Repos: []contracts.RepoStatus{{
+			Name:      "file-app",
+			Path:      "/workspaces/file-app",
+			Mode:      contracts.RepoModeRW,
+			Branch:    "feat/file",
+			HeadSHA:   headSHA,
+			HasRemote: true,
+			RemoteURL: "https://github.com/acme/demo-app.git",
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nilArchive, err := mgr.ArchiveSlot(ctx, &contracts.LeaseRecord{
+		SlotID:       "slot-nil",
+		ProjectKey:   "cccc3333",
+		ProjectLabel: "nil-app",
+		MainRepoName: "nil-app",
+		Repos: []contracts.RepoStatus{{
+			Name:      "nil-app",
+			Path:      "/workspaces/nil-app",
+			Mode:      contracts.RepoModeRW,
+			Branch:    "feat/nil",
+			HeadSHA:   headSHA,
+			HasRemote: true,
+			RemoteURL: "https://github.com/acme/demo-app.git",
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. While app-ram-key is locked (even if unrelated keys are unlocked), all 3 archives are skipped with 0 API/git calls.
+	if err := authMgr.UnlockRAM(ctx, contracts.SecretKindForge, "bbbb2222", "unrelated"); err != nil {
+		t.Fatal(err)
+	}
+	if err := authMgr.UnlockRAM(ctx, contracts.SecretKindForge, "cccc3333", "unrelated"); err != nil {
+		t.Fatal(err)
+	}
+	gitRuns = 0
+	apiHits = 0
+	cleaned, err := mgr.RunSlowClean(ctx)
+	if err != nil || cleaned != 0 || apiHits != 0 || gitRuns != 0 {
+		t.Fatalf("expected 0 cleaned/hits when locked/file/nil, got cleaned=%d err=%v apiHits=%d gitRuns=%d", cleaned, err, apiHits, gitRuns)
+	}
+
+	// 3. Unlock app-ram-key -> appArchive mints installation token via MintTokenForProfile and is cleaned; file & nil remain untouched.
+	if err := authMgr.UnlockRAM(ctx, contracts.SecretKindForge, "app-ram-key", rsaPEM); err != nil {
+		t.Fatal(err)
+	}
+	cleaned, err = mgr.RunSlowClean(ctx)
+	if err != nil || cleaned != 1 {
+		t.Fatalf("expected 1 cleaned after unlocking app-ram-key, got cleaned=%d err=%v", cleaned, err)
+	}
+	if _, err := os.Stat(appArchive.ArchiveDir); !os.IsNotExist(err) {
+		t.Fatalf("expected appArchive deleted after verified delivery, err=%v", err)
+	}
+	for _, kept := range []string{fileArchive.ArchiveDir, nilArchive.ArchiveDir} {
+		if _, err := os.Stat(kept); err != nil {
+			t.Fatalf("expected non-RAM archive %s preserved on disk, got %v", kept, err)
+		}
 	}
 }

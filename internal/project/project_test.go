@@ -279,6 +279,109 @@ func TestProjectSyncStripsSecretsAndRejectsTraversal(t *testing.T) {
 		t.Fatalf("expected ERR_PATH_ESCAPE, got %v", err)
 	}
 }
+
+func TestProjectSync_ScopedProfileAndSecretStripping(t *testing.T) {
+	mgr := NewManager(t.TempDir(), t.TempDir())
+	files := map[string]string{
+		"src/profile.json":                                   `{"app":"kept"}`,
+		"pkg/id_generator.go":                                "package pkg\n",
+		"pkg/container_runner.go":                            "package pkg\n",
+		"pkg/container_signing.go":                           "package pkg\n",
+		"pkg/id_rsa_helper.go":                               "package pkg\n",
+		"secrets/public_fixture.txt":                         "fixture\n",
+		".devcontainer/devcontainer.json":                    `{"image":"alpine:3.20"}`,
+		".devcontainer/agent-devcontainer/devcontainer.json": `{"image":"alpine:3.20"}`,
+		".devcontainer/profile.json":                         `{"version":1}`,
+		".devcontainer/agent-devcontainer/profile.json":      `{"version":1}`,
+		".devcontainer/agent-devcontainer/secrets/app.pem":   "SECRET_PEM",
+		".devcontainer/agent-devcontainer/secrets/raw.txt":   "SECRET_RAW",
+		".devcontainer/certs/server.pem":                     "DEV_PEM",
+		".devcontainer/.env":                                 "DEV_ENV=1\n",
+		".devcontainer/keys/id_rsa":                          "DEV_RSA",
+		".DEVCONTAINER/agent-devcontainer/secrets/upper.txt": "SECRET_UPPER",
+		".env.local":             "LOCAL_ENV=1\n",
+		"config/api.token":       "tok",
+		"config/user.pat":        "pat",
+		"config/db.secret":       "sec",
+		"keys/id_ed25519":        "priv",
+		"keys/id_ed25519.pub":    "pub",
+		"keys/id_rsa":            "rsa",
+		"keys/id_ecdsa":          "ecdsa",
+		"keys/container_signing": "cs",
+		"nested/.git/HEAD":       "ref: refs/heads/main\n",
+	}
+
+	var archBuf bytes.Buffer
+	gw := gzip.NewWriter(&archBuf)
+	tw := tar.NewWriter(gw)
+	for name, body := range map[string]string{
+		"cmd/profile.json": `{"cli":"kept"}`,
+		".devcontainer/agent-devcontainer/profile.json": `{"version":1}`,
+		".devcontainer/secrets/arch.txt":                "SECRET_ARCH",
+		"keys/arch.token":                               "ARCH_TOK",
+	} {
+		if err := tw.WriteHeader(&tar.Header{Name: name, Mode: 0o644, Size: int64(len(body))}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write([]byte(body)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = tw.Close()
+	_ = gw.Close()
+
+	resp, err := mgr.Sync(context.Background(), contracts.ProjectSyncRequest{
+		Name:          "scoped-sync",
+		Files:         files,
+		ArchiveBase64: base64.StdEncoding.EncodeToString(archBuf.Bytes()),
+	})
+	if err != nil {
+		t.Fatalf("Sync failed: %v", err)
+	}
+
+	for _, kept := range []string{
+		"src/profile.json",
+		"cmd/profile.json",
+		"pkg/id_generator.go",
+		"pkg/container_runner.go",
+		"pkg/container_signing.go",
+		"pkg/id_rsa_helper.go",
+		"keys/id_ed25519.pub",
+		"secrets/public_fixture.txt",
+		".devcontainer/devcontainer.json",
+		".devcontainer/agent-devcontainer/devcontainer.json",
+	} {
+		if _, err := os.Stat(filepath.Join(resp.RepoRoot, filepath.FromSlash(kept))); err != nil {
+			t.Fatalf("expected non-secret path %q to be preserved: %v", kept, err)
+		}
+	}
+
+	if got, err := os.ReadFile(filepath.Join(resp.RepoRoot, ".devcontainer", "agent-devcontainer", "profile.json")); !os.IsNotExist(err) {
+		t.Fatalf("expected .devcontainer/agent-devcontainer/profile.json stripped, got %q err=%v", string(got), err)
+	}
+	for _, blocked := range []string{
+		".devcontainer/profile.json",
+		".devcontainer/agent-devcontainer/secrets/app.pem",
+		".devcontainer/agent-devcontainer/secrets/raw.txt",
+		".devcontainer/secrets/arch.txt",
+		".devcontainer/certs/server.pem",
+		".devcontainer/.env",
+		".devcontainer/keys/id_rsa",
+		".env.local",
+		"config/api.token",
+		"config/user.pat",
+		"config/db.secret",
+		"keys/id_ed25519",
+		"keys/id_rsa",
+		"keys/id_ecdsa",
+		"keys/container_signing",
+		"keys/arch.token",
+	} {
+		if _, err := os.Stat(filepath.Join(resp.RepoRoot, filepath.FromSlash(blocked))); !os.IsNotExist(err) {
+			t.Fatalf("expected secret path %q stripped from repo root, err=%v", blocked, err)
+		}
+	}
+}
 func TestResolveIdentityOwnerRepoAndClientPaths(t *testing.T) {
 	projectsRoot := t.TempDir()
 	stateDir := t.TempDir()
@@ -740,6 +843,24 @@ func TestNormalizeCloneSpecValidationAndNormalization(t *testing.T) {
 	}
 }
 
+func validTestTokenProfile(secretSource contracts.SecretSource, keyOrFile string) *contracts.ProjectProfile {
+	p := &contracts.ProjectProfile{
+		Version:       1,
+		Auth:          contracts.AuthModeToken,
+		GitUserName:   "Demo Agent",
+		GitUserEmail:  "101+demo-agent@users.noreply.github.com",
+		SecretSource:  secretSource,
+		SigningSource: contracts.SigningSourceRAM,
+		SigningKey:    "demo-sign",
+	}
+	if secretSource == contracts.SecretSourceRAM {
+		p.SecretKey = keyOrFile
+	} else {
+		p.SecretFile = keyOrFile
+	}
+	return p
+}
+
 func TestCloneAndEnsureRepoHTTPAuthRAMLockedAndNoTokenPersistence(t *testing.T) {
 	ctx := context.Background()
 	remoteRoot := t.TempDir()
@@ -754,16 +875,69 @@ func TestCloneAndEnsureRepoHTTPAuthRAMLockedAndNoTokenPersistence(t *testing.T) 
 	mgr := NewManager(projectsRoot, stateDir)
 	mgr.cloneBaseURL = srv.URL
 
-	// 1. Locked RAM key fails fast with ERR_RAM_LOCKED and zero HTTP probes.
-	locked := true
-	mgr.SetTokenResolver(func(_ context.Context, _ string) (string, string, bool, error) {
-		if locked {
-			return "", "orgA-agent", true, nil
+	// 0. Nil profile on Clone, uncloned EnsureRepo, and uncloned Init fails fast with ERR_IDENTITY_MISSING before HTTP/git.
+	for _, tc := range []struct {
+		name string
+		run  func() error
+	}{
+		{"clone_nil_profile", func() error {
+			_, err := mgr.Clone(ctx, contracts.ProjectCloneRequest{Repo: "orgA/private-app"})
+			return err
+		}},
+		{"ensure_uncloned_nil_profile", func() error {
+			_, err := mgr.EnsureRepo(ctx, "orgA/private-app", "")
+			return err
+		}},
+		{"init_uncloned_nil_profile", func() error {
+			_, err := mgr.Init(ctx, contracts.InitRequest{Project: "orgA/private-app"})
+			return err
+		}},
+	} {
+		if err := tc.run(); !contracts.IsCode(err, contracts.ErrIdentityMissing) {
+			t.Fatalf("%s: expected ERR_IDENTITY_MISSING, got %v", tc.name, err)
 		}
-		return secretTok, "orgA-agent", false, nil
+		if hits.Load() != 0 {
+			t.Fatalf("%s: expected 0 HTTP hits on ERR_IDENTITY_MISSING fail-fast, got %d", tc.name, hits.Load())
+		}
+		if fileExists(filepath.Join(projectsRoot, "orgA", "private-app")) {
+			t.Fatalf("%s: expected no mirror directory created on fail-fast", tc.name)
+		}
+	}
+
+	// Invalid profile schema fails fast with ERR_INVALID_ARGUMENT before HTTP/git.
+	badProf := &contracts.ProjectProfile{Version: 2, Auth: contracts.AuthModeToken}
+	if _, err := mgr.Clone(ctx, contracts.ProjectCloneRequest{Repo: "orgA/private-app", Profile: badProf}); !contracts.IsCode(err, contracts.ErrInvalidArgument) {
+		t.Fatalf("expected ERR_INVALID_ARGUMENT on invalid profile, got %v", err)
+	}
+	if _, err := mgr.Init(ctx, contracts.InitRequest{Project: "orgA/private-app", Profile: badProf}); !contracts.IsCode(err, contracts.ErrInvalidArgument) {
+		t.Fatalf("expected ERR_INVALID_ARGUMENT on invalid Init profile, got %v", err)
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("expected 0 HTTP hits on invalid profile fail-fast, got %d", hits.Load())
+	}
+
+	locked := true
+	mgr.SetTokenResolver(func(rCtx context.Context, _ string) (string, string, bool, error) {
+		prof, creds := contracts.ProfileAuthFromContext(rCtx)
+		if prof == nil {
+			return "", "", false, nil
+		}
+		if prof.SecretSource == contracts.SecretSourceFile {
+			if creds == nil || strings.TrimSpace(creds.ForgeSecret) == "" {
+				return "", "", false, contracts.NewError(contracts.ErrIdentityMissing, "missing file credential")
+			}
+			return strings.TrimSpace(creds.ForgeSecret), "", false, nil
+		}
+		if locked {
+			return "", prof.SecretKey, true, nil
+		}
+		return secretTok, prof.SecretKey, false, nil
 	})
 
-	_, err := mgr.Clone(ctx, contracts.ProjectCloneRequest{Repo: "orgA/private-app"})
+	ramProf := validTestTokenProfile(contracts.SecretSourceRAM, "orgA-agent")
+
+	// 1. Locked RAM key fails fast with ERR_RAM_LOCKED and zero HTTP probes.
+	_, err := mgr.Clone(ctx, contracts.ProjectCloneRequest{Repo: "orgA/private-app", Profile: ramProf})
 	if !contracts.IsCode(err, contracts.ErrRAMLocked) {
 		t.Fatalf("expected ERR_RAM_LOCKED when RAM locked, got %v", err)
 	}
@@ -775,9 +949,9 @@ func TestCloneAndEnsureRepoHTTPAuthRAMLockedAndNoTokenPersistence(t *testing.T) 
 		t.Fatalf("expected 0 HTTP hits on locked fail-fast, got %d", hits.Load())
 	}
 
-	// 2. Unlocked RAM token clones into PROJECTS_ROOT/orgA/private-app via GIT_CONFIG_COUNT.
+	// 2. Unlocked RAM profile clones into PROJECTS_ROOT/orgA/private-app via GIT_CONFIG_COUNT.
 	locked = false
-	resp, err := mgr.Clone(ctx, contracts.ProjectCloneRequest{Repo: "orgA/private-app"})
+	resp, err := mgr.Clone(ctx, contracts.ProjectCloneRequest{Repo: "orgA/private-app", Profile: ramProf})
 	if err != nil {
 		t.Fatalf("Clone failed: %v", err)
 	}
@@ -814,7 +988,7 @@ func TestCloneAndEnsureRepoHTTPAuthRAMLockedAndNoTokenPersistence(t *testing.T) 
 		t.Fatalf("cloned HEAD = %s, want %s", gotSHA, initialSHA)
 	}
 
-	// 3. Upstream commit -> second Clone fetches and updates mirror with Cloned=false.
+	// 3. Upstream commit -> second Clone with file-mode EphemeralCredentials updates mirror and zeroes Credentials.
 	if err := os.WriteFile(filepath.Join(seedWork, "next.txt"), []byte("v2\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -823,22 +997,38 @@ func TestCloneAndEnsureRepoHTTPAuthRAMLockedAndNoTokenPersistence(t *testing.T) 
 	runTestGit(t, seedWork, "push", "origin", "main")
 	secondSHA := runTestGit(t, seedWork, "rev-parse", "HEAD")
 
-	resp2, err := mgr.Clone(ctx, contracts.ProjectCloneRequest{Repo: "orgA/private-app"})
+	fileProf := validTestTokenProfile(contracts.SecretSourceFile, "secrets/forge.pat")
+	ephCreds := &contracts.EphemeralCredentials{ForgeSecret: secretTok}
+	resp2, err := mgr.Clone(ctx, contracts.ProjectCloneRequest{
+		Repo:        "orgA/private-app",
+		Profile:     fileProf,
+		Credentials: ephCreds,
+	})
 	if err != nil {
 		t.Fatalf("second Clone failed: %v", err)
 	}
 	if resp2.Cloned {
 		t.Fatal("expected Cloned=false on existing matching mirror")
 	}
+	if ephCreds.ForgeSecret != "" {
+		t.Fatalf("expected EphemeralCredentials zero-cleared after Clone, got %q", ephCreds.ForgeSecret)
+	}
 	if gotSHA := runTestGit(t, resp2.RepoRoot, "rev-parse", "HEAD"); gotSHA != secondSHA {
 		t.Fatalf("updated HEAD = %s, want %s", gotSHA, secondSHA)
 	}
 
+	// Existing mirror Clone without profile still rejects with ERR_IDENTITY_MISSING.
+	if _, err := mgr.Clone(ctx, contracts.ProjectCloneRequest{Repo: "orgA/private-app"}); !contracts.IsCode(err, contracts.ErrIdentityMissing) {
+		t.Fatalf("expected ERR_IDENTITY_MISSING on strict refresh Clone without profile, got %v", err)
+	}
+
 	// 4. Token redaction on clone error (wrong token triggers 404 from test server).
-	mgr.SetTokenResolver(func(_ context.Context, _ string) (string, string, bool, error) {
-		return "ghp_wrongSecretValue999", "", false, nil
+	wrongCreds := &contracts.EphemeralCredentials{ForgeSecret: "ghp_wrongSecretValue999"}
+	_, err = mgr.Clone(ctx, contracts.ProjectCloneRequest{
+		Repo:        "orgA/missing-repo",
+		Profile:     fileProf,
+		Credentials: wrongCreds,
 	})
-	_, err = mgr.Clone(ctx, contracts.ProjectCloneRequest{Repo: "orgA/missing-repo"})
 	if err == nil {
 		t.Fatal("expected error cloning missing-repo")
 	}
@@ -848,13 +1038,21 @@ func TestCloneAndEnsureRepoHTTPAuthRAMLockedAndNoTokenPersistence(t *testing.T) 
 }
 
 func TestCloneConcurrencyPerRepoLock(t *testing.T) {
-	ctx := context.Background()
+	const tok = "ghp_concurrentToken12345"
+	prof := validTestTokenProfile(contracts.SecretSourceRAM, "team-key")
+	ctx := contracts.WithProfileAuth(context.Background(), prof, nil)
 	remoteRoot := t.TempDir()
 	createBareRepoWithSeed(t, remoteRoot, "team", "concurrent-app")
-	srv, _ := startTestGitHTTPServer(t, remoteRoot, "")
+	srv, _ := startTestGitHTTPServer(t, remoteRoot, tok)
 
 	mgr := NewManager(t.TempDir(), t.TempDir())
 	mgr.cloneBaseURL = srv.URL
+	mgr.SetTokenResolver(func(rCtx context.Context, _ string) (string, string, bool, error) {
+		if p, _ := contracts.ProfileAuthFromContext(rCtx); p != nil {
+			return tok, p.SecretKey, false, nil
+		}
+		return "", "", false, nil
+	})
 
 	const workers = 6
 	var wg sync.WaitGroup
@@ -866,7 +1064,7 @@ func TestCloneConcurrencyPerRepoLock(t *testing.T) {
 		go func(idx int) {
 			defer wg.Done()
 			if idx%2 == 0 {
-				res, err := mgr.Clone(ctx, contracts.ProjectCloneRequest{Repo: "team/concurrent-app"})
+				res, err := mgr.Clone(ctx, contracts.ProjectCloneRequest{Repo: "team/concurrent-app", Profile: prof})
 				if err != nil {
 					errs <- err
 					return
@@ -893,7 +1091,9 @@ func TestCloneConcurrencyPerRepoLock(t *testing.T) {
 }
 
 func TestEnsureRepoEmptyRemoteOriginFirstDirtyCheckoutOfflineAndInit(t *testing.T) {
-	ctx := context.Background()
+	const tok = "ghp_ensureRepoToken77777"
+	prof := validTestTokenProfile(contracts.SecretSourceRAM, "orgA-key")
+	authCtx := contracts.WithProfileAuth(context.Background(), prof, nil)
 	remoteRoot := t.TempDir()
 
 	// Empty / unborn bare repo.
@@ -906,7 +1106,7 @@ func TestEnsureRepoEmptyRemoteOriginFirstDirtyCheckoutOfflineAndInit(t *testing.
 
 	// Populated bare repo for orgA/app.
 	_, seedA := createBareRepoWithSeed(t, remoteRoot, "orgA", "app")
-	srv, _ := startTestGitHTTPServer(t, remoteRoot, "")
+	srv, _ := startTestGitHTTPServer(t, remoteRoot, tok)
 
 	projectsRoot := t.TempDir()
 	stateDir := t.TempDir()
@@ -914,19 +1114,30 @@ func TestEnsureRepoEmptyRemoteOriginFirstDirtyCheckoutOfflineAndInit(t *testing.
 	mgr := NewManager(projectsRoot, stateDir)
 	mgr.cloneBaseURL = srv.URL
 	mgr.warnWriter = &warnBuf
+	mgr.SetTokenResolver(func(rCtx context.Context, _ string) (string, string, bool, error) {
+		if p, _ := contracts.ProfileAuthFromContext(rCtx); p != nil {
+			if p.SecretSource == contracts.SecretSourceFile {
+				_, c := contracts.ProfileAuthFromContext(rCtx)
+				if c != nil && c.ForgeSecret != "" {
+					return c.ForgeSecret, "", false, nil
+				}
+			}
+			return tok, p.SecretKey, false, nil
+		}
+		return "", "", false, nil
+	})
 
 	// 1. Empty/unborn remote repo clones and updates cleanly without failing on missing HEAD.
-	emptyRes, err := mgr.Clone(ctx, contracts.ProjectCloneRequest{Repo: "orgA/empty-repo"})
+	emptyRes, err := mgr.Clone(authCtx, contracts.ProjectCloneRequest{Repo: "orgA/empty-repo", Profile: prof})
 	if err != nil {
 		t.Fatalf("Clone empty repo failed: %v", err)
 	}
 	if !emptyRes.Cloned {
 		t.Fatal("expected Cloned=true for empty repo")
 	}
-	if _, err := mgr.EnsureRepo(ctx, "orgA/empty-repo", ""); err != nil {
+	if _, err := mgr.EnsureRepo(authCtx, "orgA/empty-repo", ""); err != nil {
 		t.Fatalf("EnsureRepo on empty repo failed: %v", err)
 	}
-	// Push an initial commit to the empty bare repo, then EnsureRepo must check out main cleanly.
 	emptySeed := filepath.Join(t.TempDir(), "empty-seed")
 	if err := os.MkdirAll(emptySeed, 0o755); err != nil {
 		t.Fatal(err)
@@ -939,7 +1150,7 @@ func TestEnsureRepoEmptyRemoteOriginFirstDirtyCheckoutOfflineAndInit(t *testing.
 	runTestGit(t, emptySeed, "push", "-u", "origin", "main")
 	firstEmptySHA := runTestGit(t, emptySeed, "rev-parse", "HEAD")
 
-	emptyID, err := mgr.EnsureRepo(ctx, "orgA/empty-repo", "")
+	emptyID, err := mgr.EnsureRepo(authCtx, "orgA/empty-repo", "")
 	if err != nil {
 		t.Fatalf("EnsureRepo after initial commit on empty repo failed: %v", err)
 	}
@@ -958,7 +1169,7 @@ func TestEnsureRepoEmptyRemoteOriginFirstDirtyCheckoutOfflineAndInit(t *testing.
 	runTestGit(t, orgBApp, "commit", "-m", "orgB init")
 	runTestGit(t, orgBApp, "remote", "add", "origin", "https://github.com/orgB/app.git")
 
-	idA, err := mgr.EnsureRepo(ctx, "orgA/app", "")
+	idA, err := mgr.EnsureRepo(authCtx, "orgA/app", "")
 	if err != nil {
 		t.Fatalf("EnsureRepo(orgA/app) failed: %v", err)
 	}
@@ -967,8 +1178,7 @@ func TestEnsureRepoEmptyRemoteOriginFirstDirtyCheckoutOfflineAndInit(t *testing.
 		t.Fatalf("EnsureRepo(orgA/app) = %q, want %q (must not collide with orgB/app)", idA.CanonicalRoot, wantA)
 	}
 
-	// Client path + remoteHint pointing to orgA/app resolves orgA/app rather than PROJECTS_ROOT/app.
-	idHint, err := mgr.EnsureRepo(ctx, `C:\Users\alice\Projects\app`, fmt.Sprintf("%s/orgA/app.git", srv.URL))
+	idHint, err := mgr.EnsureRepo(authCtx, `C:\Users\alice\Projects\app`, fmt.Sprintf("%s/orgA/app.git", srv.URL))
 	if err != nil {
 		t.Fatalf("EnsureRepo(clientPath, remoteHint) failed: %v", err)
 	}
@@ -979,17 +1189,19 @@ func TestEnsureRepoEmptyRemoteOriginFirstDirtyCheckoutOfflineAndInit(t *testing.
 	// 3. Dirty user bind-mount checkout: fetch refs without overwriting uncommitted local edits.
 	_, seedDirty := createBareRepoWithSeed(t, remoteRoot, "orgC", "dirty-bind")
 	bindRepo := filepath.Join(projectsRoot, "orgC-bind")
-	runTestGit(t, projectsRoot, "clone", fmt.Sprintf("%s/orgC/dirty-bind.git", srv.URL), bindRepo)
+	bindEnv := buildGitEnv(extraHeaderKeyForURL(srv.URL), tok)
+	if _, stderr, cErr := mgr.runGitCmd(context.Background(), projectsRoot, bindEnv, "clone", fmt.Sprintf("%s/orgC/dirty-bind.git", srv.URL), bindRepo); cErr != nil {
+		t.Fatalf("clone dirty-bind failed: %v (%s)", cErr, stderr)
+	}
 	_ = os.WriteFile(filepath.Join(bindRepo, "README.md"), []byte("uncommitted local edit\n"), 0o644)
 
-	// Push upstream commit while bindRepo is dirty.
 	_ = os.WriteFile(filepath.Join(seedDirty, "upstream.txt"), []byte("new\n"), 0o644)
 	runTestGit(t, seedDirty, "add", "upstream.txt")
 	runTestGit(t, seedDirty, "commit", "-m", "upstream commit")
 	runTestGit(t, seedDirty, "push", "origin", "main")
 	upstreamSHA := runTestGit(t, seedDirty, "rev-parse", "HEAD")
 
-	if _, err := mgr.EnsureRepo(ctx, bindRepo, ""); err != nil {
+	if _, err := mgr.EnsureRepo(authCtx, bindRepo, ""); err != nil {
 		t.Fatalf("EnsureRepo on dirty bind checkout failed: %v", err)
 	}
 	gotReadme, _ := os.ReadFile(filepath.Join(bindRepo, "README.md"))
@@ -1002,88 +1214,35 @@ func TestEnsureRepoEmptyRemoteOriginFirstDirtyCheckoutOfflineAndInit(t *testing.
 
 	// 4. Offline existing repo without locked RAM key logs warning to stderr and continues with cached HEAD.
 	warnBuf.Reset()
-	if _, err := mgr.EnsureRepo(ctx, orgBApp, ""); err != nil {
+	if _, err := mgr.EnsureRepo(authCtx, orgBApp, ""); err != nil {
 		t.Fatalf("EnsureRepo on offline existing repo should continue with cached HEAD, got %v", err)
 	}
 	if !strings.Contains(warnBuf.String(), "warning:") {
 		t.Fatalf("expected warning logged on offline fetch failure, got %q", warnBuf.String())
 	}
 
-	// 5. Manager.Init with uncloned owner/repo slug calls EnsureRepo before generating templates.
+	// 5. Manager.Init with uncloned owner/repo slug requires req.Profile, auto-clones with WithProfileAuth, and zeroes Credentials.
 	_, _ = seedA, srv
 	createBareRepoWithSeed(t, remoteRoot, "orgA", "init-me")
-	initResp, err := mgr.Init(ctx, contracts.InitRequest{Project: "orgA/init-me"})
+	if _, err := mgr.Init(context.Background(), contracts.InitRequest{Project: "orgA/init-me"}); !contracts.IsCode(err, contracts.ErrIdentityMissing) {
+		t.Fatalf("expected ERR_IDENTITY_MISSING on uncloned Init without Profile, got %v", err)
+	}
+	initCreds := &contracts.EphemeralCredentials{ForgeSecret: tok}
+	initResp, err := mgr.Init(context.Background(), contracts.InitRequest{
+		Project:     "orgA/init-me",
+		Profile:     validTestTokenProfile(contracts.SecretSourceFile, "secrets/init.pat"),
+		Credentials: initCreds,
+	})
 	if err != nil {
-		t.Fatalf("Init(owner/repo) failed: %v", err)
+		t.Fatalf("Init(owner/repo) with Profile failed: %v", err)
+	}
+	if initCreds.ForgeSecret != "" {
+		t.Fatalf("expected Init to zero-clear EphemeralCredentials, got %q", initCreds.ForgeSecret)
 	}
 	if len(initResp.CreatedFiles) != 4 {
 		t.Fatalf("expected 4 created template files after auto-clone Init, got %v", initResp.CreatedFiles)
 	}
 	if !fileExists(filepath.Join(initResp.RepoRoot, ".git", "ado-mirror")) {
 		t.Fatal("expected Init(owner/repo) to auto-clone mirror first")
-	}
-}
-
-func TestEnsureRepoRepoTokenResolverOverridesLockedProfile(t *testing.T) {
-	ctx := context.Background()
-	remoteRoot := t.TempDir()
-	_, seedOverride := createBareRepoWithSeed(t, remoteRoot, "orgA", "override-app")
-	_, _ = createBareRepoWithSeed(t, remoteRoot, "orgA", "locked-app")
-
-	const repoTok = "ghp_repoUnlockedToken555"
-	srv, _ := startTestGitHTTPServer(t, remoteRoot, repoTok)
-
-	projectsRoot := t.TempDir()
-	stateDir := t.TempDir()
-	mgr := NewManager(projectsRoot, stateDir)
-	mgr.cloneBaseURL = srv.URL
-
-	// Initial clone using unlocked token so both mirrors exist locally.
-	mgr.SetTokenResolver(func(_ context.Context, _ string) (string, string, bool, error) {
-		return repoTok, "init-unlocked", false, nil
-	})
-	overrideID, err := mgr.EnsureRepo(ctx, "orgA/override-app", "")
-	if err != nil {
-		t.Fatalf("initial EnsureRepo(override-app) failed: %v", err)
-	}
-	if _, err := mgr.EnsureRepo(ctx, "orgA/locked-app", ""); err != nil {
-		t.Fatalf("initial EnsureRepo(locked-app) failed: %v", err)
-	}
-
-	// Push an upstream commit to override-app.
-	if err := os.WriteFile(filepath.Join(seedOverride, "override.txt"), []byte("updated\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	runTestGit(t, seedOverride, "add", "override.txt")
-	runTestGit(t, seedOverride, "commit", "-m", "upstream override commit")
-	runTestGit(t, seedOverride, "push", "origin", "main")
-	wantSHA := runTestGit(t, seedOverride, "rev-parse", "HEAD")
-
-	// Simulate locked org profile in SetTokenResolver, plus per-repo override only for override-app.
-	mgr.SetTokenResolver(func(_ context.Context, _ string) (string, string, bool, error) {
-		return "", "org-locked", true, nil
-	})
-	mgr.SetRepoTokenResolver(func(_ context.Context, repoRoot string, _ string) (string, string, bool, error) {
-		if repoRoot == overrideID.CanonicalRoot {
-			return repoTok, "repo-unlocked", false, nil
-		}
-		return "", "", false, nil
-	})
-
-	gotID, err := mgr.EnsureRepo(ctx, "orgA/override-app", "")
-	if err != nil {
-		t.Fatalf("EnsureRepo with repoTokenResolver override failed: %v", err)
-	}
-	if gotSHA := runTestGit(t, gotID.CanonicalRoot, "rev-parse", "HEAD"); gotSHA != wantSHA {
-		t.Fatalf("HEAD after repoTokenResolver fetch = %s, want %s", gotSHA, wantSHA)
-	}
-
-	// Non-overridden repo falls back to SetTokenResolver and fails fast with ERR_RAM_LOCKED.
-	_, err = mgr.EnsureRepo(ctx, "orgA/locked-app", "")
-	if !contracts.IsCode(err, contracts.ErrRAMLocked) {
-		t.Fatalf("expected ERR_RAM_LOCKED fallback for locked-app, got %v", err)
-	}
-	if ee, ok := contracts.AsEngineError(err); !ok || ee.Key != "org-locked" {
-		t.Fatalf("expected Key=org-locked on ERR_RAM_LOCKED, got %+v", ee)
 	}
 }

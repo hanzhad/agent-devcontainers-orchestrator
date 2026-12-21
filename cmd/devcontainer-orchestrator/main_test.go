@@ -3,13 +3,26 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
+	"encoding/pem"
+	"fmt"
 	"io"
+	"net/http"
+	"net/http/cgi"
+	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,6 +31,7 @@ import (
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/config"
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/contracts"
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/operator"
+	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/project"
 )
 
 type fakeLeaseMgr struct {
@@ -842,30 +856,150 @@ func (f *fakeClonerProj) EnsureRepo(ctx context.Context, projectRef string, _ st
 	return f.ResolveIdentity(ctx, projectRef)
 }
 
+type testDaemonGitHubFake struct {
+	mu            sync.Mutex
+	hits          atomic.Int32
+	appID         int64
+	appSlug       string
+	botUserID     int64
+	installRepos  map[string]int64
+	mintedToken   string
+	validPAT      string
+	userLogin     string
+	userID        int64
+	userName      string
+	signingPubKey string
+	rejectAll     bool
+}
+
+func newTestDaemonGitHubServer(t *testing.T, fk *testDaemonGitHubFake) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fk.hits.Add(1)
+		authHdr := strings.TrimSpace(r.Header.Get("Authorization"))
+		// §6.1 conformance: reject App JWT on /users/* with 401 just like real api.github.com.
+		if strings.HasPrefix(r.URL.Path, "/users/") && strings.HasPrefix(authHdr, "Bearer eyJ") {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"message":"Bad credentials"}`))
+			return
+		}
+
+		fk.mu.Lock()
+		defer fk.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if fk.rejectAll {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"message":"Revoked credentials"}`))
+			return
+		}
+
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/app":
+			if !strings.HasPrefix(authHdr, "Bearer eyJ") {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_, _ = fmt.Fprintf(w, `{"id":%d,"slug":%q}`, fk.appID, fk.appSlug)
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/repos/") && strings.HasSuffix(r.URL.Path, "/installation"):
+			if !strings.HasPrefix(authHdr, "Bearer eyJ") {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			slug := strings.ToLower(strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/repos/"), "/installation"))
+			instID, ok := fk.installRepos[slug]
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"message":"Not Found"}`))
+				return
+			}
+			_, _ = fmt.Fprintf(w, `{"id":%d}`, instID)
+		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/app/installations/") && strings.HasSuffix(r.URL.Path, "/access_tokens"):
+			w.WriteHeader(http.StatusCreated)
+			_, _ = fmt.Fprintf(w, `{"token":%q,"expires_at":"2099-01-01T00:00:00Z"}`, fk.mintedToken)
+		case r.Method == http.MethodGet && r.URL.Path == "/users/"+fk.appSlug+"[bot]":
+			_, _ = fmt.Fprintf(w, `{"id":%d,"login":%q}`, fk.botUserID, fk.appSlug+"[bot]")
+		case r.Method == http.MethodGet && r.URL.Path == "/user":
+			if fk.validPAT == "" || authHdr != "Bearer "+fk.validPAT {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_, _ = fmt.Fprintf(w, `{"id":%d,"login":%q,"name":%q}`, fk.userID, fk.userLogin, fk.userName)
+		case r.Method == http.MethodGet && r.URL.Path == "/users/"+fk.userLogin+"/ssh_signing_keys":
+			if fk.signingPubKey == "" {
+				_, _ = w.Write([]byte(`[]`))
+				return
+			}
+			_, _ = fmt.Fprintf(w, `[{"id":1,"key":%q}]`, fk.signingPubKey)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+type testDaemonKeyBundle struct{ rsaPEM, edPEM, edPub string }
+
+var testDaemonKeysOnce = sync.OnceValue(func() testDaemonKeyBundle {
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		panic(err)
+	}
+	rsaPEM := string(pem.EncodeToMemory(&pem.Block{
+		Type:  "RSA PRIVATE KEY",
+		Bytes: x509.MarshalPKCS1PrivateKey(rsaKey),
+	}))
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		panic(err)
+	}
+	pkcs8, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		panic(err)
+	}
+	edPEM := string(pem.EncodeToMemory(&pem.Block{
+		Type:  "PRIVATE KEY",
+		Bytes: pkcs8,
+	}))
+	var blob bytes.Buffer
+	writePart := func(b []byte) {
+		var l [4]byte
+		binary.BigEndian.PutUint32(l[:], uint32(len(b)))
+		blob.Write(l[:])
+		blob.Write(b)
+	}
+	writePart([]byte("ssh-ed25519"))
+	writePart(pub)
+	edPubLine := "ssh-ed25519 " + base64.StdEncoding.EncodeToString(blob.Bytes())
+	return testDaemonKeyBundle{rsaPEM: rsaPEM, edPEM: edPEM, edPub: edPubLine}
+})
+
 func TestWiring_ProjectTokenResolver(t *testing.T) {
+	ctx := context.Background()
 	projectsRoot := t.TempDir()
 	stateDir := t.TempDir()
-	profilesJSON := `{
-  "version": 1,
-  "profiles": [
-    {
-      "pattern": "github.com/acme/*",
-      "git_user_name": "Acme Bot",
-      "git_user_email": "bot@acme.test",
-      "forge_auth": "token",
-      "forge_secret_source": "ram",
-      "forge_secret_key": "acme-ram-key"
-    }
-  ]
-}`
-	if err := os.WriteFile(filepath.Join(stateDir, "profiles.json"), []byte(profilesJSON), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	kb := testDaemonKeysOnce()
+	rsaPEM := kb.rsaPEM
 
-	handlers, err := buildDaemonHandlers(daemonRuntimeConfig{
-		ProjectsRoot: projectsRoot,
-		StateDir:     stateDir,
-	})
+	fk := &testDaemonGitHubFake{
+		appID:        123456,
+		appSlug:      "acme-agent",
+		botUserID:    4242,
+		installRepos: map[string]int64{"acme/private-app": 701},
+		mintedToken:  "ghs_wiredAppCloneTok777",
+	}
+	ghSrv := newTestDaemonGitHubServer(t, fk)
+	t.Setenv("ADO_GITHUB_API_BASE", ghSrv.URL)
+
+	cfg, err := loadDaemonRuntimeConfig()
+	if err != nil {
+		t.Fatalf("loadDaemonRuntimeConfig failed: %v", err)
+	}
+	cfg.ProjectsRoot = projectsRoot
+	cfg.StateDir = stateDir
+
+	handlers, err := buildDaemonHandlers(*cfg)
 	if err != nil {
 		t.Fatalf("buildDaemonHandlers failed: %v", err)
 	}
@@ -873,41 +1007,125 @@ func TestWiring_ProjectTokenResolver(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected handlers.Project to implement contracts.ProjectCloner")
 	}
-	_, cloneErr := cloner.Clone(context.Background(), contracts.ProjectCloneRequest{Repo: "acme/private-app"})
+
+	// 1. Nil Profile on MethodProjectClone fails fast with ERR_IDENTITY_MISSING before cloning.
+	rawNoProf, _ := json.Marshal(contracts.ProjectCloneRequest{Repo: "acme/private-app"})
+	_, ipcErr := dispatchIPC(ctx, ctx, handlers, contracts.IPCRequest{
+		Method:  contracts.MethodProjectClone,
+		Payload: rawNoProf,
+	})
+	if !contracts.IsCode(ipcErr, contracts.ErrIdentityMissing) {
+		t.Fatalf("expected ERR_IDENTITY_MISSING on MethodProjectClone without Profile, got %v", ipcErr)
+	}
+
+	// 2. App RAM profile fails fast with ERR_RAM_LOCKED when key is locked.
+	appProf := &contracts.ProjectProfile{
+		Version:      1,
+		Auth:         contracts.AuthModeApp,
+		AppID:        "123456",
+		GitUserName:  "acme-agent[bot]",
+		GitUserEmail: "4242+acme-agent[bot]@users.noreply.github.com",
+		SecretSource: contracts.SecretSourceRAM,
+		SecretKey:    "acme-ram-key",
+	}
+	_, cloneErr := cloner.Clone(ctx, contracts.ProjectCloneRequest{
+		Repo:    "acme/private-app",
+		Profile: appProf,
+	})
 	if !contracts.IsCode(cloneErr, contracts.ErrRAMLocked) {
-		t.Fatalf("expected ERR_RAM_LOCKED from wired token resolver, got %v", cloneErr)
+		t.Fatalf("expected ERR_RAM_LOCKED from wired profile token resolver, got %v", cloneErr)
 	}
 	if ee, ok := contracts.AsEngineError(cloneErr); !ok || ee.Key != "acme-ram-key" {
 		t.Fatalf("expected Key=acme-ram-key on ERR_RAM_LOCKED, got %+v", ee)
 	}
 
-	// Verify SetRepoTokenResolver respects per-repo agent.env overrides on existing repos.
-	overrideRepo := filepath.Join(projectsRoot, "acme", "override-repo")
-	if err := os.MkdirAll(filepath.Join(overrideRepo, ".git"), 0o755); err != nil {
+	// 3. MethodAuthUnlock accepts Key + optional Project together and unlocks RAM secret.
+	localProj := filepath.Join(projectsRoot, "acme", "status-demo")
+	if err := os.MkdirAll(localProj, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(
-		filepath.Join(overrideRepo, ".git", "config"),
-		[]byte("[remote \"origin\"]\n\turl = https://github.com/acme/override-repo.git\n"),
-		0o644,
-	); err != nil {
+	if _, err := handlers.Project.ResolveIdentity(ctx, localProj); err != nil {
 		t.Fatal(err)
 	}
-	agentDir := filepath.Join(overrideRepo, ".devcontainer", "agent-devcontainer")
-	if err := os.MkdirAll(agentDir, 0o755); err != nil {
-		t.Fatal(err)
+	unlockPayload, _ := json.Marshal(contracts.AuthUnlockRequest{
+		Key:     "acme-ram-key",
+		Project: localProj,
+		Kind:    contracts.SecretKindForge,
+		Token:   rsaPEM,
+	})
+	uAny, uErr := dispatchIPC(ctx, ctx, handlers, contracts.IPCRequest{
+		Method:  contracts.MethodAuthUnlock,
+		Payload: unlockPayload,
+	})
+	if uErr != nil {
+		t.Fatalf("MethodAuthUnlock with Key+Project failed: %v", uErr)
 	}
-	agentEnv := "FORGE_SECRET_KEY=repo-override-key\n"
-	if err := os.WriteFile(filepath.Join(agentDir, "agent.env"), []byte(agentEnv), 0o600); err != nil {
-		t.Fatal(err)
+	uResp, ok := uAny.(*contracts.AuthUnlockResponse)
+	if !ok || uResp.Key != "acme-ram-key" || uResp.ProjectKey == "" {
+		t.Fatalf("unexpected AuthUnlockResponse: %#v", uAny)
 	}
 
-	_, ensureErr := cloner.EnsureRepo(context.Background(), "acme/override-repo", "")
-	if !contracts.IsCode(ensureErr, contracts.ErrRAMLocked) {
-		t.Fatalf("expected ERR_RAM_LOCKED from wired repo token resolver, got %v", ensureErr)
+	// 4. Unlocked App RAM profile mints installation token via ADO_GITHUB_API_BASE and clones local git HTTP remote.
+	if gitBackend, bErr := exec.LookPath("git"); bErr == nil && gitBackend != "" {
+		remoteRoot := t.TempDir()
+		bareDir := filepath.Join(remoteRoot, "acme", "private-app.git")
+		if err := os.MkdirAll(bareDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if out, gErr := exec.Command("git", "-C", bareDir, "init", "--bare", "-b", "main").CombinedOutput(); gErr != nil {
+			t.Fatalf("git init bare: %v (%s)", gErr, string(out))
+		}
+		cgiPathOut, cErr := exec.Command("git", "--exec-path").Output()
+		if cErr == nil {
+			backendBin := filepath.Join(strings.TrimSpace(string(cgiPathOut)), "git-http-backend")
+			if _, stErr := os.Stat(backendBin); stErr == nil {
+				wantAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte("x-access-token:"+fk.mintedToken))
+				gitSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Header.Get("Authorization") != wantAuth {
+						w.WriteHeader(http.StatusUnauthorized)
+						return
+					}
+					(&cgi.Handler{
+						Path: backendBin,
+						Env:  []string{"GIT_PROJECT_ROOT=" + remoteRoot, "GIT_HTTP_EXPORT_ALL=1"},
+					}).ServeHTTP(w, r)
+				}))
+				t.Cleanup(gitSrv.Close)
+
+				clonePayload, _ := json.Marshal(contracts.ProjectCloneRequest{
+					Repo:    gitSrv.URL + "/acme/private-app.git",
+					Profile: appProf,
+				})
+				cAny, cErr := dispatchIPC(ctx, ctx, handlers, contracts.IPCRequest{
+					Method:  contracts.MethodProjectClone,
+					Payload: clonePayload,
+				})
+				if cErr != nil {
+					t.Fatalf("MethodProjectClone via wired ADO_GITHUB_API_BASE failed: %v", cErr)
+				}
+				cResp, ok := cAny.(*contracts.ProjectCloneResponse)
+				if !ok || !cResp.Cloned {
+					t.Fatalf("expected Cloned=true, got %#v", cAny)
+				}
+			}
+		}
 	}
-	if ee, ok := contracts.AsEngineError(ensureErr); !ok || ee.Key != "repo-override-key" {
-		t.Fatalf("expected Key=repo-override-key from agent.env override, got %+v", ee)
+
+	// 5. MethodStatus forwards StatusRequest.Profile via WithProfileAuth to Operator.PoolStatus.
+	stPayload, _ := json.Marshal(contracts.StatusRequest{
+		Project: localProj,
+		Profile: appProf,
+	})
+	stAny, stErr := dispatchIPC(ctx, ctx, handlers, contracts.IPCRequest{
+		Method:  contracts.MethodStatus,
+		Payload: stPayload,
+	})
+	if stErr != nil {
+		t.Fatalf("MethodStatus with Profile failed: %v", stErr)
+	}
+	poolSt, ok := stAny.(*contracts.PoolStatusV1)
+	if !ok || len(poolSt.Projects) != 1 || poolSt.Projects[0].AuthMode != contracts.AuthModeApp || poolSt.Projects[0].SecretKey != "acme-ram-key" || !poolSt.Projects[0].RAMUnlocked {
+		t.Fatalf("unexpected MethodStatus v3 project telemetry: %#v", stAny)
 	}
 }
 
@@ -1099,9 +1317,21 @@ func TestProjectClone_DaemonAndCLI(t *testing.T) {
 	})
 	t.Setenv("DEVCONTAINER_ORCHESTRATOR_SOCKET", sockPath)
 
+	var missOut, missErr bytes.Buffer
+	if missCode, mErr := runCLIWithClient(context.Background(), []string{
+		"project_clone", "--repo", "acme/demo", "--json",
+	}, nil, strings.NewReader(""), &missOut, &missErr); missCode == 0 || !contracts.IsCode(mErr, contracts.ErrIdentityMissing) {
+		t.Fatalf("expected ERR_IDENTITY_MISSING without profile, got code=%d err=%v", missCode, mErr)
+	}
+
 	var out, errOut bytes.Buffer
 	code, err := runCLIWithClient(context.Background(), []string{
-		"project_clone", "--repo", "acme/demo", "--json",
+		"project_clone", "--repo", "acme/demo",
+		"--auth", "app", "--app-id", "123456",
+		"--git-user-name", "demo[bot]",
+		"--git-user-email", "1+demo[bot]@users.noreply.github.com",
+		"--secret-source", "ram", "--secret-key", "demo-key",
+		"--json",
 	}, nil, strings.NewReader(""), &out, &errOut)
 	if err != nil || code != 0 {
 		t.Fatalf("project clone failed: code=%d err=%v", code, err)
@@ -1157,9 +1387,155 @@ func TestAcquireCLI_ConfigSourceAndRemoteHint(t *testing.T) {
 	}
 }
 
+func TestDaemon_MethodProfileInit_AppAndToken(t *testing.T) {
+	ctx := context.Background()
+	stateDir := t.TempDir()
+	kb := testDaemonKeysOnce()
+	rsaPEM, edPEM, edPub := kb.rsaPEM, kb.edPEM, kb.edPub
+
+	fk := &testDaemonGitHubFake{
+		appID:         123456,
+		appSlug:       "demo-app",
+		botUserID:     4242,
+		installRepos:  map[string]int64{"acme/demo-app": 991},
+		mintedToken:   "ghs_profileInitTok111",
+		validPAT:      "ghp_validPatForInit999",
+		userLogin:     "alice-agent",
+		userID:        777,
+		userName:      "Alice Agent",
+		signingPubKey: edPub,
+	}
+	ghSrv := newTestDaemonGitHubServer(t, fk)
+	authMgr := auth.New(auth.Config{
+		StateDir:         stateDir,
+		GitHubAPIBaseURL: ghSrv.URL,
+	})
+	projRoot := t.TempDir()
+	projMgr := project.NewManager(projRoot, stateDir)
+	cfgStub := &stubProfileInitConfigLoader{}
+	h := &DaemonHandlers{
+		ProjectsRoot: projRoot,
+		StateDir:     stateDir,
+		Project:      projMgr,
+		Auth:         authMgr,
+		ConfigLoader: cfgStub,
+	}
+
+	// 1. MethodProfileInit in app+file mode resolves uncloned Project slug/URL when TargetRepos is empty.
+	uninstBytes, _ := json.Marshal(contracts.ProfileInitRequest{
+		Project:      "acme/uninstalled-app",
+		Auth:         contracts.AuthModeApp,
+		AppID:        "123456",
+		SecretSource: contracts.SecretSourceFile,
+		SecretFile:   "secrets/app.pem",
+		Credentials:  &contracts.EphemeralCredentials{ForgeSecret: rsaPEM},
+	})
+	if _, uErr := dispatchIPC(ctx, ctx, h, contracts.IPCRequest{
+		Method:  contracts.MethodProfileInit,
+		Payload: uninstBytes,
+	}); uErr == nil {
+		t.Fatalf("expected uncloned uninstalled Project slug to fail MethodProfileInit installation check")
+	}
+
+	appReqBytes, _ := json.Marshal(contracts.ProfileInitRequest{
+		Project:      "acme/demo-app",
+		Auth:         contracts.AuthModeApp,
+		AppID:        "123456",
+		SecretSource: contracts.SecretSourceFile,
+		SecretFile:   "secrets/app.pem",
+		Credentials:  &contracts.EphemeralCredentials{ForgeSecret: rsaPEM},
+	})
+	appOut, err := dispatchIPC(ctx, ctx, h, contracts.IPCRequest{
+		Method:  contracts.MethodProfileInit,
+		Payload: appReqBytes,
+	})
+	if err != nil {
+		t.Fatalf("MethodProfileInit(app uncloned slug) failed: %v", err)
+	}
+	appResp, ok := appOut.(*contracts.ProfileInitResponse)
+	if !ok || appResp.Profile.GitUserName != "demo-app[bot]" || appResp.Profile.GitUserEmail != "4242+demo-app[bot]@users.noreply.github.com" || appResp.VerifiedDatabaseID != 4242 {
+		t.Fatalf("unexpected app ProfileInitResponse: %#v", appOut)
+	}
+
+	// 1b. Cloned Project with ConfigLoader AdditionalRepos verifies secondary repo installation too.
+	clonedDir := filepath.Join(projRoot, "cloned-demo")
+	if err := os.MkdirAll(filepath.Join(clonedDir, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(clonedDir, ".git", "config"), []byte("[remote \"origin\"]\n\turl = https://github.com/acme/demo-app.git\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := projMgr.ResolveIdentity(ctx, clonedDir); err != nil {
+		t.Fatal(err)
+	}
+	cfgStub.extra = []contracts.AdditionalRepoSpec{{RepoSlug: "acme/extra-repo"}}
+	clonedBytes, _ := json.Marshal(contracts.ProfileInitRequest{
+		Project:      clonedDir,
+		Auth:         contracts.AuthModeApp,
+		AppID:        "123456",
+		SecretSource: contracts.SecretSourceFile,
+		SecretFile:   "secrets/app.pem",
+		Credentials:  &contracts.EphemeralCredentials{ForgeSecret: rsaPEM},
+	})
+	if _, cErr := dispatchIPC(ctx, ctx, h, contracts.IPCRequest{
+		Method:  contracts.MethodProfileInit,
+		Payload: clonedBytes,
+	}); cErr == nil {
+		t.Fatalf("expected missing AdditionalRepos installation to fail MethodProfileInit")
+	}
+	fk.mu.Lock()
+	fk.installRepos["acme/extra-repo"] = 992
+	fk.mu.Unlock()
+	if _, cErr := dispatchIPC(ctx, ctx, h, contracts.IPCRequest{
+		Method:  contracts.MethodProfileInit,
+		Payload: clonedBytes,
+	}); cErr != nil {
+		t.Fatalf("expected installed AdditionalRepos to pass MethodProfileInit, got %v", cErr)
+	}
+
+	// 2. MethodProfileInit in token+file mode auto-discovers name/noreply email and verifies SSH signing key.
+	tokReqBytes, _ := json.Marshal(contracts.ProfileInitRequest{
+		Auth:          contracts.AuthModeToken,
+		SecretSource:  contracts.SecretSourceFile,
+		SecretFile:    "secrets/pat.token",
+		SigningSource: contracts.SigningSourceFile,
+		SigningFile:   "secrets/id_ed25519",
+		Credentials: &contracts.EphemeralCredentials{
+			ForgeSecret:       "ghp_validPatForInit999",
+			SigningPrivateKey: edPEM,
+		},
+	})
+	tokOut, err := dispatchIPC(ctx, ctx, h, contracts.IPCRequest{
+		Method:  contracts.MethodProfileInit,
+		Payload: tokReqBytes,
+	})
+	if err != nil {
+		t.Fatalf("MethodProfileInit(token) failed: %v", err)
+	}
+	tokResp, ok := tokOut.(*contracts.ProfileInitResponse)
+	if !ok || tokResp.Profile.GitUserName != "Alice Agent" || tokResp.Profile.GitUserEmail != "777+alice-agent@users.noreply.github.com" || tokResp.VerifiedLogin != "alice-agent" {
+		t.Fatalf("unexpected token ProfileInitResponse: %#v", tokOut)
+	}
+
+	// 3. Unregistered SSH signing key fails MethodProfileInit with ERR_IDENTITY_MISMATCH.
+	fk.mu.Lock()
+	fk.signingPubKey = ""
+	fk.mu.Unlock()
+	_, err = dispatchIPC(ctx, ctx, h, contracts.IPCRequest{
+		Method:  contracts.MethodProfileInit,
+		Payload: tokReqBytes,
+	})
+	if !contracts.IsCode(err, contracts.ErrIdentityMismatch) {
+		t.Fatalf("expected ERR_IDENTITY_MISMATCH when SSH signing key absent on GitHub, got %v", err)
+	}
+}
+
 func TestDoctorChecks_ProfileBackedRepo(t *testing.T) {
+	ctx := context.Background()
 	stateDir := t.TempDir()
 	projDir := t.TempDir()
+	kb := testDaemonKeysOnce()
+	rsaPEM := kb.rsaPEM
 
 	if err := os.MkdirAll(filepath.Join(projDir, ".git"), 0o755); err != nil {
 		t.Fatal(err)
@@ -1169,24 +1545,32 @@ func TestDoctorChecks_ProfileBackedRepo(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	profilesJSON := `{
-  "version": 1,
-  "profiles": [
-    {
-      "pattern": "github.com/acme/*",
-      "git_user_name": "Acme Agent",
-      "git_user_email": "agent@acme.test",
-      "forge_auth": "token",
-      "forge_secret_source": "ram",
-      "forge_secret_key": "acme-key"
-    }
-  ]
-}`
-	if err := os.WriteFile(filepath.Join(stateDir, "profiles.json"), []byte(profilesJSON), 0o600); err != nil {
-		t.Fatal(err)
+	var curMu sync.Mutex
+	curTime := time.Date(2026, 12, 21, 16, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		curMu.Lock()
+		defer curMu.Unlock()
+		return curTime
+	}
+	advance := func(d time.Duration) {
+		curMu.Lock()
+		curTime = curTime.Add(d)
+		curMu.Unlock()
 	}
 
-	authMgr := auth.New(auth.Config{StateDir: stateDir})
+	fk := &testDaemonGitHubFake{
+		appID:        123456,
+		appSlug:      "acme-bot",
+		botUserID:    555,
+		installRepos: map[string]int64{"acme/demo": 801},
+		mintedToken:  "ghs_doctorInstallTok555",
+	}
+	ghSrv := newTestDaemonGitHubServer(t, fk)
+	authMgr := auth.New(auth.Config{
+		StateDir:         stateDir,
+		GitHubAPIBaseURL: ghSrv.URL,
+		Now:              nowFn,
+	})
 	h := &DaemonHandlers{
 		StateDir: stateDir,
 		Project:  fakeProj{},
@@ -1202,32 +1586,76 @@ func TestDoctorChecks_ProfileBackedRepo(t *testing.T) {
 		return contracts.DoctorCheck{}, false
 	}
 
-	// 1. Profile-backed repo without agent.env succeeds auth_identity and warns on locked RAM key
-	resp := runDoctorChecks(context.Background(), h, contracts.DoctorRequest{Project: projDir})
-	idChk, ok := findCheck(resp, "auth_identity")
-	if !ok || idChk.Status != "ok" {
-		t.Fatalf("expected auth_identity ok for profile-backed repo without agent.env, got ok=%v chk=%+v", ok, idChk)
-	}
-	ramChk, ok := findCheck(resp, "auth_ram")
-	if !ok || ramChk.Status != "warn" {
-		t.Fatalf("expected auth_ram warn when RAM key locked, got ok=%v chk=%+v", ok, ramChk)
+	// 1. ProfileLoadError surfaces auth_profile fail with exact DoctorCheck.Code and Hint.
+	resp := runDoctorChecks(ctx, h, contracts.DoctorRequest{
+		Project: projDir,
+		ProfileLoadError: contracts.NewError(contracts.ErrInvalidArgument, "profile.json has unknown field").
+			WithHint("Fix profile.json schema."),
+	})
+	chk, ok := findCheck(resp, "auth_profile")
+	if resp.OK || !ok || chk.Status != "fail" || chk.Code != contracts.ErrInvalidArgument || !strings.Contains(chk.Hint, "Fix profile.json") {
+		t.Fatalf("expected auth_profile fail with ERR_INVALID_ARGUMENT, got resp.OK=%v ok=%v chk=%+v", resp.OK, ok, chk)
 	}
 
-	// 2. After UnlockRAM, auth_ram warn disappears
-	if err := authMgr.UnlockRAM(context.Background(), contracts.SecretKindForge, "acme-key", "ghp_test12345678"); err != nil {
+	// 2. Missing profile (Profile == nil, ProfileLoadError == nil) fails auth_profile with Code=ERR_IDENTITY_MISSING.
+	resp = runDoctorChecks(ctx, h, contracts.DoctorRequest{Project: projDir})
+	chk, ok = findCheck(resp, "auth_profile")
+	if resp.OK || !ok || chk.Status != "fail" || chk.Code != contracts.ErrIdentityMissing {
+		t.Fatalf("expected auth_profile fail with ERR_IDENTITY_MISSING, got resp.OK=%v ok=%v chk=%+v", resp.OK, ok, chk)
+	}
+
+	// 3. Locked RAM key fails auth_profile with Code=ERR_RAM_LOCKED and auth-unlock hint.
+	appProf := &contracts.ProjectProfile{
+		Version:      1,
+		Auth:         contracts.AuthModeApp,
+		AppID:        "123456",
+		GitUserName:  "acme-bot[bot]",
+		GitUserEmail: "555+acme-bot[bot]@users.noreply.github.com",
+		SecretSource: contracts.SecretSourceRAM,
+		SecretKey:    "acme-key",
+	}
+	resp = runDoctorChecks(ctx, h, contracts.DoctorRequest{Project: projDir, Profile: appProf})
+	chk, ok = findCheck(resp, "auth_profile")
+	if resp.OK || !ok || chk.Status != "fail" || chk.Code != contracts.ErrRAMLocked || !strings.Contains(chk.Hint, "auth-unlock --key acme-key") {
+		t.Fatalf("expected auth_profile fail with ERR_RAM_LOCKED, got resp.OK=%v ok=%v chk=%+v", resp.OK, ok, chk)
+	}
+
+	// 4. Unlock RAM key -> doctor verifies against GitHub API and caches for 15m.
+	if err := authMgr.UnlockRAM(ctx, contracts.SecretKindForge, "acme-key", rsaPEM); err != nil {
 		t.Fatal(err)
 	}
-	resp = runDoctorChecks(context.Background(), h, contracts.DoctorRequest{Project: projDir})
-	if ramChk, ok := findCheck(resp, "auth_ram"); ok {
-		t.Fatalf("expected no auth_ram warn after UnlockRAM, got %+v", ramChk)
+	fk.hits.Store(0)
+	resp = runDoctorChecks(ctx, h, contracts.DoctorRequest{Project: projDir, Profile: appProf})
+	chk, ok = findCheck(resp, "auth_profile")
+	if !ok || chk.Status != "ok" || fk.hits.Load() == 0 {
+		t.Fatalf("expected auth_profile ok after live verification, got ok=%v chk=%+v hits=%d", ok, chk, fk.hits.Load())
 	}
 
-	// 3. Unmatched repo without profile or agent.env fails with hint mentioning profiles.json
-	unmatchedDir := t.TempDir()
-	resp = runDoctorChecks(context.Background(), h, contracts.DoctorRequest{Project: unmatchedDir})
-	idChk, ok = findCheck(resp, "auth_identity")
-	if !ok || idChk.Status != "fail" || !strings.Contains(idChk.Hint, "profiles.json") {
-		t.Fatalf("expected auth_identity fail with profiles.json hint, got ok=%v chk=%+v", ok, idChk)
+	// 5. Revoke GitHub credentials: cached doctor at +14m59s hits cache ("ok"), while doctor --live bypasses cache and returns Code=ERR_IDENTITY_MISMATCH.
+	fk.mu.Lock()
+	fk.rejectAll = true
+	fk.mu.Unlock()
+	advance(14*time.Minute + 59*time.Second)
+	hitsBeforeCached := fk.hits.Load()
+
+	respCached := runDoctorChecks(ctx, h, contracts.DoctorRequest{Project: projDir, Profile: appProf, Live: false})
+	chkCached, ok := findCheck(respCached, "auth_profile")
+	if !ok || chkCached.Status != "ok" || fk.hits.Load() != hitsBeforeCached {
+		t.Fatalf("expected 14m59s cached doctor hit without HTTP call, got ok=%v chk=%+v hits=%d->%d", ok, chkCached, hitsBeforeCached, fk.hits.Load())
+	}
+
+	respLive := runDoctorChecks(ctx, h, contracts.DoctorRequest{Project: projDir, Profile: appProf, Live: true})
+	chkLive, ok := findCheck(respLive, "auth_profile")
+	if respLive.OK || !ok || chkLive.Status != "fail" || chkLive.Code != contracts.ErrIdentityMismatch {
+		t.Fatalf("expected doctor --live to bypass cache and return ERR_IDENTITY_MISMATCH, got resp.OK=%v ok=%v chk=%+v", respLive.OK, ok, chkLive)
+	}
+
+	// 6. Advance past 15m TTL (+2s -> 15m01s total): cached doctor now misses cache and reports Code=ERR_IDENTITY_MISMATCH.
+	advance(2 * time.Second)
+	respExpired := runDoctorChecks(ctx, h, contracts.DoctorRequest{Project: projDir, Profile: appProf, Live: false})
+	chkExpired, ok := findCheck(respExpired, "auth_profile")
+	if respExpired.OK || !ok || chkExpired.Status != "fail" || chkExpired.Code != contracts.ErrIdentityMismatch {
+		t.Fatalf("expected 15m01s expired cache doctor to return ERR_IDENTITY_MISMATCH, got resp.OK=%v ok=%v chk=%+v", respExpired.OK, ok, chkExpired)
 	}
 }
 
@@ -1686,5 +2114,190 @@ func TestCLI_ProfileInitColdCloneAuthUnlockAndOperatorProfile(t *testing.T) {
 	}
 	if stReq := client.lastReq.(contracts.StatusRequest); stReq.Profile == nil || stReq.Profile.AppID != "123456" {
 		t.Fatalf("operator status missing Profile: %+v", stReq)
+	}
+}
+
+type stubProfileInitConfigLoader struct {
+	extra []contracts.AdditionalRepoSpec
+}
+
+func (s *stubProfileInitConfigLoader) Discover(_ context.Context, _ string, _ string) (*contracts.DiscoveredConfig, error) {
+	return &contracts.DiscoveredConfig{AdditionalRepos: s.extra}, nil
+}
+
+func (s *stubProfileInitConfigLoader) GenerateSlotConfig(_ context.Context, _ *contracts.DiscoveredConfig, _ contracts.ComposeGenOptions) (*contracts.SanitizedComposePlan, error) {
+	return &contracts.SanitizedComposePlan{}, nil
+}
+
+type shutdownLeaseStub struct {
+	*fakeLeaseMgr
+	startCalls    atomic.Int32
+	shutdownCalls atomic.Int32
+	acqCreds      *contracts.EphemeralCredentials
+	resCreds      *contracts.EphemeralCredentials
+}
+
+func (s *shutdownLeaseStub) StartCleaners(context.Context) { s.startCalls.Add(1) }
+func (s *shutdownLeaseStub) Shutdown()                     { s.shutdownCalls.Add(1) }
+func (s *shutdownLeaseStub) Acquire(ctx context.Context, req contracts.AcquireRequest) (*contracts.AcquireResponse, error) {
+	s.acqCreds = req.Credentials
+	return s.fakeLeaseMgr.Acquire(ctx, req)
+}
+func (s *shutdownLeaseStub) Resume(ctx context.Context, req contracts.ResumeRequest) (*contracts.ResumeResponse, error) {
+	s.resCreds = req.Credentials
+	return s.fakeLeaseMgr.Resume(ctx, req)
+}
+
+type cleanerOnlyLeaseStub struct {
+	*fakeLeaseMgr
+	startCalls atomic.Int32
+	stopCalls  atomic.Int32
+}
+
+func (s *cleanerOnlyLeaseStub) StartCleaners(context.Context) { s.startCalls.Add(1) }
+func (s *cleanerOnlyLeaseStub) StopCleaners()                 { s.stopCalls.Add(1) }
+
+func TestRunDaemon_GracefulExitShutsDownLeaseAndClearsSlotCredentials(t *testing.T) {
+	ctx := context.Background()
+	stateDir := t.TempDir()
+	kb := testDaemonKeysOnce()
+
+	fk := &testDaemonGitHubFake{
+		appID:        123456,
+		appSlug:      "demo-app",
+		botUserID:    4242,
+		installRepos: map[string]int64{"acme/demo-app": 991},
+		mintedToken:  "ghs_daemonShutdownTok777",
+	}
+	ghSrv := newTestDaemonGitHubServer(t, fk)
+	authMgr := auth.New(auth.Config{
+		StateDir:         stateDir,
+		GitHubAPIBaseURL: ghSrv.URL,
+	})
+	fileProf := &contracts.ProjectProfile{
+		Version:      contracts.ProfileJSONVersion,
+		Auth:         contracts.AuthModeApp,
+		AppID:        "123456",
+		GitUserName:  "demo-app[bot]",
+		GitUserEmail: "4242+demo-app[bot]@users.noreply.github.com",
+		SecretSource: contracts.SecretSourceFile,
+		SecretFile:   "secrets/app.pem",
+	}
+	if err := authMgr.BindSlotCredentials(ctx, "slot-1", "acme/demo-app", fileProf, &contracts.EphemeralCredentials{ForgeSecret: kb.rsaPEM}); err != nil {
+		t.Fatalf("BindSlotCredentials failed: %v", err)
+	}
+	if tok, _, err := authMgr.MintSlotGitToken(ctx, "slot-1", "acme/demo-app", fileProf); err != nil || tok != "ghs_daemonShutdownTok777" {
+		t.Fatalf("expected pre-shutdown MintSlotGitToken to succeed, got tok=%q err=%v", tok, err)
+	}
+
+	sockDir, err := os.MkdirTemp("", "ado-sd-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+
+	leaseStub := &shutdownLeaseStub{fakeLeaseMgr: &fakeLeaseMgr{}}
+	readyCh := make(chan struct{})
+	sockPath := filepath.Join(sockDir, "s1.sock")
+	handlers := &DaemonHandlers{
+		Lease:    leaseStub,
+		Auth:     authMgr,
+		StateDir: stateDir,
+		onListen: func() { close(readyCh) },
+	}
+
+	daemonCtx, cancel := context.WithCancel(ctx)
+	doneCh := make(chan error, 1)
+	go func() {
+		doneCh <- runDaemonWithHandlers(daemonCtx, sockPath, handlers)
+	}()
+
+	select {
+	case <-readyCh:
+	case e := <-doneCh:
+		t.Fatalf("runDaemonWithHandlers exited before ready: %v", e)
+	}
+
+	// Exercise IPC boundary credential clearing on MethodAcquire and MethodResume before cancelling daemonCtx.
+	ipcClient := operator.NewIPCClient(sockPath)
+	var acqResp contracts.AcquireResponse
+	if err := ipcClient.Call(ctx, contracts.MethodAcquire, contracts.AcquireRequest{
+		Holder:      "h1",
+		Project:     "acme/demo-app",
+		Profile:     fileProf,
+		Credentials: &contracts.EphemeralCredentials{ForgeSecret: "ephemeral-acq-secret"},
+	}, &acqResp); err != nil {
+		t.Fatalf("IPC Acquire failed: %v", err)
+	}
+	if leaseStub.acqCreds == nil || leaseStub.acqCreds.ForgeSecret != "" {
+		t.Fatalf("expected MethodAcquire to wipe EphemeralCredentials on return, got %+v", leaseStub.acqCreds)
+	}
+	var resResp contracts.ResumeResponse
+	if err := ipcClient.Call(ctx, contracts.MethodResume, contracts.ResumeRequest{
+		SlotID:      "slot-1",
+		Holder:      "h1",
+		Profile:     fileProf,
+		Credentials: &contracts.EphemeralCredentials{ForgeSecret: "ephemeral-res-secret"},
+	}, &resResp); err != nil {
+		t.Fatalf("IPC Resume failed: %v", err)
+	}
+	if leaseStub.resCreds == nil || leaseStub.resCreds.ForgeSecret != "" {
+		t.Fatalf("expected MethodResume to wipe EphemeralCredentials on return, got %+v", leaseStub.resCreds)
+	}
+
+	cancel()
+	if err := <-doneCh; err != nil {
+		t.Fatalf("runDaemonWithHandlers returned error on graceful shutdown: %v", err)
+	}
+	if leaseStub.startCalls.Load() != 1 || leaseStub.shutdownCalls.Load() != 1 {
+		t.Fatalf("expected StartCleaners=1 and Shutdown=1, got start=%d shutdown=%d", leaseStub.startCalls.Load(), leaseStub.shutdownCalls.Load())
+	}
+	if _, _, err := authMgr.MintSlotGitToken(ctx, "slot-1", "acme/demo-app", fileProf); err == nil {
+		t.Fatalf("expected bound slot credentials to be wiped after runDaemon exit")
+	}
+
+	// Fallback path: Lease without Shutdown() calls StopCleaners() and still wipes Auth slot credentials.
+	if err := authMgr.BindSlotCredentials(ctx, "slot-2", "acme/demo-app", fileProf, &contracts.EphemeralCredentials{ForgeSecret: kb.rsaPEM}); err != nil {
+		t.Fatalf("BindSlotCredentials(slot-2) failed: %v", err)
+	}
+	cleanerStub := &cleanerOnlyLeaseStub{fakeLeaseMgr: &fakeLeaseMgr{}}
+	readyCh2 := make(chan struct{})
+	sockPath2 := filepath.Join(sockDir, "s2.sock")
+	daemonCtx2, cancel2 := context.WithCancel(ctx)
+	doneCh2 := make(chan error, 1)
+	go func() {
+		doneCh2 <- runDaemonWithHandlers(daemonCtx2, sockPath2, &DaemonHandlers{
+			Lease:    cleanerStub,
+			Auth:     authMgr,
+			StateDir: stateDir,
+			onListen: func() { close(readyCh2) },
+		})
+	}()
+	select {
+	case <-readyCh2:
+	case e := <-doneCh2:
+		t.Fatalf("runDaemonWithHandlers fallback exited before ready: %v", e)
+	}
+	cancel2()
+	if err := <-doneCh2; err != nil {
+		t.Fatalf("runDaemonWithHandlers fallback returned error: %v", err)
+	}
+	if cleanerStub.stopCalls.Load() != 1 {
+		t.Fatalf("expected StopCleaners=1 on fallback lease, got %d", cleanerStub.stopCalls.Load())
+	}
+	if _, _, err := authMgr.MintSlotGitToken(ctx, "slot-2", "acme/demo-app", fileProf); err == nil {
+		t.Fatalf("expected slot-2 credentials to be wiped on fallback shutdown")
+	}
+
+	// Also verify top-level runDaemon CLI entrypoint with pre-cancelled context.
+	t.Setenv("DOCKER_BIN", filepath.Join(sockDir, "noop-docker"))
+	cancelledCtx, cancelNow := context.WithCancel(ctx)
+	cancelNow()
+	if err := runDaemon(cancelledCtx, []string{
+		"--socket", filepath.Join(sockDir, "s3.sock"),
+		"--projects-root", t.TempDir(),
+		"--state-dir", t.TempDir(),
+	}); err != nil {
+		t.Fatalf("runDaemon entrypoint failed on cancelled context: %v", err)
 	}
 }
