@@ -1,7 +1,6 @@
 package operator
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -34,9 +33,8 @@ type LeaseStore interface {
 	CleanersStatus() contracts.CleanersTelemetryV1
 }
 
-// AuthReader inspects per-project auth/signing configuration and RAM unlock state.
+// AuthReader inspects RAM credential unlock state for operator telemetry.
 type AuthReader interface {
-	ResolveAuthConfig(ctx context.Context, projectRoot string, projectKey string) (*contracts.ProjectAuthConfig, error)
 	IsRAMUnlocked(kind contracts.SecretKind, key string) bool
 }
 
@@ -168,8 +166,10 @@ func (s *Service) PoolStatus(ctx context.Context, projectFilter string) (*contra
 		cleaners = s.deps.Lease.CleanersStatus()
 	}
 
+	reqProfile, _ := contracts.ProfileAuthFromContext(ctx)
 	projMap := s.loadRegisteredProjects()
 	projRemotes := make(map[string]string)
+	projLeaseProfiles := make(map[string]contracts.LeaseRecord)
 	slots := make([]contracts.SlotTelemetryV1, 0, len(leases))
 
 	for _, l := range leases {
@@ -195,6 +195,11 @@ func (s *Service) PoolStatus(ctx context.Context, projectFilter string) (*contra
 				p.ParkedSlots++
 			}
 			projMap[l.ProjectKey] = p
+			if l.Profile != nil {
+				if prev, exists := projLeaseProfiles[l.ProjectKey]; !exists || preferLeaseProfile(prev, l) {
+					projLeaseProfiles[l.ProjectKey] = l
+				}
+			}
 			if projRemotes[l.ProjectKey] == "" {
 				for _, r := range l.Repos {
 					if r.RemoteURL != "" {
@@ -258,9 +263,9 @@ func (s *Service) PoolStatus(ctx context.Context, projectFilter string) (*contra
 			RAMObservedPeakBytes: ramObservedPeak,
 			RAMPeakBytes:         l.RAMPeakBytes,
 			RAMLimitBytes:        l.RAMLimitBytes,
-			ForwardPorts:    copyStringMap(l.ForwardPorts),
-			AllowedHosts:    append([]string(nil), l.AllowedHosts...),
-			Repos:           append([]contracts.RepoStatus(nil), l.Repos...),
+			ForwardPorts:         copyStringMap(l.ForwardPorts),
+			AllowedHosts:         append([]string(nil), l.AllowedHosts...),
+			Repos:                append([]contracts.RepoStatus(nil), l.Repos...),
 		})
 	}
 
@@ -270,13 +275,25 @@ func (s *Service) PoolStatus(ctx context.Context, projectFilter string) (*contra
 
 	projects := make([]contracts.ProjectTelemetryV1, 0, len(projMap))
 	for _, p := range projMap {
-		if projectFilter != "" && p.ProjectKey != projectFilter && p.ProjectLabel != projectFilter && p.RepoRoot != projectFilter {
+		matchesFilter := projectFilter != "" && (p.ProjectKey == projectFilter || p.ProjectLabel == projectFilter || p.RepoRoot == projectFilter)
+		if projectFilter != "" && !matchesFilter {
 			continue
 		}
-		if s.deps.Auth != nil {
+		var prof *contracts.ProjectProfile
+		if rec, ok := projLeaseProfiles[p.ProjectKey]; ok {
+			prof = rec.Profile
+		}
+		if reqProfile != nil && matchesFilter {
+			prof = reqProfile
+		}
+		if prof != nil {
+			populateAuthTelemetryFromProfile(&p, prof, s.deps.Auth)
+		} else if s.deps.Auth != nil {
 			var cfg *contracts.ProjectAuthConfig
-			if p.RepoRoot != "" {
-				if resolved, err := s.deps.Auth.ResolveAuthConfig(ctx, p.RepoRoot, p.ProjectKey); err == nil {
+			if legacy, ok := s.deps.Auth.(interface {
+				ResolveAuthConfig(context.Context, string, string) (*contracts.ProjectAuthConfig, error)
+			}); ok && p.RepoRoot != "" {
+				if resolved, err := legacy.ResolveAuthConfig(ctx, p.RepoRoot, p.ProjectKey); err == nil {
 					cfg = resolved
 				}
 			} else if remote := projRemotes[p.ProjectKey]; remote != "" {
@@ -287,30 +304,14 @@ func (s *Service) PoolStatus(ctx context.Context, projectFilter string) (*contra
 				}
 			}
 			if cfg != nil {
-				p.AuthMode = cfg.AuthMode
-				p.SecretSource = cfg.SecretSource
-				p.SecretKey = cfg.SecretKey
-				p.SigningSource = cfg.SigningSource
-				p.SigningKey = cfg.SigningKey
-			}
-		}
-		if p.AuthMode == "" && p.RepoRoot != "" {
-			populateAuthTelemetryFromAgentEnv(&p)
-		}
-		if s.deps.Auth != nil {
-			forgeKey := p.SecretKey
-			if forgeKey == "" {
-				forgeKey = p.ProjectKey
-			}
-			if p.SecretSource == "" || p.SecretSource == contracts.SecretSourceRAM {
-				p.RAMUnlocked = s.deps.Auth.IsRAMUnlocked(contracts.SecretKindForge, forgeKey)
-			}
-			signingKey := p.SigningKey
-			if signingKey == "" {
-				signingKey = p.ProjectKey
-			}
-			if p.SigningSource == contracts.SigningSourceRAM {
-				p.SigningUnlocked = s.deps.Auth.IsRAMUnlocked(contracts.SecretKindSigning, signingKey)
+				p.AuthMode, p.SecretSource, p.SecretKey = cfg.AuthMode, cfg.SecretSource, cfg.SecretKey
+				p.SigningSource, p.SigningKey = cfg.SigningSource, cfg.SigningKey
+				if p.SecretSource == contracts.SecretSourceRAM && p.SecretKey != "" {
+					p.RAMUnlocked = s.deps.Auth.IsRAMUnlocked(contracts.SecretKindForge, p.SecretKey)
+				}
+				if p.SigningSource == contracts.SigningSourceRAM && p.SigningKey != "" {
+					p.SigningUnlocked = s.deps.Auth.IsRAMUnlocked(contracts.SecretKindSigning, p.SigningKey)
+				}
 			}
 		}
 		projects = append(projects, p)
@@ -482,75 +483,55 @@ func (s *Service) loadRegisteredProjects() map[string]contracts.ProjectTelemetry
 	return out
 }
 
-func populateAuthTelemetryFromAgentEnv(p *contracts.ProjectTelemetryV1) {
-	path := filepath.Join(p.RepoRoot, ".devcontainer", "agent-devcontainer", "agent.env")
-	f, err := os.Open(path)
-	if err != nil {
+func populateAuthTelemetryFromProfile(p *contracts.ProjectTelemetryV1, prof *contracts.ProjectProfile, auth AuthReader) {
+	if p == nil || prof == nil {
 		return
 	}
-	defer f.Close()
-
-	env := make(map[string]string)
-	scanner := bufio.NewScanner(f)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
+	p.AuthMode = prof.Auth
+	p.SecretSource = prof.SecretSource
+	if prof.SecretSource == contracts.SecretSourceRAM {
+		p.SecretKey = prof.SecretKey
+		if auth != nil && prof.SecretKey != "" {
+			p.RAMUnlocked = auth.IsRAMUnlocked(contracts.SecretKindForge, prof.SecretKey)
 		}
-		if strings.HasPrefix(line, "export ") {
-			line = strings.TrimSpace(strings.TrimPrefix(line, "export "))
-		}
-		k, v, ok := strings.Cut(line, "=")
-		if !ok {
-			continue
-		}
-		env[strings.TrimSpace(k)] = strings.Trim(strings.TrimSpace(v), `"'`)
+	} else {
+		p.SecretKey, p.RAMUnlocked = "", false
 	}
-
-	if v := strings.ToLower(strings.TrimSpace(env["FORGE_AUTH"])); v == string(contracts.AuthModeToken) || v == string(contracts.AuthModeApp) {
-		p.AuthMode = contracts.AuthMode(v)
-	}
-	if p.SecretSource == "" {
-		switch strings.ToLower(strings.TrimSpace(env["FORGE_SECRET_SOURCE"])) {
-		case string(contracts.SecretSourceFile):
-			p.SecretSource = contracts.SecretSourceFile
-		case "", string(contracts.SecretSourceRAM):
-			p.SecretSource = contracts.SecretSourceRAM
-		}
-	}
-	if p.SecretSource == contracts.SecretSourceRAM && p.SecretKey == "" {
-		if k := strings.TrimSpace(env["FORGE_SECRET_KEY"]); k != "" {
-			p.SecretKey = k
-		} else {
-			p.SecretKey = p.ProjectKey
-		}
-	}
-	if p.SigningSource == "" {
-		switch strings.ToLower(strings.TrimSpace(env["GIT_SIGNING_SOURCE"])) {
-		case string(contracts.SigningSourceRAM):
-			p.SigningSource = contracts.SigningSourceRAM
-		case string(contracts.SigningSourceFile):
-			p.SigningSource = contracts.SigningSourceFile
-		case string(contracts.SigningSourceAuto):
-			p.SigningSource = contracts.SigningSourceAuto
-		case "":
-			switch {
-			case strings.TrimSpace(env["GIT_SIGNING_KEY"]) != "":
-				p.SigningSource = contracts.SigningSourceRAM
-			case strings.TrimSpace(env["GIT_SIGNING_KEY_FILE"]) != "":
-				p.SigningSource = contracts.SigningSourceFile
-			default:
-				p.SigningSource = contracts.SigningSourceAuto
+	if prof.Auth == contracts.AuthModeToken {
+		p.SigningSource = prof.SigningSource
+		if prof.SigningSource == contracts.SigningSourceRAM {
+			p.SigningKey = prof.SigningKey
+			if auth != nil && prof.SigningKey != "" {
+				p.SigningUnlocked = auth.IsRAMUnlocked(contracts.SecretKindSigning, prof.SigningKey)
 			}
-		}
-	}
-	if p.SigningSource == contracts.SigningSourceRAM && p.SigningKey == "" {
-		if k := strings.TrimSpace(env["GIT_SIGNING_KEY"]); k != "" {
-			p.SigningKey = k
 		} else {
-			p.SigningKey = p.ProjectKey
+			p.SigningKey, p.SigningUnlocked = "", false
 		}
+	} else {
+		p.SigningSource, p.SigningKey, p.SigningUnlocked = "", "", false
 	}
+}
+
+func leaseProfileRank(st contracts.SlotState) int {
+	switch st {
+	case contracts.SlotStateActive, contracts.SlotStateCreating, contracts.SlotStateReleasing, contracts.SlotStateEvicting:
+		return 3
+	case contracts.SlotStateParked:
+		return 2
+	default:
+		return 1
+	}
+}
+
+func preferLeaseProfile(cur, cand contracts.LeaseRecord) bool {
+	cr, nr := leaseProfileRank(cur.State), leaseProfileRank(cand.State)
+	if nr != cr {
+		return nr > cr
+	}
+	if !cand.LastActivityAt.Equal(cur.LastActivityAt) {
+		return cand.LastActivityAt.After(cur.LastActivityAt)
+	}
+	return cand.CreatedAt.After(cur.CreatedAt)
 }
 
 func matchesProjectFilter(l contracts.LeaseRecord, filter string) bool {

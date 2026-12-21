@@ -87,6 +87,7 @@ func loadDaemonRuntimeConfig() (*daemonRuntimeConfig, error) {
 		BuildKitMaxGB:         envFloatOrDefault("BUILDKIT_MAX_GB", 20),
 		IdleLimitSec:          envInt64OrDefault("IDLE_LIMIT_SEC", 7200),
 		EphemeralIdleLimitSec: envInt64OrDefault("EPHEMERAL_IDLE_LIMIT_SEC", 900),
+		GitHubAPIBaseURL:      strings.TrimSpace(os.Getenv("ADO_GITHUB_API_BASE")),
 	}
 	if rawLim := strings.TrimSpace(os.Getenv("POOL_RAM_LIMIT")); rawLim != "" {
 		if b, err := config.ParseMemoryBytes(rawLim); err == nil && b > 0 {
@@ -144,20 +145,47 @@ func buildDaemonHandlers(cfg daemonRuntimeConfig) (*DaemonHandlers, error) {
 		DockerBin:    cfg.DockerBin,
 		CgroupParent: cgroupParent,
 	})
+	ghAPIBase := strings.TrimSpace(cfg.GitHubAPIBaseURL)
+	if ghAPIBase == "" {
+		ghAPIBase = strings.TrimSpace(os.Getenv("ADO_GITHUB_API_BASE"))
+	}
 	authMgr := auth.New(auth.Config{
-		StateDir:     cfg.StateDir,
-		RequireTmpfs: true,
+		StateDir:         cfg.StateDir,
+		RequireTmpfs:     true,
+		GitHubAPIBaseURL: ghAPIBase,
 	})
-	projMgr.SetTokenResolver(authMgr.ResolveForgeTokenForRemote)
-	projMgr.SetRepoTokenResolver(authMgr.ResolveForgeTokenForRepo)
+	mintProfileOrFallback := func(ctx context.Context, remoteOrSlug string, fallback func() (string, string, bool, error)) (string, string, bool, error) {
+		if prof, creds := contracts.ProfileAuthFromContext(ctx); prof != nil {
+			tok, _, err := authMgr.MintTokenForProfile(ctx, prof, creds, remoteOrSlug)
+			if err != nil {
+				if ee, ok := contracts.AsEngineError(err); ok && ee.Code == contracts.ErrRAMLocked {
+					return "", ee.Key, true, nil
+				}
+				return "", "", false, err
+			}
+			return tok, "", false, nil
+		}
+		return fallback()
+	}
+	projMgr.SetTokenResolver(func(ctx context.Context, remoteOrSlug string) (string, string, bool, error) {
+		return mintProfileOrFallback(ctx, remoteOrSlug, func() (string, string, bool, error) {
+			return authMgr.ResolveForgeTokenForRemote(ctx, remoteOrSlug)
+		})
+	})
+	projMgr.SetRepoTokenResolver(func(ctx context.Context, repoRoot string, remoteOrSlug string) (string, string, bool, error) {
+		return mintProfileOrFallback(ctx, remoteOrSlug, func() (string, string, bool, error) {
+			return authMgr.ResolveForgeTokenForRepo(ctx, repoRoot, remoteOrSlug)
+		})
+	})
 	gitMgr := gitops.New(gitops.Config{
 		EngineImage: cfg.EngineImage,
 	})
 	rescueMgr := rescue.New(rescue.Config{
-		StateDir:    cfg.StateDir,
-		EngineImage: cfg.EngineImage,
-		Auth:        authMgr,
-		GitOps:      gitMgr,
+		StateDir:      cfg.StateDir,
+		EngineImage:   cfg.EngineImage,
+		GitHubAPIBase: ghAPIBase,
+		Auth:          authMgr,
+		GitOps:        gitMgr,
 	})
 	leaseMgr := lease.New(lease.Dependencies{
 		StateDir:              cfg.StateDir,

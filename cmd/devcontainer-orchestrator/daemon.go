@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -40,7 +41,8 @@ type DaemonHandlers struct {
 	CgroupBase   string
 	CgroupRoot   string
 
-	quiesce rpcQuiesceGate
+	quiesce  rpcQuiesceGate
+	onListen func()
 }
 
 const (
@@ -352,6 +354,7 @@ type daemonRuntimeConfig struct {
 	BuildKitMaxGB         float64
 	IdleLimitSec          int64
 	EphemeralIdleLimitSec int64
+	GitHubAPIBaseURL      string
 }
 
 func runDaemon(ctx context.Context, args []string) error {
@@ -383,19 +386,33 @@ func runDaemon(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	return runDaemonWithHandlers(ctx, cfg.SocketPath, handlers)
+}
 
+func shutdownDaemonHandlers(h *DaemonHandlers) {
+	if h == nil {
+		return
+	}
+	if sd, ok := h.Lease.(interface{ Shutdown() }); ok {
+		sd.Shutdown()
+	} else if cleaners, ok := h.Lease.(interface{ StopCleaners() }); ok {
+		cleaners.StopCleaners()
+	}
+	if authV3, ok := h.Auth.(contracts.AuthProviderV3); ok && authV3 != nil {
+		authV3.ClearAllSlotCredentials()
+	}
+}
+
+func runDaemonWithHandlers(ctx context.Context, socketPath string, handlers *DaemonHandlers) error {
 	if handlers.Lease != nil {
 		if err := handlers.Lease.ReconcileStartup(ctx); err != nil {
 			return contracts.WrapError(contracts.ErrInternal, "startup reconciliation failed", err)
 		}
-		if cleaners, ok := handlers.Lease.(interface {
-			StartCleaners(context.Context)
-			StopCleaners()
-		}); ok {
+		if cleaners, ok := handlers.Lease.(interface{ StartCleaners(context.Context) }); ok {
 			cleaners.StartCleaners(ctx)
-			defer cleaners.StopCleaners()
 		}
 	}
+	defer shutdownDaemonHandlers(handlers)
 	discoverProjectCacheVolumes(ctx, handlers)
 
 	var bgWG sync.WaitGroup
@@ -435,7 +452,7 @@ func runDaemon(ctx context.Context, args []string) error {
 		}()
 	}
 
-	err = serveIPC(ctx, cfg.SocketPath, handlers)
+	err := serveIPC(ctx, socketPath, handlers)
 	bgWG.Wait()
 	return err
 }
@@ -457,6 +474,9 @@ func serveIPC(ctx context.Context, socketPath string, handlers *DaemonHandlers) 
 	if err := os.Chmod(socketPath, 0o600); err != nil {
 		_ = ln.Close()
 		return contracts.WrapError(contracts.ErrInternal, "chmod unix socket 0600", err)
+	}
+	if handlers != nil && handlers.onListen != nil {
+		handlers.onListen()
 	}
 	defer func() {
 		handlers.quiesce.disable()
@@ -589,6 +609,7 @@ func dispatchIPC(ctx context.Context, daemonCtx context.Context, h *DaemonHandle
 		if err := unmarshal(&in); err != nil {
 			return nil, err
 		}
+		defer clearDaemonCredentials(in.Credentials)
 		if h.Cache != nil {
 			h.Cache.TriggerAsync(daemonCtx)
 		}
@@ -617,6 +638,7 @@ func dispatchIPC(ctx context.Context, daemonCtx context.Context, h *DaemonHandle
 		if err := unmarshal(&in); err != nil {
 			return nil, err
 		}
+		defer clearDaemonCredentials(in.Credentials)
 		if h.Cache != nil {
 			h.Cache.TriggerAsync(daemonCtx)
 		}
@@ -634,6 +656,7 @@ func dispatchIPC(ctx context.Context, daemonCtx context.Context, h *DaemonHandle
 		if err := unmarshal(&in); err != nil {
 			return nil, err
 		}
+		defer clearDaemonCredentials(in.Credentials)
 		if isMutatingFSOp(in.Op) && in.SlotID != "" && in.SlotID != "@main" {
 			if auth, ok := h.Lease.(interface {
 				AuthorizeMutation(slotID, sessionID string, operator bool) error
@@ -661,6 +684,12 @@ func dispatchIPC(ctx context.Context, daemonCtx context.Context, h *DaemonHandle
 		var in contracts.StatusRequest
 		if err := unmarshal(&in); err != nil {
 			return nil, err
+		}
+		if in.Profile != nil {
+			if err := contracts.ValidateProjectProfile(in.Profile); err != nil {
+				return nil, err
+			}
+			ctx = contracts.WithProfileAuth(ctx, in.Profile, nil)
 		}
 		filter := strings.TrimSpace(in.Project)
 		if filter != "" && h.Project != nil {
@@ -718,7 +747,8 @@ func dispatchIPC(ctx context.Context, daemonCtx context.Context, h *DaemonHandle
 		if err := unmarshal(&in); err != nil {
 			return nil, err
 		}
-		return h.Project.Init(ctx, in)
+		defer clearDaemonCredentials(in.Credentials)
+		return h.Project.Init(contracts.WithProfileAuth(ctx, in.Profile, in.Credentials), in)
 
 	case contracts.MethodProjectCreate:
 		var in contracts.ProjectCreateRequest
@@ -732,11 +762,22 @@ func dispatchIPC(ctx context.Context, daemonCtx context.Context, h *DaemonHandle
 		if err := unmarshal(&in); err != nil {
 			return nil, err
 		}
+		defer clearDaemonCredentials(in.Credentials)
 		cloner, ok := h.Project.(contracts.ProjectCloner)
 		if !ok || cloner == nil {
 			return nil, contracts.NewError(contracts.ErrInternal, "project manager does not support project_clone")
 		}
-		return cloner.Clone(ctx, in)
+		if in.Profile == nil {
+			if legacy, ok := h.Project.(interface {
+				HasTransitionalRemoteAuth(context.Context, string) bool
+			}); !ok || !legacy.HasTransitionalRemoteAuth(ctx, in.Repo) {
+				return nil, contracts.NewError(contracts.ErrIdentityMissing, "identity profile is required for project_clone").
+					WithHint("Configure .devcontainer/agent-devcontainer/profile.json with 'profile init', or pass explicit profile flags to project_clone.")
+			}
+		} else if err := contracts.ValidateProjectProfile(in.Profile); err != nil {
+			return nil, err
+		}
+		return cloner.Clone(contracts.WithProfileAuth(ctx, in.Profile, in.Credentials), in)
 
 	case contracts.MethodProjectSync:
 		var in contracts.ProjectSyncRequest
@@ -769,23 +810,24 @@ func dispatchIPC(ctx context.Context, daemonCtx context.Context, h *DaemonHandle
 		if key == "" && projectRef == "" {
 			return nil, contracts.NewError(contracts.ErrInvalidArgument, "key or project is required for auth-unlock")
 		}
-		if key != "" && projectRef != "" {
-			return nil, contracts.NewError(contracts.ErrInvalidArgument, "specify either key or project for auth-unlock, not both")
-		}
 		if strings.TrimSpace(in.Token) == "" {
 			return nil, contracts.NewError(contracts.ErrInvalidArgument, "secret on stdin cannot be empty")
 		}
 
 		var projectKey, projectLabel string
 		resolvedKey := key
-		if projectRef != "" {
+		if key != "" {
+			if projectRef != "" && h.Project != nil {
+				if id, err := resolveProjectIdentity(ctx, h.Project, projectRef); err == nil && id != nil {
+					projectKey, projectLabel = id.ProjectKey, id.ProjectLabel
+				}
+			}
+		} else if projectRef != "" {
 			id, err := resolveProjectIdentity(ctx, h.Project, projectRef)
 			if err != nil {
 				return nil, err
 			}
-			projectKey = id.ProjectKey
-			projectLabel = id.ProjectLabel
-			resolvedKey = id.ProjectKey
+			projectKey, projectLabel, resolvedKey = id.ProjectKey, id.ProjectLabel, id.ProjectKey
 			if h.Auth != nil && id.CanonicalRoot != "" {
 				cfg, cfgErr := h.Auth.ResolveAuthConfig(ctx, id.CanonicalRoot, id.ProjectKey)
 				if cfgErr != nil {
@@ -850,11 +892,27 @@ func dispatchIPC(ctx context.Context, daemonCtx context.Context, h *DaemonHandle
 		}
 		return map[string]any{"purged": true, "archive_id": in.ArchiveID}, nil
 
+	case contracts.MethodProfileInit:
+		var in contracts.ProfileInitRequest
+		if err := unmarshal(&in); err != nil {
+			return nil, err
+		}
+		defer clearDaemonCredentials(in.Credentials)
+		authV3, ok := h.Auth.(contracts.AuthProviderV3)
+		if !ok || authV3 == nil {
+			return nil, contracts.NewError(contracts.ErrInternal, "auth v3 provider is not configured")
+		}
+		if len(in.TargetRepos) == 0 && strings.TrimSpace(in.Project) != "" {
+			in.TargetRepos = collectDaemonTargetRepos(ctx, h, in.Project, nil, nil, true)
+		}
+		return authV3.InitProfile(ctx, in)
+
 	case contracts.MethodDoctor:
 		var in contracts.DoctorRequest
 		if err := unmarshal(&in); err != nil {
 			return nil, err
 		}
+		defer clearDaemonCredentials(in.Credentials)
 		return runDoctorChecks(ctx, h, in), nil
 
 	default:
@@ -880,18 +938,86 @@ func resolveProjectIdentity(ctx context.Context, pm contracts.ProjectManager, ke
 	return pm.ResolveIdentity(ctx, keyOrLabel)
 }
 
+var daemonGitHubRemoteRe = regexp.MustCompile(`(?i)^(?:ado::)?(?:(?:https?|ssh)://(?:[^@/]+@)?(?:github\.com|[^/]+/github)/|(?:[^@/:]+@)?github\.com[:/])([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?$`)
+var daemonGitHubSlugRe = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
+
+func clearDaemonCredentials(creds *contracts.EphemeralCredentials) {
+	if creds != nil {
+		*creds = contracts.EphemeralCredentials{}
+	}
+}
+
+func collectDaemonTargetRepos(ctx context.Context, h *DaemonHandlers, projectRef string, id *contracts.ProjectIdentity, disc *contracts.DiscoveredConfig, resolve bool) []string {
+	trimmed := strings.TrimSpace(projectRef)
+	if id == nil && resolve && trimmed != "" && h != nil && h.Project != nil {
+		id, _ = resolveProjectIdentity(ctx, h.Project, trimmed)
+	}
+	var targets []string
+	if id != nil && id.CanonicalRoot != "" {
+		if slug := readDaemonGitHubSlug(id.CanonicalRoot); slug != "" {
+			targets = append(targets, slug)
+		}
+		if disc == nil && resolve && h != nil && h.ConfigLoader != nil {
+			disc, _ = h.ConfigLoader.Discover(ctx, id.CanonicalRoot, "")
+		}
+	}
+	if len(targets) == 0 {
+		if m := daemonGitHubRemoteRe.FindStringSubmatch(trimmed); len(m) == 3 {
+			targets = append(targets, m[1]+"/"+m[2])
+		} else if daemonGitHubSlugRe.MatchString(trimmed) {
+			targets = append(targets, trimmed)
+		}
+	}
+	if disc != nil {
+		for _, extra := range disc.AdditionalRepos {
+			if extra.RepoSlug != "" {
+				targets = append(targets, extra.RepoSlug)
+			}
+		}
+	}
+	return targets
+}
+
+func readDaemonGitHubSlug(repoRoot string) string {
+	raw, err := os.ReadFile(filepath.Join(repoRoot, ".git", "config"))
+	if err != nil {
+		return ""
+	}
+	inOrigin := false
+	for _, rawLine := range strings.Split(string(raw), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+			inOrigin = strings.EqualFold(line, `[remote "origin"]`)
+			continue
+		}
+		if inOrigin && strings.HasPrefix(strings.ToLower(line), "url") {
+			if k, v, ok := strings.Cut(line, "="); ok && strings.TrimSpace(strings.ToLower(k)) == "url" {
+				if m := daemonGitHubRemoteRe.FindStringSubmatch(strings.TrimSpace(v)); len(m) == 3 {
+					return m[1] + "/" + m[2]
+				}
+			}
+		}
+	}
+	return ""
+}
+
 func runDoctorChecks(ctx context.Context, h *DaemonHandlers, req contracts.DoctorRequest) *contracts.DoctorResponse {
+	defer clearDaemonCredentials(req.Credentials)
 	resp := &contracts.DoctorResponse{OK: true}
-	add := func(name, status, msg, hint string) {
+	addCode := func(name, status string, code contracts.ErrorCode, msg, hint string) {
 		if status == "fail" {
 			resp.OK = false
 		}
 		resp.Checks = append(resp.Checks, contracts.DoctorCheck{
 			Name:    name,
 			Status:  status,
+			Code:    code,
 			Message: msg,
 			Hint:    hint,
 		})
+	}
+	add := func(name, status, msg, hint string) {
+		addCode(name, status, "", msg, hint)
 	}
 
 	// 1. Docker socket / CLI connectivity
@@ -935,62 +1061,135 @@ func runDoctorChecks(ctx context.Context, h *DaemonHandlers, req contracts.Docto
 		}
 	}
 
-	// 4. Project-specific auth, file modes, config validator, and optional --live check
-	if strings.TrimSpace(req.Project) != "" && h.Project != nil {
-		id, err := resolveProjectIdentity(ctx, h.Project, req.Project)
+	// 4. Project-specific auth, config validator, and cached/live profile verification
+	trimmedProj := strings.TrimSpace(req.Project)
+	var id *contracts.ProjectIdentity
+	if trimmedProj != "" && h.Project != nil {
+		var err error
+		id, err = resolveProjectIdentity(ctx, h.Project, trimmedProj)
 		if err != nil {
-			add("project_identity", "fail", err.Error(), "Verify the project path, owner/repo slug, sticky label, or 8-hex key.")
-			return resp
+			code := contracts.ErrProjectNotFound
+			if ee, ok := contracts.AsEngineError(err); ok && ee.Code != "" {
+				code = ee.Code
+			}
+			addCode("project_identity", "fail", code, err.Error(), "Verify the project path, owner/repo slug, sticky label, or 8-hex key.")
+			if req.Profile == nil && req.ProfileLoadError == nil {
+				return resp
+			}
+		} else {
+			add("project_identity", "ok", fmt.Sprintf("%s (%s)", id.ProjectLabel, id.ProjectKey), "")
 		}
-		add("project_identity", "ok", fmt.Sprintf("%s (%s)", id.ProjectLabel, id.ProjectKey), "")
+	}
 
-		if h.Auth != nil {
-			cfg, aErr := h.Auth.ResolveAuthConfig(ctx, id.CanonicalRoot, id.ProjectKey)
-			if aErr != nil {
-				hint := "Configure STATE_DIR/profiles.json or optional .devcontainer/agent-devcontainer/agent.env (mode 0600)."
-				if ee, ok := contracts.AsEngineError(aErr); ok && ee.Hint != "" {
+	var disc *contracts.DiscoveredConfig
+	var discErr error
+	if id != nil && h.ConfigLoader != nil {
+		disc, discErr = h.ConfigLoader.Discover(ctx, id.CanonicalRoot, "")
+	}
+
+	if req.ProfileLoadError != nil {
+		code := req.ProfileLoadError.Code
+		if code == "" {
+			code = contracts.ErrInvalidArgument
+		}
+		hint := req.ProfileLoadError.Hint
+		if hint == "" {
+			hint = contracts.DefaultHint(code)
+		}
+		if hint == "" {
+			hint = "Run 'devcontainer-orchestrator profile init' to generate a valid .devcontainer/agent-devcontainer/profile.json."
+		}
+		addCode("auth_profile", "fail", code, req.ProfileLoadError.Message, hint)
+	} else if req.Profile != nil {
+		if authV3, ok := h.Auth.(contracts.AuthProviderV3); ok && authV3 != nil {
+			targetRepos := collectDaemonTargetRepos(ctx, h, trimmedProj, id, disc, false)
+			verified, vErr := authV3.VerifyProfile(ctx, req.Profile, req.Credentials, targetRepos, req.Live)
+			if vErr != nil {
+				code, msg, hint := contracts.ErrAuthFailed, vErr.Error(), ""
+				if ee, ok := contracts.AsEngineError(vErr); ok {
+					if ee.Code != "" {
+						code = ee.Code
+					}
+					if ee.Message != "" {
+						msg = ee.Message
+					}
 					hint = ee.Hint
 				}
-				add("auth_identity", "fail", aErr.Error(), hint)
-			} else if cfg != nil {
-				ramUnlocked := cfg.SecretSource == contracts.SecretSourceRAM && h.Auth.IsRAMUnlocked(contracts.SecretKindForge, cfg.SecretKey)
-				signingUnlocked := cfg.SigningSource == contracts.SigningSourceRAM && h.Auth.IsRAMUnlocked(contracts.SecretKindSigning, cfg.SigningKey)
+				if hint == "" {
+					hint = contracts.DefaultHint(code)
+				}
+				addCode("auth_profile", "fail", code, msg, hint)
+			} else {
+				ramUnlocked := req.Profile.SecretSource == contracts.SecretSourceRAM && authV3.IsRAMUnlocked(contracts.SecretKindForge, req.Profile.SecretKey)
+				signingUnlocked := req.Profile.Auth == contracts.AuthModeToken && req.Profile.SigningSource == contracts.SigningSourceRAM && authV3.IsRAMUnlocked(contracts.SecretKindSigning, req.Profile.SigningKey)
 				add(
-					"auth_identity",
+					"auth_profile",
 					"ok",
 					fmt.Sprintf(
-						"identity %s <%s>, auth_mode=%s, secret_source=%s, secret_key=%s, ram_unlocked=%v, signing_source=%s, signing_key=%s, signing_unlocked=%v",
-						cfg.GitUserName, cfg.GitUserEmail, cfg.AuthMode, cfg.SecretSource, cfg.SecretKey, ramUnlocked, cfg.SigningSource, cfg.SigningKey, signingUnlocked,
+						"verified %s <%s> (@%s), auth_mode=%s, secret_source=%s, secret_key=%s, ram_unlocked=%v, signing_source=%s, signing_key=%s, signing_unlocked=%v",
+						req.Profile.GitUserName, req.Profile.GitUserEmail, verified.Login, req.Profile.Auth, req.Profile.SecretSource, req.Profile.SecretKey, ramUnlocked, req.Profile.SigningSource, req.Profile.SigningKey, signingUnlocked,
 					),
 					"",
 				)
-				if cfg.SecretSource == contracts.SecretSourceRAM && !ramUnlocked {
-					add("auth_ram", "warn", fmt.Sprintf("RAM forge secret %q is locked", cfg.SecretKey), "Run `devcontainer-orchestrator auth-unlock --key "+cfg.SecretKey+"`.")
+			}
+		}
+	} else if id != nil && h.Auth != nil {
+		cfg, aErr := h.Auth.ResolveAuthConfig(ctx, id.CanonicalRoot, id.ProjectKey)
+		if aErr != nil && contracts.IsCode(aErr, contracts.ErrIdentityMissing) {
+			addCode(
+				"auth_profile",
+				"fail",
+				contracts.ErrIdentityMissing,
+				"missing .devcontainer/agent-devcontainer/profile.json",
+				"Run 'devcontainer-orchestrator profile init' to create .devcontainer/agent-devcontainer/profile.json.",
+			)
+		} else if aErr != nil {
+			code, hint := contracts.ErrAuthFailed, "Run 'devcontainer-orchestrator profile init' to configure project authentication."
+			if ee, ok := contracts.AsEngineError(aErr); ok {
+				if ee.Code != "" {
+					code = ee.Code
 				}
-				if cfg.SigningSource == contracts.SigningSourceRAM && !signingUnlocked {
-					add("signing_ram", "warn", fmt.Sprintf("RAM signing key %q is locked", cfg.SigningKey), "Run `devcontainer-orchestrator auth-unlock --key "+cfg.SigningKey+" --kind signing`.")
+				if ee.Hint != "" {
+					hint = ee.Hint
+				}
+			}
+			addCode("auth_identity", "fail", code, aErr.Error(), hint)
+		} else if cfg != nil {
+			ramUnlocked := cfg.SecretSource == contracts.SecretSourceRAM && h.Auth.IsRAMUnlocked(contracts.SecretKindForge, cfg.SecretKey)
+			signingUnlocked := cfg.SigningSource == contracts.SigningSourceRAM && h.Auth.IsRAMUnlocked(contracts.SecretKindSigning, cfg.SigningKey)
+			add(
+				"auth_identity",
+				"ok",
+				fmt.Sprintf(
+					"identity %s <%s>, auth_mode=%s, secret_source=%s, secret_key=%s, ram_unlocked=%v, signing_source=%s, signing_key=%s, signing_unlocked=%v",
+					cfg.GitUserName, cfg.GitUserEmail, cfg.AuthMode, cfg.SecretSource, cfg.SecretKey, ramUnlocked, cfg.SigningSource, cfg.SigningKey, signingUnlocked,
+				),
+				"",
+			)
+			if cfg.SecretSource == contracts.SecretSourceRAM && !ramUnlocked {
+				add("auth_ram", "warn", fmt.Sprintf("RAM forge secret %q is locked", cfg.SecretKey), "Run `devcontainer-orchestrator auth-unlock --key "+cfg.SecretKey+"`.")
+			}
+			if cfg.SigningSource == contracts.SigningSourceRAM && !signingUnlocked {
+				add("signing_ram", "warn", fmt.Sprintf("RAM signing key %q is locked", cfg.SigningKey), "Run `devcontainer-orchestrator auth-unlock --key "+cfg.SigningKey+" --kind signing`.")
+			}
+			if req.Live {
+				chk, lErr := h.Auth.DoctorLive(ctx, id.CanonicalRoot, id.ProjectKey)
+				if lErr != nil {
+					add("forge_live", "fail", lErr.Error(), "Unlock RAM credentials with 'devcontainer-orchestrator auth-unlock' or verify forge access.")
+				} else if chk != nil {
+					add(chk.Name, chk.Status, chk.Message, chk.Hint)
 				}
 			}
 		}
+	}
 
-		if h.ConfigLoader != nil && h.Validator != nil {
-			disc, dErr := h.ConfigLoader.Discover(ctx, id.CanonicalRoot, "")
-			if dErr != nil {
-				add("config_discovery", "fail", dErr.Error(), "Run devcontainer-orchestrator init --project "+id.CanonicalRoot)
-			} else if _, vErr := h.Validator.ValidateStatic(ctx, disc); vErr != nil {
-				add("config_validation", "fail", vErr.Error(), "Remove disallowed host mounts, privileged flags, or plaintext secrets.")
-			} else {
-				add("config_validation", "ok", "static security validation passed", "")
-			}
-		}
-
-		if req.Live && h.Auth != nil {
-			chk, lErr := h.Auth.DoctorLive(ctx, id.CanonicalRoot, id.ProjectKey)
-			if lErr != nil {
-				add("forge_live", "fail", lErr.Error(), "Unlock pin-vault or verify forge credentials.")
-			} else if chk != nil {
-				add(chk.Name, chk.Status, chk.Message, chk.Hint)
-			}
+	if id != nil && h.ConfigLoader != nil && h.Validator != nil {
+		if discErr != nil {
+			add("config_discovery", "fail", discErr.Error(), "Run devcontainer-orchestrator init --project "+id.CanonicalRoot)
+		} else if _, vErr := h.Validator.ValidateStatic(ctx, disc); vErr != nil {
+			add("config_validation", "fail", vErr.Error(), "Remove disallowed host mounts, privileged flags, or plaintext secrets.")
+		} else {
+			add("config_validation", "ok", "static security validation passed", "")
 		}
 	}
 
