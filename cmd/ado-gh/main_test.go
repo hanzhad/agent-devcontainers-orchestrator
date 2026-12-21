@@ -258,17 +258,182 @@ func TestADOGH_PRLifecycleAndAPI(t *testing.T) {
 }
 
 func TestADOGH_AutoDetectGatewayFromGitConfig(t *testing.T) {
-	cli, _, _ := newTestCLI(t, "", func(args ...string) (string, error) {
-		if strings.Join(args, " ") == "config --list" {
-			return "user.name=agent\nurl.http://gateway-slot-99:3129/github/.insteadof=https://github.com/\n", nil
+	cases := []struct {
+		name      string
+		gitConfig string
+		wantURL   string
+		wantErr   bool
+	}{
+		{
+			name:      "token mode http gateway insteadOf",
+			gitConfig: "user.name=agent\nurl.http://gateway-slot-99:3129/github/.insteadof=https://github.com/\n",
+			wantURL:   "http://gateway-slot-99:3129/api",
+		},
+		{
+			name:      "app mode ado:: prefix gateway insteadOf",
+			gitConfig: "user.name=demo-app[bot]\nurl.ado::http://gateway-slot-42:3129/github/.insteadof=https://github.com/\n",
+			wantURL:   "http://gateway-slot-42:3129/api",
+		},
+		{
+			name:      "app mode uppercase ADO:: prefix gateway insteadOf",
+			gitConfig: "url.ADO::http://gateway-slot-7a:3129/github/.insteadof=git@github.com:\n",
+			wantURL:   "http://gateway-slot-7a:3129/api",
+		},
+		{
+			name:      "non-gateway insteadOf rejected",
+			gitConfig: "url.https://mirror.example.com/github/.insteadof=https://github.com/\n",
+			wantErr:   true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cli, _, _ := newTestCLI(t, "", func(args ...string) (string, error) {
+				if strings.Join(args, " ") == "config --list" {
+					return tc.gitConfig, nil
+				}
+				return "", nil
+			})
+			got, err := cli.resolveAPIBaseURL()
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("resolveAPIBaseURL succeeded with %q, want error", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("resolveAPIBaseURL failed: %v", err)
+			}
+			if got != tc.wantURL {
+				t.Fatalf("resolveAPIBaseURL = %q, want %q", got, tc.wantURL)
+			}
+		})
+	}
+}
+
+func TestADOGH_ParseOwnerRepoSlug_ADOPrefixBVA(t *testing.T) {
+	cases := []struct {
+		name      string
+		raw       string
+		wantOwner string
+		wantRepo  string
+		wantErr   bool
+	}{
+		{
+			name:      "ado:: gateway github URL with .git",
+			raw:       "ado::http://gateway-slot-7:3129/github/acme/demo-app.git",
+			wantOwner: "acme",
+			wantRepo:  "demo-app",
+		},
+		{
+			name:      "uppercase ADO:: gateway github URL without .git",
+			raw:       "ADO::http://gateway-slot-7:3129/github/acme/demo-app",
+			wantOwner: "acme",
+			wantRepo:  "demo-app",
+		},
+		{
+			name:      "ado:: https github URL",
+			raw:       "ado::https://github.com/acme/demo-app.git",
+			wantOwner: "acme",
+			wantRepo:  "demo-app",
+		},
+		{
+			name:      "ado:: git@ scp-like SSH URL",
+			raw:       "ado::git@github.com:acme/demo-app.git",
+			wantOwner: "acme",
+			wantRepo:  "demo-app",
+		},
+		{
+			name:      "ado:: ssh:// URL",
+			raw:       "ado::ssh://git@github.com/acme/demo-app.git",
+			wantOwner: "acme",
+			wantRepo:  "demo-app",
+		},
+		{
+			name:      "ado:: owner/repo shorthand",
+			raw:       "ado::acme/demo-app",
+			wantOwner: "acme",
+			wantRepo:  "demo-app",
+		},
+		{
+			name:    "bare ado:: prefix rejected",
+			raw:     "ado::",
+			wantErr: true,
+		},
+		{
+			name:    "ado:: missing repo segment rejected",
+			raw:     "ado::http://gateway-slot-7:3129/github/acme",
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			owner, repo, err := parseOwnerRepoSlug(tc.raw)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("parseOwnerRepoSlug(%q) = (%q, %q), want error", tc.raw, owner, repo)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseOwnerRepoSlug(%q) unexpected error: %v", tc.raw, err)
+			}
+			if owner != tc.wantOwner || repo != tc.wantRepo {
+				t.Fatalf("parseOwnerRepoSlug(%q) = (%q, %q), want (%q, %q)", tc.raw, owner, repo, tc.wantOwner, tc.wantRepo)
+			}
+		})
+	}
+
+	// Seam check: gh auth status in app mode resolves ado:: rewritten origin remote.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/user":
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, `{"message":"Resource not accessible by integration"}`)
+		case "/api/repos/acme/demo-app":
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"default_branch":"main"}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cli, out, errBuf := newTestCLI(t, srv.URL+"/api", func(args ...string) (string, error) {
+		if strings.Join(args, " ") == "remote get-url origin" {
+			return "ado::http://gateway-slot-7:3129/github/acme/demo-app.git", nil
 		}
 		return "", nil
 	})
-	got, err := cli.resolveAPIBaseURL()
-	if err != nil {
-		t.Fatalf("resolveAPIBaseURL failed: %v", err)
+	if code := cli.run([]string{"auth", "status"}); code != 0 {
+		t.Fatalf("auth status with ado:: origin failed: code=%d err=%q", code, errBuf.String())
 	}
-	if got != "http://gateway-slot-99:3129/api" {
-		t.Fatalf("resolveAPIBaseURL = %q, want http://gateway-slot-99:3129/api", got)
+	want := "github.com\n  Logged in to github.com (gateway-authenticated app/token; repo acme/demo-app)\n"
+	if out.String() != want {
+		t.Fatalf("auth status stdout = %q, want %q", out.String(), want)
+	}
+}
+
+func TestADOGH_IsGitRemoteADOInvocation(t *testing.T) {
+	cases := []struct {
+		arg0 string
+		want bool
+	}{
+		{arg0: "git-remote-ado", want: true},
+		{arg0: "/usr/local/bin/git-remote-ado", want: true},
+		{arg0: "git-remote-ado.exe", want: true},
+		{arg0: "GIT-REMOTE-ADO.EXE", want: true},
+		{arg0: "gh", want: false},
+		{arg0: "/usr/local/bin/gh", want: false},
+		{arg0: "ado-gh", want: false},
+		{arg0: "ado-gh.exe", want: false},
+		{arg0: "git-remote-https", want: false},
+	}
+	for _, tc := range cases {
+		if got := isGitRemoteADOInvocation(tc.arg0); got != tc.want {
+			t.Fatalf("isGitRemoteADOInvocation(%q) = %v, want %v", tc.arg0, got, tc.want)
+		}
 	}
 }
