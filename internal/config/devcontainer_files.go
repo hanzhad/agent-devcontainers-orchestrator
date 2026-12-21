@@ -24,21 +24,36 @@ const (
 	MaxDevcontainerTotalBytes = 1 << 20
 )
 
-// IsForbiddenDevcontainerSecretPath reports whether relPath names a secret file (.env, *.env, .env.*, *.pem, *.key).
+// IsForbiddenDevcontainerSecretPath reports whether relPath names profile.json, a path under secrets/,
+// or a secret file (.env*, *.pem, *.key, *.token, *.pat, *.secret, id_rsa*, id_ed25519*, id_ecdsa*, container_signing*).
 func IsForbiddenDevcontainerSecretPath(relPath string) bool {
 	norm := strings.ReplaceAll(strings.TrimSpace(relPath), "\\", "/")
 	if norm == "" || norm == "." || norm == "/" {
 		return false
 	}
-	base := strings.TrimRight(strings.ToLower(path.Base(norm)), ".")
+	cleaned := path.Clean(norm)
+	for _, seg := range strings.Split(cleaned, "/") {
+		if strings.TrimRight(strings.ToLower(seg), ".") == "secrets" {
+			return true
+		}
+	}
+	base := strings.TrimRight(strings.ToLower(path.Base(cleaned)), ".")
 	if base == "" || base == "." || base == "/" {
 		return false
 	}
-	return base == ".env" ||
+	return base == "profile.json" ||
+		base == ".env" ||
 		strings.HasSuffix(base, ".env") ||
 		strings.HasPrefix(base, ".env.") ||
 		strings.HasSuffix(base, ".pem") ||
-		strings.HasSuffix(base, ".key")
+		strings.HasSuffix(base, ".key") ||
+		strings.HasSuffix(base, ".token") ||
+		strings.HasSuffix(base, ".pat") ||
+		strings.HasSuffix(base, ".secret") ||
+		strings.HasPrefix(base, "id_rsa") ||
+		strings.HasPrefix(base, "id_ed25519") ||
+		strings.HasPrefix(base, "id_ecdsa") ||
+		strings.HasPrefix(base, "container_signing")
 }
 
 // HasDevcontainerJSON reports whether files contains devcontainer.json or agent-devcontainer/devcontainer.json.
@@ -106,7 +121,7 @@ func ValidateAndSanitizeDevcontainerFiles(files map[string]string) (map[string]s
 				contracts.ErrConfigValidation,
 				fmt.Sprintf("forbidden secret file %q in devcontainer_files", cleanRel),
 			).WithLocation(cleanRel, 0, "").
-				WithHint("Remove .env, *.env, .env.*, *.pem, and *.key files from devcontainer_files; configure credentials on the daemon via profiles.json or agent.env.")
+				WithHint("Remove profile.json, secrets/, .env*, and key or token files from devcontainer_files; configure identity in .devcontainer/agent-devcontainer/profile.json.")
 		}
 
 		lower := strings.ToLower(cleanRel)
@@ -196,8 +211,8 @@ func ComputeDevcontainerSHA256(files map[string]string) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// ReadFilteredDevcontainerDir reads repoRoot/.devcontainer/ while stripping .git/ and forbidden secret files
-// (.env, *.env, .env.*, *.pem, *.key), and rejecting any symlink with ERR_PATH_ESCAPE.
+// ReadFilteredDevcontainerDir reads repoRoot/.devcontainer/ while stripping .git/, profile.json, secrets/,
+// and forbidden secret files, and rejecting any symlink with ERR_PATH_ESCAPE.
 func ReadFilteredDevcontainerDir(repoRoot string) (map[string]string, error) {
 	if strings.TrimSpace(repoRoot) == "" {
 		return map[string]string{}, nil

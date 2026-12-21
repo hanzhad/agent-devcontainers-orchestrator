@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -42,8 +43,12 @@ type GitRepoRule struct {
 // GitTokenProvider mints a fresh forge token for a specific slot on demand.
 type GitTokenProvider func(ctx context.Context, slotID string) (string, error)
 
+// GitRepoTokenProvider mints a forge token scoped to targetRepo, or the primary slot repository when targetRepo is empty.
+type GitRepoTokenProvider func(ctx context.Context, slotID, targetRepo string) (string, error)
+
 type gitPolicyFilePayload struct {
-	Repos []GitRepoRule `json:"repos"`
+	AuthMode contracts.AuthMode `json:"auth_mode,omitempty"`
+	Repos    []GitRepoRule      `json:"repos"`
 }
 
 type tokenBrokerResponse struct {
@@ -59,7 +64,29 @@ type tokenBroker struct {
 	closed   bool
 }
 
+func newTokenBrokerClient(sockPath string) *tokenBroker {
+	return &tokenBroker{sockPath: strings.TrimSpace(sockPath)}
+}
+
+// TokenForRepo queries GET http://unix/token?repo=<ownerRepo> over the local Unix socket without caching.
+func (b *tokenBroker) TokenForRepo(ctx context.Context, ownerRepo string) (string, error) {
+	if b == nil {
+		return "", contracts.NewError(contracts.ErrAuthFailed, "git token socket is not configured")
+	}
+	return fetchTokenFromUnixSocketForRepo(ctx, b.sockPath, ownerRepo)
+}
+
 func startTokenBroker(sockPath, slotID string, provider func(ctx context.Context, slotID string) (string, error)) (*tokenBroker, error) {
+	var repoProvider GitRepoTokenProvider
+	if provider != nil {
+		repoProvider = func(ctx context.Context, sID, _ string) (string, error) {
+			return provider(ctx, sID)
+		}
+	}
+	return startRepoTokenBroker(sockPath, slotID, repoProvider)
+}
+
+func startRepoTokenBroker(sockPath, slotID string, provider GitRepoTokenProvider) (*tokenBroker, error) {
 	if strings.TrimSpace(sockPath) == "" {
 		return nil, contracts.NewError(contracts.ErrInvalidArgument, "token broker socket path is required")
 	}
@@ -100,7 +127,8 @@ func startTokenBroker(sockPath, slotID string, provider func(ctx context.Context
 			_ = json.NewEncoder(w).Encode(tokenBrokerResponse{Error: "token provider not configured"})
 			return
 		}
-		tok, err := provider(r.Context(), slotID)
+		targetRepo := normalizeTargetRepo(r.URL.Query().Get("repo"))
+		tok, err := provider(r.Context(), slotID, targetRepo)
 		if err != nil {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusServiceUnavailable)
@@ -153,6 +181,10 @@ func (b *tokenBroker) Close() {
 }
 
 func fetchTokenFromUnixSocket(ctx context.Context, sockPath string) (string, error) {
+	return fetchTokenFromUnixSocketForRepo(ctx, sockPath, "")
+}
+
+func fetchTokenFromUnixSocketForRepo(ctx context.Context, sockPath, ownerRepo string) (string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -180,7 +212,7 @@ func fetchTokenFromUnixSocket(ctx context.Context, sockPath string) (string, err
 	backoff := initial
 
 	for {
-		tok, err, retryable := fetchTokenFromUnixSocketOnce(ctx, sockPath)
+		tok, err, retryable := fetchTokenFromUnixSocketOnce(ctx, sockPath, ownerRepo)
 		if err == nil {
 			return tok, nil
 		}
@@ -221,7 +253,7 @@ func isRetryableTokenDialError(err error) bool {
 		errors.Is(err, syscall.ECONNREFUSED)
 }
 
-func fetchTokenFromUnixSocketOnce(ctx context.Context, sockPath string) (string, error, bool) {
+func fetchTokenFromUnixSocketOnce(ctx context.Context, sockPath, ownerRepo string) (string, error, bool) {
 	dialer := &net.Dialer{Timeout: 5 * time.Second}
 	tr := &http.Transport{
 		DialContext: func(dctx context.Context, _, _ string) (net.Conn, error) {
@@ -240,7 +272,8 @@ func fetchTokenFromUnixSocketOnce(ctx context.Context, sockPath string) (string,
 		Transport: tr,
 		Timeout:   10 * time.Second,
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://unix/token", nil)
+	reqURL := "http://unix/token?repo=" + url.QueryEscape(normalizeTargetRepo(ownerRepo))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 	if err != nil {
 		return "", err, false
 	}
@@ -284,9 +317,36 @@ func shortUnixSocketPath(sockPath string) (addr string, cleanup func(), err erro
 	return fmt.Sprintf("/proc/self/fd/%d/%s", f.Fd(), base), func() { _ = f.Close() }, nil
 }
 
+func normalizeTargetRepo(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if strings.Contains(s, "/") {
+		s = strings.TrimSuffix(s, ".git")
+	}
+	return s
+}
+
+func normalizeGitAuthMode(mode contracts.AuthMode) contracts.AuthMode {
+	switch contracts.AuthMode(strings.ToLower(strings.TrimSpace(string(mode)))) {
+	case contracts.AuthModeApp:
+		return contracts.AuthModeApp
+	case contracts.AuthModeToken:
+		return contracts.AuthModeToken
+	default:
+		return ""
+	}
+}
+
 func writeGitPolicyFile(path string, repos []GitRepoRule) error {
+	return writeGitPolicyFileWithMode(path, "", repos)
+}
+
+func writeGitPolicyFileWithMode(path string, authMode contracts.AuthMode, repos []GitRepoRule) error {
 	payload := gitPolicyFilePayload{
-		Repos: normalizeGitRepoRules(repos),
+		AuthMode: normalizeGitAuthMode(authMode),
+		Repos:    normalizeGitRepoRules(repos),
 	}
 	data, err := json.MarshalIndent(payload, "", "  ")
 	if err != nil {

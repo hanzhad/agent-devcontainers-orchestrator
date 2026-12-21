@@ -99,13 +99,69 @@ func TestInitGeneratesTemplatesAndRespectsBaseConfig(t *testing.T) {
 		t.Fatalf("expected overlay devcontainer.json without overriding image, got:\n%s", string(dcBytes))
 	}
 
+	gitignoreBytes, err := os.ReadFile(filepath.Join(repo, ".devcontainer", "agent-devcontainer", ".gitignore"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gitignoreText := string(gitignoreBytes)
+	starIdx := strings.Index(gitignoreText, "\n*\n")
+	if starIdx < 0 {
+		t.Fatalf("generated .gitignore missing standalone '*' rule:\n%s", gitignoreText)
+	}
+	afterStar := gitignoreText[starIdx+3:]
+	for _, pattern := range []string{
+		"profile.json",
+		"secrets/",
+		".env",
+		"*.env",
+		".env.*",
+		"*.pem",
+		"*.key",
+		"*.token",
+		"*.pat",
+		"*.secret",
+		"id_rsa*",
+		"id_ed25519*",
+		"id_ecdsa*",
+		"container_signing*",
+	} {
+		if !strings.Contains(afterStar, pattern+"\n") {
+			t.Fatalf("generated .gitignore missing post-'*' secret rule %q:\n%s", pattern, gitignoreText)
+		}
+	}
+
 	readmeBytes, err := os.ReadFile(filepath.Join(repo, ".devcontainer", "agent-devcontainer", "README.md"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"hostRequirements.memory", "pin-vault add", "agent.env", "gh ssh-key add"} {
-		if !strings.Contains(string(readmeBytes), want) {
-			t.Fatalf("generated README.md missing %q", want)
+	readmeText := string(readmeBytes)
+	for _, want := range []string{
+		"hostRequirements.memory",
+		"profile.json",
+		"profile init --auth app",
+		"profile init --auth token",
+		"auth-unlock --key",
+		"gh ssh-key add",
+	} {
+		if !strings.Contains(readmeText, want) {
+			t.Fatalf("generated README.md missing %q:\n%s", want, readmeText)
+		}
+	}
+	agentsBytes, err := os.ReadFile(filepath.Join(repo, ".devcontainer", "agent-devcontainer", "AGENTS.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	combinedTemplates := gitignoreText + "\n" + readmeText + "\n" + string(agentsBytes)
+	for _, banned := range []string{
+		"pin" + "-vault",
+		"profiles" + ".json",
+		"agent" + ".env",
+		"SigningSource" + "Auto",
+		"FORGE" + "_",
+		"GIT_SIGNING" + "_",
+	} {
+		if strings.Contains(combinedTemplates, banned) {
+			t.Fatalf("generated templates contain banned legacy token %q", banned)
 		}
 	}
 }
@@ -393,11 +449,12 @@ func TestHostOwnershipHelpersAndPermissions(t *testing.T) {
 	}
 
 	agentDir := filepath.Join(dir, ".devcontainer", "agent-devcontainer")
-	if err := mkdirAllWithOwner(agentDir, 0o755, uid, gid, false); err != nil {
+	secretsDir := filepath.Join(agentDir, "secrets")
+	if err := mkdirAllWithOwner(secretsDir, 0o755, uid, gid, false); err != nil {
 		t.Fatalf("mkdirAllWithOwner failed: %v", err)
 	}
-	secretPath := filepath.Join(agentDir, "agent.env")
-	if err := os.WriteFile(secretPath, []byte("FORGE_AUTH=token\nFORGE_SECRET_SOURCE=ram\n"), 0o600); err != nil {
+	secretPath := filepath.Join(secretsDir, "github-app.pem")
+	if err := os.WriteFile(secretPath, []byte("TEST_PRIVATE_KEY_PLACEHOLDER\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Chmod(secretPath, 0o600); err != nil {
@@ -462,13 +519,13 @@ func TestRootWritesMatchHostUIDGID(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Sync failed: %v", err)
 	}
-	// 4. Init on pre-existing 1000:1000 repo with 0600 agent.env preserves 0600 and chowns templates.
+	// 4. Init on pre-existing 1000:1000 repo with 0600 secret file preserves 0600 and chowns templates.
 	existingRepo := filepath.Join(projectsRoot, "existing-host")
-	if err := os.MkdirAll(filepath.Join(existingRepo, ".devcontainer", "agent-devcontainer"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(existingRepo, ".devcontainer", "agent-devcontainer", "secrets"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	secretPath := filepath.Join(existingRepo, ".devcontainer", "agent-devcontainer", "agent.env")
-	if err := os.WriteFile(secretPath, []byte("FORGE_AUTH=token\nFORGE_SECRET_SOURCE=ram\n"), 0o600); err != nil {
+	secretPath := filepath.Join(existingRepo, ".devcontainer", "agent-devcontainer", "secrets", "github-app.pem")
+	if err := os.WriteFile(secretPath, []byte("TEST_PRIVATE_KEY_PLACEHOLDER\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	chownPathRecursive(existingRepo, wantUID, wantGID)
@@ -501,7 +558,7 @@ func TestRootWritesMatchHostUIDGID(t *testing.T) {
 		t.Fatal(err)
 	}
 	if info.Mode().Perm() != 0o600 {
-		t.Fatalf("agent.env mode = %#o, want 0600", info.Mode().Perm())
+		t.Fatalf("secret file mode = %#o, want 0600", info.Mode().Perm())
 	}
 }
 

@@ -3,6 +3,7 @@ package contracts
 import (
 	"context"
 	"io"
+	"time"
 )
 
 // ConfigLoader discovers, normalizes, merges, and materializes devcontainer configurations.
@@ -82,6 +83,34 @@ type AuthProvider interface {
 type ProfileAuthProvider interface {
 	ResolveAuthForRemote(ctx context.Context, remoteOrSlug string, projectKey string) (*ProjectAuthConfig, error)
 	MintGitTokenForRemote(ctx context.Context, remoteOrSlug string, projectKey string) (string, error)
+}
+
+// VerifiedIdentity captures GitHub account metadata verified against live API endpoints.
+type VerifiedIdentity struct {
+	Login      string
+	DatabaseID int64
+	GitName    string
+	GitEmail   string
+}
+
+// AuthProviderV3 extends AuthProvider with Auth v3 profile validation, GitHub API verification,
+// and RAM-only per-slot credential bindings during the Wave 1-3 transition.
+type AuthProviderV3 interface {
+	AuthProvider
+
+	LockRAM(ctx context.Context, key string) error
+
+	ValidateProfile(profile *ProjectProfile) error
+	VerifyProfile(ctx context.Context, profile *ProjectProfile, creds *EphemeralCredentials, targetRepos []string, bypassCache bool) (*VerifiedIdentity, error)
+	InitProfile(ctx context.Context, req ProfileInitRequest) (*ProfileInitResponse, error)
+
+	BindSlotCredentials(ctx context.Context, slotID string, primaryRepo string, profile *ProjectProfile, creds *EphemeralCredentials) error
+	ClearSlotCredentials(slotID string)
+	ClearAllSlotCredentials()
+
+	MintSlotGitToken(ctx context.Context, slotID string, targetRepo string, activeProfile *ProjectProfile) (string, time.Time, error)
+	MintTokenForProfile(ctx context.Context, profile *ProjectProfile, creds *EphemeralCredentials, targetRepo string) (string, time.Time, error)
+	ProvisionSlotSigningKey(ctx context.Context, slotID, containerID, remoteUser string) (string, error)
 }
 
 // GitOps manages slot repository clones, status inspection, delivery checks, and Squash & Merge detection.

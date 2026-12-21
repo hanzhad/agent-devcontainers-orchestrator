@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 )
 
@@ -19,6 +20,14 @@ type CLI struct {
 	Getenv     func(string) string
 	GitRunner  func(args ...string) (string, error)
 	HTTPClient *http.Client
+}
+
+func isGitRemoteADOInvocation(arg0 string) bool {
+	s := strings.ToLower(strings.TrimSpace(arg0))
+	if i := strings.LastIndexAny(s, `/\`); i >= 0 {
+		s = s[i+1:]
+	}
+	return s == "git-remote-ado" || s == "git-remote-ado.exe"
 }
 
 func (c *CLI) getenv(k string) string {
@@ -71,6 +80,9 @@ func main() {
 		Stdin:  os.Stdin,
 		Stdout: os.Stdout,
 		Stderr: os.Stderr,
+	}
+	if len(os.Args) > 0 && isGitRemoteADOInvocation(os.Args[0]) {
+		os.Exit(cli.runGitRemoteADO(os.Args[1:]))
 	}
 	os.Exit(cli.run(os.Args[1:]))
 }

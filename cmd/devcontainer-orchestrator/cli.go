@@ -121,6 +121,8 @@ func dispatchCLI(ctx context.Context, args []string, client contracts.EngineClie
 	case "-h", "--help", "help":
 		printUsageTo(stdout)
 		return 0, nil
+	case "profile":
+		return cliProfile(ctx, rest, getClient, stdin, stdout, stderr)
 	case "auth-unlock":
 		return cliAuthUnlock(ctx, rest, getClient, stdin, stdout)
 	case "quiesce":
@@ -547,6 +549,16 @@ func cliAuthUnlock(ctx context.Context, args []string, getClient func(string) co
 	if kind != contracts.SecretKindForge && kind != contracts.SecretKindSigning {
 		return 1, contracts.NewError(contracts.ErrInvalidArgument, fmt.Sprintf("invalid --kind %q (must be forge or signing)", *kindFlag))
 	}
+	fromProfile := false
+	if trimmedProject != "" {
+		pKey, found, err := agentapi.ResolveAuthUnlockKey(trimmedProject, "", kind)
+		if err != nil {
+			return 1, err
+		}
+		if found {
+			trimmedKey, fromProfile = pKey, true
+		}
+	}
 	raw, err := io.ReadAll(stdin)
 	if err != nil {
 		return 1, contracts.WrapError(contracts.ErrInvalidArgument, "read secret from stdin", err)
@@ -555,13 +567,14 @@ func cliAuthUnlock(ctx context.Context, args []string, getClient func(string) co
 	if strings.TrimSpace(token) == "" {
 		return 1, contracts.NewError(contracts.ErrInvalidArgument, "secret on stdin cannot be empty")
 	}
+	c, uReq := getClient(*socket), contracts.AuthUnlockRequest{Key: trimmedKey, Project: trimmedProject, Kind: kind, Token: token}
 	var resp contracts.AuthUnlockResponse
-	if err := getClient(*socket).Call(ctx, contracts.MethodAuthUnlock, contracts.AuthUnlockRequest{
-		Key:     trimmedKey,
-		Project: trimmedProject,
-		Kind:    kind,
-		Token:   token,
-	}, &resp); err != nil {
+	err = c.Call(ctx, contracts.MethodAuthUnlock, uReq, &resp)
+	if err != nil && fromProfile && contracts.IsCode(err, contracts.ErrInvalidArgument) && strings.Contains(err.Error(), "not both") {
+		uReq.Project = ""
+		err = c.Call(ctx, contracts.MethodAuthUnlock, uReq, &resp)
+	}
+	if err != nil {
 		return 1, err
 	}
 	if *jsonOut {
@@ -1058,6 +1071,18 @@ func cliOperator(ctx context.Context, args []string, getClient func(string) cont
 	}
 }
 
+func cliProfile(ctx context.Context, args []string, getClient func(string) contracts.EngineClient, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
+	if len(args) > 0 && isHelpFlag(args[0]) {
+		_, _ = fmt.Fprintln(stdout, "Usage: devcontainer-orchestrator profile init [flags]\n\nSubcommands:\n  init       Verify GitHub identity and write .devcontainer/agent-devcontainer/profile.json")
+		return 0, nil
+	}
+	if len(args) == 0 || args[0] != "init" {
+		return 1, contracts.NewError(contracts.ErrInvalidArgument, "profile subcommand 'init' is required")
+	}
+	spec, _ := agentapi.Lookup("profile_init")
+	return cliAgentAction(ctx, spec, args[1:], getClient(defaultSocket()), stdin, stdout, stderr)
+}
+
 func opStatus(ctx context.Context, args []string, getClient func(string) contracts.EngineClient, stdout io.Writer) (int, error) {
 	fsFlags := newFlagSet("operator status")
 	socket := fsFlags.String("socket", defaultSocket(), "daemon socket path")
@@ -1068,10 +1093,13 @@ func opStatus(ctx context.Context, args []string, getClient func(string) contrac
 	} else if helped {
 		return 0, nil
 	}
+	c := getClient(*socket)
+	prof, _, err := agentapi.LoadClientProfile(ctx, c, agentapi.ExecOptions{}, *project, "")
+	if err != nil {
+		return 1, err
+	}
 	var resp contracts.PoolStatusV1
-	if err := getClient(*socket).Call(ctx, contracts.MethodStatus, contracts.StatusRequest{
-		Project: *project,
-	}, &resp); err != nil {
+	if err := c.Call(ctx, contracts.MethodStatus, contracts.StatusRequest{Project: *project, Profile: prof}, &resp); err != nil {
 		return 1, err
 	}
 	return 0, writeResult(stdout, *jsonOut, resp)
@@ -1119,8 +1147,13 @@ func opAcquire(ctx context.Context, args []string, getClient func(string) contra
 	if err != nil {
 		return 1, err
 	}
+	c := getClient(*socket)
+	prof, creds, err := agentapi.LoadClientProfile(ctx, c, agentapi.ExecOptions{}, *project, "")
+	if err != nil {
+		return 1, err
+	}
 	var resp contracts.AcquireResponse
-	if err := getClient(*socket).Call(ctx, contracts.MethodAcquire, contracts.AcquireRequest{
+	if err := c.Call(ctx, contracts.MethodAcquire, contracts.AcquireRequest{
 		Project:           *project,
 		Holder:            *holder,
 		SessionID:         *session,
@@ -1135,6 +1168,8 @@ func opAcquire(ctx context.Context, args []string, getClient func(string) contra
 		InlineJSON:        *inlineJSON,
 		ConfigSource:      normConfigSource,
 		ProjectRemoteHint: strings.TrimSpace(*remoteHint),
+		Profile:           prof,
+		Credentials:       creds,
 	}, &resp); err != nil {
 		return 1, err
 	}
@@ -1229,8 +1264,17 @@ func opResume(ctx context.Context, args []string, getClient func(string) contrac
 	if target == "" && strings.TrimSpace(*slotFlag) == "" {
 		return 1, contracts.NewError(contracts.ErrInvalidArgument, "target or --slot is required")
 	}
+	c := getClient(*socket)
+	slotTarget := strings.TrimSpace(*slotFlag)
+	if slotTarget == "" {
+		slotTarget = target
+	}
+	prof, creds, err := agentapi.LoadClientProfile(ctx, c, agentapi.ExecOptions{}, *project, slotTarget)
+	if err != nil {
+		return 1, err
+	}
 	var resp contracts.ResumeResponse
-	if err := getClient(*socket).Call(ctx, contracts.MethodResume, contracts.ResumeRequest{
+	if err := c.Call(ctx, contracts.MethodResume, contracts.ResumeRequest{
 		Target:        target,
 		SlotID:        strings.TrimSpace(*slotFlag),
 		Project:       *project,
@@ -1239,6 +1283,8 @@ func opResume(ctx context.Context, args []string, getClient func(string) contrac
 		RootSessionID: *rootSession,
 		AllowHosts:    allowHosts,
 		Operator:      true,
+		Profile:       prof,
+		Credentials:   creds,
 	}, &resp); err != nil {
 		return 1, err
 	}
@@ -1358,9 +1404,16 @@ func opFS(ctx context.Context, args []string, getClient func(string) contracts.E
 		req.Project = *project
 	}
 	req.Operator = true
+	c := getClient(*socket)
+	if strings.TrimSpace(req.SlotID) == "@main" {
+		var err error
+		if req.Profile, req.Credentials, err = agentapi.LoadClientProfile(ctx, c, agentapi.ExecOptions{}, req.Project, ""); err != nil {
+			return 1, err
+		}
+	}
 
 	var resp contracts.SlotFSResponse
-	if err := getClient(*socket).Call(ctx, contracts.MethodFS, req, &resp); err != nil {
+	if err := c.Call(ctx, contracts.MethodFS, req, &resp); err != nil {
 		return 1, err
 	}
 	_ = jsonOut

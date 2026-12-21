@@ -3,6 +3,7 @@ package auth
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto"
 	"crypto/rand"
@@ -53,6 +54,9 @@ type Config struct {
 	RequireTmpfs  bool
 	TmpfsChecker  TmpfsChecker
 	GitHubAPIBase string
+
+	GitHubAPIBaseURL string
+	Now              func() time.Time
 }
 
 // Manager implements contracts.AuthProvider for agent.env validation, RAM pin-vault,
@@ -71,11 +75,19 @@ type Manager struct {
 	ramSigningKeys map[string]string
 
 	signingMu sync.Mutex
+
+	now             func() time.Time
+	slotMu, cacheMu sync.RWMutex
+	slotBindings    map[string]*slotCredentialBinding
+	slotLocked      map[string]contracts.ProjectProfile
+	verifiedCache   map[string]ttlEntry[contracts.VerifiedIdentity]
+	installCache    map[string]ttlEntry[int64]
 }
 
 var (
 	_ contracts.AuthProvider        = (*Manager)(nil)
 	_ contracts.ProfileAuthProvider = (*Manager)(nil)
+	_ contracts.AuthProviderV3      = (*Manager)(nil)
 )
 
 // New constructs an Auth Manager implementing contracts.AuthProvider and contracts.ProfileAuthProvider.
@@ -88,9 +100,9 @@ func New(cfg Config) *Manager {
 	if runner == nil {
 		runner = defaultCommandRunner
 	}
-	apiBase := strings.TrimRight(strings.TrimSpace(cfg.GitHubAPIBase), "/")
-	if apiBase == "" {
-		apiBase = defaultGitHubAPIBase
+	apiBase := cmp.Or(strings.TrimRight(strings.TrimSpace(cfg.GitHubAPIBaseURL), "/"), strings.TrimRight(strings.TrimSpace(cfg.GitHubAPIBase), "/"), defaultGitHubAPIBase)
+	if cfg.Now == nil {
+		cfg.Now = time.Now
 	}
 	runtimeDir := strings.TrimSpace(cfg.RuntimeDir)
 	if runtimeDir == "" {
@@ -118,6 +130,11 @@ func New(cfg Config) *Manager {
 		githubAPIBase:  apiBase,
 		ramTokens:      make(map[string]string),
 		ramSigningKeys: make(map[string]string),
+		now:            cfg.Now,
+		slotBindings:   make(map[string]*slotCredentialBinding),
+		slotLocked:     make(map[string]contracts.ProjectProfile),
+		verifiedCache:  make(map[string]ttlEntry[contracts.VerifiedIdentity]),
+		installCache:   make(map[string]ttlEntry[int64]),
 	}
 }
 
@@ -868,6 +885,10 @@ func (m *Manager) ProvisionSigningKey(ctx context.Context, projectRoot string, p
 		return "", contracts.NewError(contracts.ErrAuthFailed, fmt.Sprintf("unsupported signing source %q", signingSource))
 	}
 
+	return m.streamSigningMaterial(ctx, containerID, remoteUser, userEmail, privBytes, pubStr)
+}
+
+func (m *Manager) streamSigningMaterial(ctx context.Context, containerID, remoteUser, userEmail string, privBytes []byte, pubStr string) (string, error) {
 	if strings.TrimSpace(containerID) != "" {
 		user := strings.TrimSpace(remoteUser)
 		if user == "" {
@@ -1245,7 +1266,7 @@ func signRS256JWT(appID string, key *rsa.PrivateKey, now time.Time) (string, err
 	headerJSON := `{"alg":"RS256","typ":"JWT"}`
 	claims := map[string]any{
 		"iat": now.Add(-60 * time.Second).Unix(),
-		"exp": now.Add(10 * time.Minute).Unix(),
+		"exp": now.Add(9 * time.Minute).Unix(),
 		"iss": appID,
 	}
 	payloadJSON, err := json.Marshal(claims)

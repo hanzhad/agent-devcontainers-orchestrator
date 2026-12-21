@@ -196,6 +196,8 @@ func StableErrorCodes() []contracts.ErrorCode {
 		contracts.ErrRAMLocked,
 		contracts.ErrAuthFailed,
 		contracts.ErrIdentityMissing,
+		contracts.ErrIdentityMismatch,
+		contracts.ErrIdentityDrift,
 		contracts.ErrDevcontainerMissing,
 		contracts.ErrPathEscape,
 		contracts.ErrCASMismatch,
@@ -256,16 +258,32 @@ var (
 	}
 )
 
+func profileAuthParamSpecs(requireAuth bool) []ParamSpec {
+	return []ParamSpec{
+		{Name: "auth", CLIFlag: "auth", Type: ParamString, Required: requireAuth, Enum: []string{"app", "token"}, Description: "GitHub authentication mode: 'app' or 'token'"},
+		{Name: "app_id", CLIFlag: "app-id", Type: ParamString, Description: "Numeric GitHub App ID (required when auth is 'app')"},
+		{Name: "secret_source", CLIFlag: "secret-source", Type: ParamString, Required: requireAuth, Enum: []string{"ram", "file"}, Description: "Forge credential source: 'ram' or 'file'"},
+		{Name: "secret_key", CLIFlag: "secret-key", Type: ParamString, Description: "Named RAM forge key (when secret_source is 'ram')"},
+		{Name: "secret_file", CLIFlag: "secret-file", Type: ParamString, Description: "Relative forge secret file path under .devcontainer/agent-devcontainer/ (when secret_source is 'file')"},
+		{Name: "signing_source", CLIFlag: "signing-source", Type: ParamString, Enum: []string{"ram", "file"}, Description: "SSH commit signing key source: 'ram' or 'file' (when auth is 'token')"},
+		{Name: "signing_key", CLIFlag: "signing-key", Type: ParamString, Description: "Named RAM SSH signing key (when auth is 'token' and signing_source is 'ram')"},
+		{Name: "signing_file", CLIFlag: "signing-file", Type: ParamString, Description: "Relative SSH signing key file path under .devcontainer/agent-devcontainer/ (when auth is 'token' and signing_source is 'file')"},
+		{Name: "git_user_name", CLIFlag: "git-user-name", Type: ParamString, Description: "Optional Git user.name (auto-discovered on profile_init when omitted)"},
+		{Name: "git_user_email", CLIFlag: "git-user-email", Type: ParamString, Description: "Optional Git user.email (auto-discovered on profile_init when omitted)"},
+	}
+}
+
 var catalog = []ActionSpec{
 	// --- Lifecycle & mirrors ---
 	{
 		Name:              "project_clone",
 		Access:            AccessLifecycle,
-		Description:       "Clone or refresh a repository (owner/repo slug or HTTPS/SSH remote URL) into the daemon's managed project cache using configured identity profiles.",
+		Description:       "Clone or refresh a repository (owner/repo slug or HTTPS/SSH remote URL) into the daemon project cache using a verified project profile.",
 		SupportsStdinJSON: true,
-		Params: []ParamSpec{
+		Params: append([]ParamSpec{
 			{Name: "repo", CLIFlag: "repo", Type: ParamString, Required: true, Description: "Repository slug (owner/repo) or HTTPS/SSH remote URL"},
-		},
+			{Name: "profile_json", CLIFlag: "profile-json", Type: ParamString, Description: "Optional path to a profile.json file for cold-start clone"},
+		}, profileAuthParamSpecs(false)...),
 	},
 	{
 		Name:              "project_create",
@@ -280,7 +298,7 @@ var catalog = []ActionSpec{
 	{
 		Name:              "project_sync",
 		Access:            AccessLifecycle,
-		Description:       "Import a file map or tar.gz base64 archive into the daemon project root, stripping .env, *.pem, *.key, and .git/ before initializing git main.",
+		Description:       "Import a file map or tar.gz base64 archive into the daemon project root, stripping profile.json, secrets/, .env*, key files, and .git/ before initializing git main.",
 		SupportsStdinJSON: true,
 		Params: []ParamSpec{
 			{Name: "name", CLIFlag: "name", Type: ParamString, Required: true, Description: "Target project name"},
@@ -310,9 +328,18 @@ var catalog = []ActionSpec{
 		},
 	},
 	{
+		Name:              "profile_init",
+		Access:            AccessLifecycle,
+		Description:       "Verify live GitHub App or token identity via the daemon and write .devcontainer/agent-devcontainer/profile.json and .gitignore on the client workspace.",
+		SupportsStdinJSON: true,
+		Params: append([]ParamSpec{
+			{Name: "project", CLIFlag: "project", Type: ParamString, Description: "Optional client workspace directory (defaults to current directory or workspace root)"},
+		}, profileAuthParamSpecs(true)...),
+	},
+	{
 		Name:              "doctor",
 		Access:            AccessRead,
-		Description:       "Check Docker socket, cgroups v2, STATE_DIR/PROJECTS_ROOT, identity profiles, optional 0600 auth file overrides, config security validation, and optional live forge token check.",
+		Description:       "Check Docker socket, cgroups v2, STATE_DIR/PROJECTS_ROOT, profile.json and GitHub identity verification, config security validation, and optional live GitHub API check.",
 		SupportsStdinJSON: true,
 		Params: []ParamSpec{
 			paramProjectOpt,

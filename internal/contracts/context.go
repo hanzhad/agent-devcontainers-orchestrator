@@ -60,3 +60,35 @@ func GitIdentityFromContext(ctx context.Context) (string, string) {
 	}
 	return "", ""
 }
+
+type profileAuthContextKey struct{}
+
+type profileAuthContextValue struct {
+	profile *ProjectProfile
+	creds   *EphemeralCredentials
+}
+
+// WithProfileAuth attaches a transient ProjectProfile and optional EphemeralCredentials to ctx.
+func WithProfileAuth(ctx context.Context, profile *ProjectProfile, creds *EphemeralCredentials) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if profile == nil && creds == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, profileAuthContextKey{}, profileAuthContextValue{
+		profile: profile,
+		creds:   creds,
+	})
+}
+
+// ProfileAuthFromContext returns the transient ProjectProfile and EphemeralCredentials from ctx, if any.
+func ProfileAuthFromContext(ctx context.Context) (*ProjectProfile, *EphemeralCredentials) {
+	if ctx == nil {
+		return nil, nil
+	}
+	if v, ok := ctx.Value(profileAuthContextKey{}).(profileAuthContextValue); ok {
+		return v.profile, v.creds
+	}
+	return nil, nil
+}
