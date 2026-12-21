@@ -68,23 +68,6 @@ type DevcontainerRunner interface {
 	Down(ctx context.Context, slotID string, configPath string, removeVolumes bool) error
 }
 
-// AuthProvider manages project Git identity, 2-axis forge credentials, and SSH commit signing.
-type AuthProvider interface {
-	ValidateIdentity(ctx context.Context, projectRoot string) (name string, email string, mode AuthMode, err error)
-	ResolveAuthConfig(ctx context.Context, projectRoot string, projectKey string) (*ProjectAuthConfig, error)
-	UnlockRAM(ctx context.Context, kind SecretKind, key string, secret string) error
-	IsRAMUnlocked(kind SecretKind, key string) bool
-	MintGitToken(ctx context.Context, projectRoot string, projectKey string) (token string, err error)
-	ProvisionSigningKey(ctx context.Context, projectRoot string, projectKey string, containerID string, remoteUser string) (pubKey string, err error)
-	DoctorLive(ctx context.Context, projectRoot string, projectKey string) (*DoctorCheck, error)
-}
-
-// ProfileAuthProvider is an optional extension interface for resolving profile-backed auth by remote URL or owner/repo slug.
-type ProfileAuthProvider interface {
-	ResolveAuthForRemote(ctx context.Context, remoteOrSlug string, projectKey string) (*ProjectAuthConfig, error)
-	MintGitTokenForRemote(ctx context.Context, remoteOrSlug string, projectKey string) (string, error)
-}
-
 // VerifiedIdentity captures GitHub account metadata verified against live API endpoints.
 type VerifiedIdentity struct {
 	Login      string
@@ -93,12 +76,11 @@ type VerifiedIdentity struct {
 	GitEmail   string
 }
 
-// AuthProviderV3 extends AuthProvider with Auth v3 profile validation, GitHub API verification,
-// and RAM-only per-slot credential bindings during the Wave 1-3 transition.
-type AuthProviderV3 interface {
-	AuthProvider
-
+// AuthProvider manages Auth v3 project profiles, GitHub API verification, and RAM-only slot credentials.
+type AuthProvider interface {
+	UnlockRAM(ctx context.Context, kind SecretKind, key string, secret string) error
 	LockRAM(ctx context.Context, key string) error
+	IsRAMUnlocked(kind SecretKind, key string) bool
 
 	ValidateProfile(profile *ProjectProfile) error
 	VerifyProfile(ctx context.Context, profile *ProjectProfile, creds *EphemeralCredentials, targetRepos []string, bypassCache bool) (*VerifiedIdentity, error)

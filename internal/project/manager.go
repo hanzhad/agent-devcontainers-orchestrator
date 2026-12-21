@@ -47,17 +47,16 @@ var (
 
 // Manager implements contracts.ProjectManager for project identity, sticky labels, init, create, sync, and set_remote.
 type Manager struct {
-	projectsRoot      string
-	stateDir          string
-	gitExec           func(ctx context.Context, dir string, args ...string) error
-	gitCmd            func(ctx context.Context, dir string, env []string, args ...string) (string, string, error)
-	cloneBaseURL      string
-	tokenResolverMu   sync.RWMutex
-	tokenResolver     func(ctx context.Context, remoteOrSlug string) (token string, ramKey string, ramLocked bool, err error)
-	repoTokenResolver func(ctx context.Context, repoRoot string, remoteOrSlug string) (token string, ramKey string, ramLocked bool, err error)
-	repoLocksMu       sync.Mutex
-	repoLocks         map[string]*sync.Mutex
-	warnWriter        io.Writer
+	projectsRoot    string
+	stateDir        string
+	gitExec         func(ctx context.Context, dir string, args ...string) error
+	gitCmd          func(ctx context.Context, dir string, env []string, args ...string) (string, string, error)
+	cloneBaseURL    string
+	tokenResolverMu sync.RWMutex
+	tokenResolver   func(ctx context.Context, remoteOrSlug string) (token string, ramKey string, ramLocked bool, err error)
+	repoLocksMu     sync.Mutex
+	repoLocks       map[string]*sync.Mutex
+	warnWriter      io.Writer
 }
 
 type labelClaim struct {

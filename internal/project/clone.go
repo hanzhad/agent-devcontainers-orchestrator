@@ -48,17 +48,6 @@ func (m *Manager) SetTokenResolver(fn func(ctx context.Context, remoteOrSlug str
 	m.tokenResolver = fn
 }
 
-// SetRepoTokenResolver configures an optional callback that resolves RAM forge credentials
-// for an existing repository directory before fetch operations.
-func (m *Manager) SetRepoTokenResolver(fn func(ctx context.Context, repoRoot string, remoteOrSlug string) (token string, ramKey string, ramLocked bool, err error)) {
-	if m == nil {
-		return
-	}
-	m.tokenResolverMu.Lock()
-	defer m.tokenResolverMu.Unlock()
-	m.repoTokenResolver = fn
-}
-
 func (m *Manager) resolveToken(ctx context.Context, remoteOrSlug string) (string, string, bool, error) {
 	if m == nil {
 		return "", "", false, nil
@@ -78,27 +67,6 @@ func clearEphemeralCredentials(creds *contracts.EphemeralCredentials) {
 	}
 }
 
-// HasTransitionalRemoteAuth reports whether a transitional pre-3D token resolver matches remoteOrSlug.
-func (m *Manager) HasTransitionalRemoteAuth(ctx context.Context, remoteOrSlug string) bool {
-	if m == nil {
-		return false
-	}
-	spec, err := m.parseCloneSpecIfRemoteOrSlug(remoteOrSlug)
-	if err != nil || spec == nil {
-		return false
-	}
-	return m.hasTransitionalSpecAuth(ctx, spec)
-}
-
-func (m *Manager) hasTransitionalSpecAuth(ctx context.Context, spec *cloneSpec) bool {
-	if m == nil || spec == nil {
-		return false
-	}
-	primary, secondary := specLookupPair(spec, false)
-	tok, key, locked, err := m.resolveTokenForSpec(ctx, primary, secondary)
-	return err != nil || locked || strings.TrimSpace(tok) != "" || strings.TrimSpace(key) != ""
-}
-
 func specLookupPair(spec *cloneSpec, hasProfile bool) (string, string) {
 	if spec == nil {
 		return "", ""
@@ -109,40 +77,8 @@ func specLookupPair(spec *cloneSpec, hasProfile bool) (string, string) {
 	return spec.CloneURL, ""
 }
 
-func (m *Manager) resolveRepoToken(ctx context.Context, repoRoot, remoteOrSlug string) (string, string, bool, error) {
-	if m == nil {
-		return "", "", false, nil
-	}
-	if prof, _ := contracts.ProfileAuthFromContext(ctx); prof != nil {
-		return m.resolveToken(ctx, remoteOrSlug)
-	}
-	m.tokenResolverMu.RLock()
-	repoFn := m.repoTokenResolver
-	fallbackFn := m.tokenResolver
-	m.tokenResolverMu.RUnlock()
-	if repoRoot != "" && repoFn != nil {
-		tok, key, locked, err := repoFn(ctx, repoRoot, remoteOrSlug)
-		if err != nil || locked || tok != "" || key != "" {
-			return tok, key, locked, err
-		}
-	}
-	if fallbackFn == nil {
-		return "", "", false, nil
-	}
-	return fallbackFn(ctx, remoteOrSlug)
-}
-
 func (m *Manager) resolveTokenForSpec(ctx context.Context, primary string, secondary string) (string, string, bool, error) {
 	return m.resolveTokenWithLookup(ctx, primary, secondary, m.resolveToken)
-}
-
-func (m *Manager) resolveTokenForRepo(ctx context.Context, repoRoot string, primary string, secondary string) (string, string, bool, error) {
-	if repoRoot == "" {
-		return m.resolveTokenWithLookup(ctx, primary, secondary, m.resolveToken)
-	}
-	return m.resolveTokenWithLookup(ctx, primary, secondary, func(ctx context.Context, remoteOrSlug string) (string, string, bool, error) {
-		return m.resolveRepoToken(ctx, repoRoot, remoteOrSlug)
-	})
 }
 
 func (m *Manager) resolveTokenWithLookup(
@@ -193,15 +129,14 @@ func (m *Manager) Clone(ctx context.Context, req contracts.ProjectCloneRequest) 
 	if prof == nil {
 		prof, creds = contracts.ProfileAuthFromContext(ctx)
 	}
-	if prof != nil {
-		if err := contracts.ValidateProjectProfile(prof); err != nil {
-			return nil, err
-		}
-		ctx = contracts.WithProfileAuth(ctx, prof, creds)
-	} else if !m.hasTransitionalSpecAuth(ctx, spec) {
+	if prof == nil {
 		return nil, contracts.NewError(contracts.ErrIdentityMissing, fmt.Sprintf("identity profile is required to clone %q", spec.Slug)).
 			WithHint("Configure .devcontainer/agent-devcontainer/profile.json with 'profile init', or pass explicit profile flags to project_clone.")
 	}
+	if err := contracts.ValidateProjectProfile(prof); err != nil {
+		return nil, err
+	}
+	ctx = contracts.WithProfileAuth(ctx, prof, creds)
 
 	resolvedDir := m.resolveOriginFirst(spec)
 	targetDir := resolvedDir
@@ -367,10 +302,12 @@ func (m *Manager) EnsureRepo(ctx context.Context, projectRef string, remoteHint 
 
 func (m *Manager) cloneMirror(ctx context.Context, targetDir string, spec *cloneSpec) error {
 	prof, _ := contracts.ProfileAuthFromContext(ctx)
-	if prof != nil {
-		if err := contracts.ValidateProjectProfile(prof); err != nil {
-			return err
-		}
+	if prof == nil {
+		return contracts.NewError(contracts.ErrIdentityMissing, fmt.Sprintf("identity profile is required to clone %q", spec.Slug)).
+			WithHint("Configure .devcontainer/agent-devcontainer/profile.json with 'profile init'.")
+	}
+	if err := contracts.ValidateProjectProfile(prof); err != nil {
+		return err
 	}
 	primaryLookup, secondaryLookup := specLookupPair(spec, prof != nil)
 
@@ -467,7 +404,7 @@ func (m *Manager) syncExistingRepo(ctx context.Context, repoDir string, spec *cl
 			primary, secondary = oSpec.Slug, originURL
 		}
 	}
-	token, ramKey, ramLocked, err := m.resolveTokenForRepo(ctx, repoDir, primary, secondary)
+	token, ramKey, ramLocked, err := m.resolveTokenForSpec(ctx, primary, secondary)
 	if err != nil {
 		return err
 	}

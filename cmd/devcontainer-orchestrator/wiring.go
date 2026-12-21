@@ -154,28 +154,19 @@ func buildDaemonHandlers(cfg daemonRuntimeConfig) (*DaemonHandlers, error) {
 		RequireTmpfs:     true,
 		GitHubAPIBaseURL: ghAPIBase,
 	})
-	mintProfileOrFallback := func(ctx context.Context, remoteOrSlug string, fallback func() (string, string, bool, error)) (string, string, bool, error) {
-		if prof, creds := contracts.ProfileAuthFromContext(ctx); prof != nil {
-			tok, _, err := authMgr.MintTokenForProfile(ctx, prof, creds, remoteOrSlug)
-			if err != nil {
-				if ee, ok := contracts.AsEngineError(err); ok && ee.Code == contracts.ErrRAMLocked {
-					return "", ee.Key, true, nil
-				}
-				return "", "", false, err
-			}
-			return tok, "", false, nil
-		}
-		return fallback()
-	}
 	projMgr.SetTokenResolver(func(ctx context.Context, remoteOrSlug string) (string, string, bool, error) {
-		return mintProfileOrFallback(ctx, remoteOrSlug, func() (string, string, bool, error) {
-			return authMgr.ResolveForgeTokenForRemote(ctx, remoteOrSlug)
-		})
-	})
-	projMgr.SetRepoTokenResolver(func(ctx context.Context, repoRoot string, remoteOrSlug string) (string, string, bool, error) {
-		return mintProfileOrFallback(ctx, remoteOrSlug, func() (string, string, bool, error) {
-			return authMgr.ResolveForgeTokenForRepo(ctx, repoRoot, remoteOrSlug)
-		})
+		prof, creds := contracts.ProfileAuthFromContext(ctx)
+		if prof == nil {
+			return "", "", false, nil
+		}
+		tok, _, err := authMgr.MintTokenForProfile(ctx, prof, creds, remoteOrSlug)
+		if err != nil {
+			if ee, ok := contracts.AsEngineError(err); ok && ee.Code == contracts.ErrRAMLocked {
+				return "", ee.Key, true, nil
+			}
+			return "", "", false, err
+		}
+		return tok, "", false, nil
 	})
 	gitMgr := gitops.New(gitops.Config{
 		EngineImage: cfg.EngineImage,

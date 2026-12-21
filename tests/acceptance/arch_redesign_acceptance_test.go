@@ -234,10 +234,12 @@ def record_start(kind):
 def rewrite_slot_script(script, ws_dir, ssh_dir):
     s = script.replace("/workspaces", ws_dir)
     s = s.replace("/tmp/.ado_main.bundle", os.path.join(ws_dir, ".ado_main.bundle"))
+    s = s.replace("/usr/local/bin", os.path.join(ssh_dir, "bin"))
     s = s.replace("/root/.ssh", os.path.join(ssh_dir, "root", ".ssh"))
     s = re.sub(r"/home/[^/\s'\"]+/.ssh", os.path.join(ssh_dir, "user", ".ssh"), s)
     s = re.sub(r"git config --system ([^\n;|&]+)", r"git config --file " + os.path.join(ssh_dir, "gitconfig") + r" \1", s)
     s = re.sub(r"chown -R [^\s;&|]+", "true", s)
+    os.makedirs(os.path.join(ssh_dir, "bin"), exist_ok=True)
     os.makedirs(os.path.join(ssh_dir, "root", ".ssh"), exist_ok=True)
     os.makedirs(os.path.join(ssh_dir, "user", ".ssh"), exist_ok=True)
     return s
@@ -659,7 +661,9 @@ sys.exit(p.returncode)
 			t.Fatal(err)
 		}
 	}
+	gitRemoteAdoShim := fmt.Sprintf("#!/usr/bin/env python3\nimport os, subprocess, sys\nreal_git = %q\ngit_http = %q\nep = subprocess.check_output([real_git, '--exec-path'], text=True).strip()\nhelper = os.path.join(ep, 'git-remote-https')\nargs = list(sys.argv[1:])\nif len(args) >= 2:\n    args[1] = args[1].replace('https://github.com/', git_http.rstrip('/') + '/')\nos.execv(helper, [helper] + args)\n", realGit, gitHTTPURL)
 	writeExec("git", gitShim)
+	writeExec("git-remote-ado", gitRemoteAdoShim)
 	writeExec("docker", dockerShim)
 	writeExec("devcontainer", devcontainerShim)
 	writeExec("ssh", sshShim)
@@ -683,15 +687,17 @@ func newArchTestEnv(t *testing.T, orchestratorBin, agentMCPBin string, expectedT
 		}
 	}
 
+	ghSrv, edPriv := startAcceptanceFakeGitHub(t)
 	srv, authHits, totalHits := startArchGitHTTPServer(t, remoteRoot, expectedToken)
 	shimDir := setupArchShims(t, orchestratorBin, volsDir, srv.URL, logDir)
 	extraEnv := []string{
 		"PATH=" + shimDir + ":" + os.Getenv("PATH"),
 		"DOCKER_BIN=" + filepath.Join(shimDir, "docker"),
+		"ADO_GITHUB_API_BASE=" + ghSrv.URL,
 	}
 	startDaemonProcess(t, orchestratorBin, projectsRoot, stateDir, sockPath, extraEnv)
 
-	return &archTestEnv{
+	env := &archTestEnv{
 		root:            root,
 		orchestratorBin: orchestratorBin,
 		agentMCPBin:     agentMCPBin,
@@ -707,17 +713,34 @@ func newArchTestEnv(t *testing.T, orchestratorBin, agentMCPBin string, expectedT
 		authHits:        authHits,
 		totalHits:       totalHits,
 	}
+	env.unlockRAMKey(t, "hanzhad-sign", "signing", edPriv)
+	return env
 }
 
-func (e *archTestEnv) writeProfiles(t *testing.T, profiles contracts.IdentityProfilesFile) {
+func (e *archTestEnv) writeWorkspaceProfile(t *testing.T, wsRoot, repoSlug, forgeKey string) string {
 	t.Helper()
-	b, err := json.MarshalIndent(profiles, "", "  ")
+	profDir := filepath.Join(wsRoot, filepath.FromSlash(repoSlug), ".devcontainer", "agent-devcontainer")
+	if err := os.MkdirAll(profDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	b, err := json.Marshal(contracts.ProjectProfile{
+		Version:       contracts.ProfileJSONVersion,
+		Auth:          contracts.AuthModeToken,
+		GitUserName:   "Hanzhad Agent",
+		GitUserEmail:  "agent@hanzhad.example",
+		SecretSource:  contracts.SecretSourceRAM,
+		SecretKey:     forgeKey,
+		SigningSource: contracts.SigningSourceRAM,
+		SigningKey:    "hanzhad-sign",
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(e.stateDir, "profiles.json"), append(b, '\n'), 0o600); err != nil {
+	profPath := filepath.Join(profDir, "profile.json")
+	if err := os.WriteFile(profPath, append(b, '\n'), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	return profPath
 }
 
 func (e *archTestEnv) unlockRAMKey(t *testing.T, key, kind, secret string) {
@@ -835,19 +858,6 @@ func TestArchRedesign_EndToEndAcceptance(t *testing.T) {
 			".devcontainer/devcontainer.json": `{"name":"remote-new","image":"node:24.11-alpine3.22","remoteUser":"vscode"}`,
 			"README.md":                       "# Auto-cloned repo\n",
 		})
-		env.writeProfiles(t, contracts.IdentityProfilesFile{
-			Version: 1,
-			Profiles: []contracts.IdentityProfile{
-				{
-					Pattern:           "github.com/hanzhad/*",
-					GitUserName:       "Hanzhad Agent",
-					GitUserEmail:      "agent@hanzhad.example",
-					ForgeAuth:         contracts.AuthModeToken,
-					ForgeSecretSource: contracts.SecretSourceRAM,
-					ForgeSecretKey:    "hanzhad-agent",
-				},
-			},
-		})
 		env.unlockRAMKey(t, "hanzhad-agent", "forge", tok)
 
 		// Verify repo does NOT pre-exist under /projects
@@ -857,6 +867,7 @@ func TestArchRedesign_EndToEndAcceptance(t *testing.T) {
 		}
 
 		emptyWS := t.TempDir()
+		env.writeWorkspaceProfile(t, emptyWS, "hanzhad/new-repo", "hanzhad-agent")
 		mcp := env.startMCPWithTransport(t, "--rw", "--workspace-root", emptyWS)
 		_ = mcp.rpc(t, 1, "initialize", map[string]any{})
 
@@ -887,12 +898,12 @@ func TestArchRedesign_EndToEndAcceptance(t *testing.T) {
 			t.Fatalf("expected differs_from_remote nil when no local .devcontainer, got %v", *acq.DiffersFromRemote)
 		}
 
-		// Repo was auto-cloned into /projects/hanzhad/new-repo without agent.env and without persisting token
+		// Repo was auto-cloned into /projects/hanzhad/new-repo without local profile/secrets and without persisting token
 		if _, err := os.Stat(filepath.Join(clonedDir, ".git", "ado-mirror")); err != nil {
 			t.Fatalf("expected .git/ado-mirror marker: %v", err)
 		}
-		if _, err := os.Stat(filepath.Join(clonedDir, ".devcontainer", "agent-devcontainer", "agent.env")); !os.IsNotExist(err) {
-			t.Fatalf("expected no agent.env in cloned repo")
+		if _, err := os.Stat(filepath.Join(clonedDir, ".devcontainer", "agent-devcontainer", "profile.json")); !os.IsNotExist(err) {
+			t.Fatalf("expected no profile.json in cloned mirror")
 		}
 		gitCfg, _ := os.ReadFile(filepath.Join(clonedDir, ".git", "config"))
 		if strings.Contains(string(gitCfg), tok) {
@@ -924,22 +935,10 @@ func TestArchRedesign_EndToEndAcceptance(t *testing.T) {
 			".devcontainer/devcontainer.json": `{"name":"remote-cfg","image":"node:24.11-alpine3.22"}`,
 			"app.txt":                         "from-head\n",
 		})
-		env.writeProfiles(t, contracts.IdentityProfilesFile{
-			Version: 1,
-			Profiles: []contracts.IdentityProfile{
-				{
-					Pattern:           "github.com/hanzhad/*",
-					GitUserName:       "Hanzhad Agent",
-					GitUserEmail:      "agent@hanzhad.example",
-					ForgeAuth:         contracts.AuthModeToken,
-					ForgeSecretSource: contracts.SecretSourceRAM,
-					ForgeSecretKey:    "hanzhad-agent",
-				},
-			},
-		})
 		env.unlockRAMKey(t, "hanzhad-agent", "forge", tok)
 
 		wsRoot := filepath.Join(env.base, "host-ws")
+		env.writeWorkspaceProfile(t, wsRoot, "hanzhad/local-app", "hanzhad-agent")
 		localCheckout := filepath.Join(wsRoot, "hanzhad", "local-app")
 		if err := os.MkdirAll(filepath.Join(localCheckout, ".devcontainer"), 0o755); err != nil {
 			t.Fatal(err)
@@ -1092,22 +1091,10 @@ func TestArchRedesign_EndToEndAcceptance(t *testing.T) {
 			".devcontainer/devcontainer.json": `{"name":"remote-only","image":"node:24.11-alpine3.22"}`,
 			"README.md":                       "ok\n",
 		})
-		env.writeProfiles(t, contracts.IdentityProfilesFile{
-			Version: 1,
-			Profiles: []contracts.IdentityProfile{
-				{
-					Pattern:           "github.com/hanzhad/*",
-					GitUserName:       "Hanzhad Agent",
-					GitUserEmail:      "agent@hanzhad.example",
-					ForgeAuth:         contracts.AuthModeToken,
-					ForgeSecretSource: contracts.SecretSourceRAM,
-					ForgeSecretKey:    "hanzhad-agent",
-				},
-			},
-		})
 		env.unlockRAMKey(t, "hanzhad-agent", "forge", tok)
 
 		wsRoot := filepath.Join(env.base, "host-ws")
+		env.writeWorkspaceProfile(t, wsRoot, "hanzhad/cfg-mode", "hanzhad-agent")
 		localCheckout := filepath.Join(wsRoot, "hanzhad", "cfg-mode")
 		if err := os.MkdirAll(filepath.Join(localCheckout, ".devcontainer"), 0o755); err != nil {
 			t.Fatal(err)
@@ -1165,22 +1152,11 @@ func TestArchRedesign_EndToEndAcceptance(t *testing.T) {
 		createBareRemoteRepo(t, env.remoteRoot, "hanzhad", "has-remote-dc", map[string]string{
 			".devcontainer/devcontainer.json": `{"name":"remote","image":"node:24.11-alpine3.22"}`,
 		})
-		env.writeProfiles(t, contracts.IdentityProfilesFile{
-			Version: 1,
-			Profiles: []contracts.IdentityProfile{
-				{
-					Pattern:           "github.com/hanzhad/*",
-					GitUserName:       "Hanzhad Agent",
-					GitUserEmail:      "agent@hanzhad.example",
-					ForgeAuth:         contracts.AuthModeToken,
-					ForgeSecretSource: contracts.SecretSourceRAM,
-					ForgeSecretKey:    "hanzhad-agent",
-				},
-			},
-		})
 		env.unlockRAMKey(t, "hanzhad-agent", "forge", tok)
 
 		emptyWS := t.TempDir()
+		env.writeWorkspaceProfile(t, emptyWS, "hanzhad/no-dc-repo", "hanzhad-agent")
+		env.writeWorkspaceProfile(t, emptyWS, "hanzhad/has-remote-dc", "hanzhad-agent")
 		mcp := env.startMCPWithTransport(t, "--rw", "--workspace-root", emptyWS)
 		_ = mcp.rpc(t, 1, "initialize", map[string]any{})
 		env.clearContainerStarts(t)
@@ -1218,24 +1194,11 @@ func TestArchRedesign_EndToEndAcceptance(t *testing.T) {
 		createBareRemoteRepo(t, env.remoteRoot, "hanzhad", "sec-repo", map[string]string{
 			".devcontainer/devcontainer.json": `{"name":"remote-sec","image":"node:24.11-alpine3.22"}`,
 		})
-		env.writeProfiles(t, contracts.IdentityProfilesFile{
-			Version: 1,
-			Profiles: []contracts.IdentityProfile{
-				{
-					Pattern:           "github.com/hanzhad/*",
-					GitUserName:       "Hanzhad Agent",
-					GitUserEmail:      "agent@hanzhad.example",
-					ForgeAuth:         contracts.AuthModeToken,
-					ForgeSecretSource: contracts.SecretSourceRAM,
-					ForgeSecretKey:    "locked-key",
-				},
-			},
-		})
-
 		wsRoot := filepath.Join(env.base, "sec-ws")
 		if err := os.MkdirAll(wsRoot, 0o755); err != nil {
 			t.Fatal(err)
 		}
+		secProfPath := env.writeWorkspaceProfile(t, wsRoot, "hanzhad/sec-repo", "locked-key")
 		mcp := env.startMCPWithTransport(t, "--rw", "--workspace-root", wsRoot)
 		_ = mcp.rpc(t, 1, "initialize", map[string]any{})
 		env.clearContainerStarts(t)
@@ -1258,7 +1221,7 @@ func TestArchRedesign_EndToEndAcceptance(t *testing.T) {
 			name  string
 			files map[string]string
 		}{
-			{"agent_env", map[string]string{"devcontainer.json": validDC, "agent-devcontainer/agent.env": "GH_TOKEN=ghp_123"}},
+			{"profile_json", map[string]string{"devcontainer.json": validDC, "agent-devcontainer/profile.json": `{"version":1}`}},
 			{"dot_env", map[string]string{"devcontainer.json": validDC, ".env": "SECRET=1"}},
 			{"foo_env", map[string]string{"devcontainer.json": validDC, "foo.env": "SECRET=1"}},
 			{"cert_pem", map[string]string{"devcontainer.json": validDC, "cert.pem": "CERT"}},
@@ -1316,20 +1279,21 @@ func TestArchRedesign_EndToEndAcceptance(t *testing.T) {
 			t.Fatalf("expected ZERO containers started across security rejections, got %d", cnt)
 		}
 
-		// E. Host auto-scan strips on-disk agent.env without leaking it
+		// E. Host auto-scan strips on-disk profile.json and secrets/ without leaking them into slot workspace
 		env.unlockRAMKey(t, "locked-key", "forge", tok)
 		createBareRemoteRepo(t, env.remoteRoot, "hanzhad", "strip-proj", map[string]string{
 			"README.md": "strip test\n",
 		})
+		env.writeWorkspaceProfile(t, wsRoot, "hanzhad/strip-proj", "locked-key")
 		stripProj := filepath.Join(wsRoot, "hanzhad", "strip-proj")
-		if err := os.MkdirAll(filepath.Join(stripProj, ".devcontainer", "agent-devcontainer"), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Join(stripProj, ".devcontainer", "agent-devcontainer", "secrets"), 0o700); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(filepath.Join(stripProj, ".devcontainer", "devcontainer.json"), []byte(validDC), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		const diskSecret = "ghp_onDiskSecretShouldNotLeak999"
-		if err := os.WriteFile(filepath.Join(stripProj, ".devcontainer", "agent-devcontainer", "agent.env"), []byte("GH_TOKEN="+diskSecret+"\n"), 0o600); err != nil {
+		const diskSecret = "ghp_onDiskSecretShouldNotLeak99999999999999999"
+		if err := os.WriteFile(filepath.Join(stripProj, ".devcontainer", "agent-devcontainer", "secrets", "unused.pat"), []byte(diskSecret+"\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		txt, isErr = mcp.callTool(t, 50, "acquire", map[string]any{
@@ -1337,10 +1301,10 @@ func TestArchRedesign_EndToEndAcceptance(t *testing.T) {
 			"holder":  "h-strip",
 		})
 		if isErr {
-			t.Fatalf("expected auto-scan acquire with stripped agent.env to succeed, got: %s", txt)
+			t.Fatalf("expected auto-scan acquire with stripped profile.json and secrets/ to succeed, got: %s", txt)
 		}
 		if strings.Contains(txt, diskSecret) {
-			t.Fatalf("acquire leaked on-disk agent.env secret")
+			t.Fatalf("acquire leaked on-disk secret")
 		}
 		var acqStrip contracts.AcquireResponse
 		_ = json.Unmarshal([]byte(txt), &acqStrip)
@@ -1349,52 +1313,49 @@ func TestArchRedesign_EndToEndAcceptance(t *testing.T) {
 		}
 		genRaw, _ := os.ReadFile(filepath.Join(env.stateDir, "generated", acqStrip.SlotID, "devcontainer.json"))
 		if strings.Contains(string(genRaw), diskSecret) {
-			t.Fatalf("generated config leaked on-disk agent.env secret")
+			t.Fatalf("generated config leaked on-disk secret")
 		}
 		leaseRaw, _ := os.ReadFile(filepath.Join(env.stateDir, "leases", acqStrip.SlotID+".json"))
 		if strings.Contains(string(leaseRaw), diskSecret) {
-			t.Fatalf("lease state leaked on-disk agent.env secret")
+			t.Fatalf("lease state leaked on-disk secret")
 		}
-		if _, err := os.Stat(filepath.Join(env.volsDir, "ado-ws-"+acqStrip.SlotID, "strip-proj", ".devcontainer", "agent-devcontainer", "agent.env")); !os.IsNotExist(err) {
-			t.Fatalf("stripped agent.env must not be unpacked into slot workspace")
+		if _, err := os.Stat(filepath.Join(env.volsDir, "ado-ws-"+acqStrip.SlotID, "strip-proj", ".devcontainer", "agent-devcontainer", "profile.json")); !os.IsNotExist(err) {
+			t.Fatalf("stripped profile.json must not be unpacked into slot workspace")
 		}
 		_, _ = mcp.callTool(t, 51, "release", map[string]any{"slot_id": acqStrip.SlotID, "holder": "h-strip", "discard": true})
 
-		// F. profiles.json rejects embedded plaintext ghp_* / PEM secrets
-		const badProfileTok = "ghp_EmbeddedPlaintextSecret123456"
-		env.writeProfiles(t, contracts.IdentityProfilesFile{
-			Version: 1,
-			Profiles: []contracts.IdentityProfile{
-				{
-					Pattern:        "github.com/hanzhad/*",
-					GitUserName:    "Bad",
-					GitUserEmail:   "bad@example.com",
-					ForgeAuth:      contracts.AuthModeToken,
-					ForgeSecretKey: badProfileTok,
-				},
-			},
-		})
+		// F. profile.json rejects embedded plaintext ghp_* / PEM secrets, and missing profile.json returns ERR_IDENTITY_MISSING
+		const badProfileTok = "ghp_EmbeddedPlaintextSecret12345678901234567890"
+		env.writeWorkspaceProfile(t, wsRoot, "hanzhad/sec-repo", badProfileTok)
 		txt, isErr = mcp.callTool(t, 60, "acquire", map[string]any{
 			"project": "hanzhad/sec-repo",
 			"holder":  "h-badprof",
 		})
-		if !isErr || !strings.Contains(txt, string(contracts.ErrAuthFailed)) {
-			t.Fatalf("expected ERR_AUTH_FAILED for plaintext secret in profiles.json, got isErr=%v txt=%s", isErr, txt)
+		if !isErr || !strings.Contains(txt, string(contracts.ErrInvalidArgument)) {
+			t.Fatalf("expected ERR_INVALID_ARGUMENT for plaintext secret in profile.json, got isErr=%v txt=%s", isErr, txt)
 		}
 		if strings.Contains(txt, badProfileTok) {
-			t.Fatalf("error leaked plaintext token from profiles.json: %s", txt)
+			t.Fatalf("error leaked plaintext token from profile.json: %s", txt)
 		}
 
-		// Also verify PEM private key header rejection in profiles.json
-		if err := os.WriteFile(filepath.Join(env.stateDir, "profiles.json"), []byte(`{"version":1,"profiles":[{"pattern":"github.com/hanzhad/*","git_user_name":"Bad","git_user_email":"bad@example.com","forge_auth":"token","git_signing_key":"-----BEGIN OPENSSH PRIVATE KEY-----"}]}`), 0o600); err != nil {
+		if err := os.WriteFile(secProfPath, []byte(`{"version":1,"auth":"token","git_user_name":"Bad","git_user_email":"bad@example.com","secret_source":"ram","secret_key":"k","signing_source":"ram","signing_key":"-----BEGIN OPENSSH PRIVATE KEY-----"}`), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		txt, isErr = mcp.callTool(t, 61, "acquire", map[string]any{
 			"project": "hanzhad/sec-repo",
 			"holder":  "h-badpem",
 		})
-		if !isErr || !strings.Contains(txt, string(contracts.ErrAuthFailed)) {
-			t.Fatalf("expected ERR_AUTH_FAILED for PEM key in profiles.json, got isErr=%v txt=%s", isErr, txt)
+		if !isErr || !strings.Contains(txt, string(contracts.ErrInvalidArgument)) {
+			t.Fatalf("expected ERR_INVALID_ARGUMENT for PEM key in profile.json, got isErr=%v txt=%s", isErr, txt)
+		}
+
+		_ = os.Remove(secProfPath)
+		txt, isErr = mcp.callTool(t, 62, "acquire", map[string]any{
+			"project": "hanzhad/sec-repo",
+			"holder":  "h-noprof",
+		})
+		if !isErr || !strings.Contains(txt, string(contracts.ErrIdentityMissing)) {
+			t.Fatalf("expected ERR_IDENTITY_MISSING when profile.json is absent, got isErr=%v txt=%s", isErr, txt)
 		}
 	})
 
@@ -1407,22 +1368,12 @@ func TestArchRedesign_EndToEndAcceptance(t *testing.T) {
 		_, seedClone := createBareRemoteRepo(t, env.remoteRoot, "hanzhad", "clone-only-repo", map[string]string{
 			"hello.txt": "clone-v1\n",
 		})
-		env.writeProfiles(t, contracts.IdentityProfilesFile{
-			Version: 1,
-			Profiles: []contracts.IdentityProfile{
-				{
-					Pattern:           "github.com/hanzhad/*",
-					GitUserName:       "Hanzhad Agent",
-					GitUserEmail:      "agent@hanzhad.example",
-					ForgeAuth:         contracts.AuthModeToken,
-					ForgeSecretSource: contracts.SecretSourceRAM,
-					ForgeSecretKey:    "hanzhad-agent",
-				},
-			},
-		})
 		env.unlockRAMKey(t, "hanzhad-agent", "forge", tok)
 
-		mcp := env.startMCPWithTransport(t, "--rw", "--workspace-root", t.TempDir())
+		wsRoot := t.TempDir()
+		env.writeWorkspaceProfile(t, wsRoot, "hanzhad/stream-repo", "hanzhad-agent")
+		env.writeWorkspaceProfile(t, wsRoot, "hanzhad/clone-only-repo", "hanzhad-agent")
+		mcp := env.startMCPWithTransport(t, "--rw", "--workspace-root", wsRoot)
 		_ = mcp.rpc(t, 1, "initialize", map[string]any{})
 
 		// A. @main auto-clones uncloned repo
@@ -1596,8 +1547,6 @@ func TestArchRedesign_EndToEndAcceptance(t *testing.T) {
 			"manually clone",
 			"manual git clone",
 			"git clone into projects_root",
-			"must contain agent.env",
-			"requires agent.env",
 		} {
 			if strings.Contains(lowerAudit, forbidden) {
 				t.Fatalf("MCP instructions/schemas still contain outdated guidance %q", forbidden)

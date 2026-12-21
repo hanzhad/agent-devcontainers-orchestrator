@@ -607,18 +607,17 @@ func (m *Manager) RunSlowClean(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	authV3, _ := m.auth.(contracts.AuthProviderV3)
 
 	cleaned := 0
 	for _, meta := range archives {
 		if ctx.Err() != nil {
 			return cleaned, ctx.Err()
 		}
-		if authV3 == nil || meta.Profile == nil || meta.Profile.SecretSource != contracts.SecretSourceRAM {
+		if m.auth == nil || meta.Profile == nil || meta.Profile.SecretSource != contracts.SecretSourceRAM {
 			continue
 		}
 		secretKey := strings.TrimSpace(meta.Profile.SecretKey)
-		if secretKey == "" || !authV3.IsRAMUnlocked(contracts.SecretKindForge, secretKey) {
+		if secretKey == "" || !m.auth.IsRAMUnlocked(contracts.SecretKindForge, secretKey) {
 			continue
 		}
 		targetRepo := ""
@@ -628,7 +627,7 @@ func (m *Manager) RunSlowClean(ctx context.Context) (int, error) {
 				continue
 			}
 		}
-		token, _, tokErr := authV3.MintTokenForProfile(ctx, meta.Profile, nil, targetRepo)
+		token, _, tokErr := m.auth.MintTokenForProfile(ctx, meta.Profile, nil, targetRepo)
 		if tokErr != nil {
 			continue
 		}
