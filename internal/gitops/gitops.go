@@ -346,19 +346,19 @@ p=%s
 git -c safe.directory=* -C "$p" reset --hard HEAD >/dev/null
 git -c safe.directory=* -C "$p" clean -fd >/dev/null
 if ! git -c safe.directory=* -C "$p" remote get-url origin >/dev/null 2>&1; then
-  echo "ADO_ERR_REF_NOT_FOUND:%s" >&2
+  printf 'ADO_ERR_REF_NOT_FOUND:%%s\n' %s >&2
   exit 42
 fi
 git -c safe.directory=* -C "$p" fetch origin --prune >/dev/null
 if ! git -c safe.directory=* -C "$p" show-ref --verify --quiet %s; then
-  echo "ADO_ERR_REF_NOT_FOUND:%s" >&2
+  printf 'ADO_ERR_REF_NOT_FOUND:%%s\n' %s >&2
   exit 42
 fi
 git -c safe.directory=* -C "$p" checkout -B %s %s >/dev/null`,
 				shellQuote(repo.Path),
-				baseRef,
+				shellQuote(baseRef),
 				shellQuote("refs/remotes/origin/"+baseRef),
-				baseRef,
+				shellQuote(baseRef),
 				shellQuote(baseRef),
 				shellQuote("origin/"+baseRef),
 			)
