@@ -1,22 +1,39 @@
 package lease_test
 
 import (
+	"bytes"
 	"context"
+	"crypto"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/auth"
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/contracts"
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/gateway"
+	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/gitops"
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/lease"
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/project"
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/scheduler"
@@ -64,20 +81,20 @@ func (f *fakeGateway) InspectPorts(_ context.Context, _ string, _ []contracts.Po
 }
 
 type fakeDevcontainer struct {
-	mu             sync.Mutex
-	upBlockCh      chan struct{}
-	upStartedCh    chan struct{}
-	lastExecEnv    map[string]string
-	lastExecCwd    string
-	lastExecCmd    []string
-	execDelay      time.Duration
-	downCalls      []string
-	readConfigWS   []string
-	buildWS        []string
-	upWS           []string
-	readConfigFn   func() *contracts.DevcontainerConfig
-	onUp           func(slotID string)
-	execHook       func(ctx context.Context, cwd string, cmd []string) (int, string, string, error)
+	mu           sync.Mutex
+	upBlockCh    chan struct{}
+	upStartedCh  chan struct{}
+	lastExecEnv  map[string]string
+	lastExecCwd  string
+	lastExecCmd  []string
+	execDelay    time.Duration
+	downCalls    []string
+	readConfigWS []string
+	buildWS      []string
+	upWS         []string
+	readConfigFn func() *contracts.DevcontainerConfig
+	onUp         func(slotID string)
+	execHook     func(ctx context.Context, cwd string, cmd []string) (int, string, string, error)
 }
 
 func (f *fakeDevcontainer) ReadConfiguration(_ context.Context, ws string, _ string) (*contracts.DevcontainerConfig, error) {
@@ -1401,13 +1418,13 @@ func TestExecCwdResolutionDefaultWrappingAndEscapeRejection(t *testing.T) {
 	if _, err := mgr.Exec(ctx, contracts.ExecRequest{
 		SlotID:     acqProj.SlotID,
 		LeaseToken: acqProj.LeaseToken,
-		Cwd:        "pin-vault",
+		Cwd:        "demo-app",
 		Command:    []string{"pwd"},
 	}); err != nil {
 		t.Fatalf("relative cwd Exec failed: %v", err)
 	}
-	if dc.lastExecCwd != "/workspaces/pin-vault" {
-		t.Fatalf("expected cwd /workspaces/pin-vault, got %q", dc.lastExecCwd)
+	if dc.lastExecCwd != "/workspaces/demo-app" {
+		t.Fatalf("expected cwd /workspaces/demo-app, got %q", dc.lastExecCwd)
 	}
 	if len(dc.lastExecCmd) != 1 || dc.lastExecCmd[0] != "pwd" {
 		t.Fatalf("expected unwrapped command [pwd] for explicit cwd, got %v", dc.lastExecCmd)
@@ -1546,14 +1563,14 @@ func (g *lifecycleGateway) ResumeGateway(_ context.Context, slotID string, allow
 
 type lifecycleInspector struct {
 	fakeInspector
-	rec               *orderedLifecycleRecorder
-	stoppedCtrs       []string
-	stoppedSlots      []string
-	startedSlots      []string
-	startedCtrs       []string
-	removedSlots      []string
-	startErrByCtr     map[string]error
-	sidecarRunning    map[string]bool
+	rec            *orderedLifecycleRecorder
+	stoppedCtrs    []string
+	stoppedSlots   []string
+	startedSlots   []string
+	startedCtrs    []string
+	removedSlots   []string
+	startErrByCtr  map[string]error
+	sidecarRunning map[string]bool
 }
 
 func (i *lifecycleInspector) StopContainer(_ context.Context, id string) error {
@@ -1932,7 +1949,9 @@ func (g *dynamicGitOps) InspectSlotRepos(context.Context, string, []contracts.Re
 	return append([]contracts.RepoStatus(nil), g.current...), nil
 }
 
-func (g *dynamicGitOps) ResetWarmSlot(context.Context, string, []contracts.RepoStatus) error { return nil }
+func (g *dynamicGitOps) ResetWarmSlot(context.Context, string, []contracts.RepoStatus) error {
+	return nil
+}
 
 func (g *dynamicGitOps) VerifyDelivered(context.Context, string, []contracts.RepoStatus, string) (bool, []contracts.RepoStatus, error) {
 	g.mu.Lock()
@@ -2272,7 +2291,18 @@ func TestAcquireRemoteUserFallbackTokenMintAndGatewayGitPolicy(t *testing.T) {
 
 func runLeaseGit(t *testing.T, dir string, args ...string) string {
 	t.Helper()
-	cmd := exec.Command("git", args...)
+	fullArgs := args
+	for i := 0; i < len(args); i++ {
+		if (args[i] == "-c" || args[i] == "-C") && i+1 < len(args) {
+			i++
+		} else if args[i] == "commit" {
+			fullArgs = append([]string{"-c", "commit.gpgsign=false"}, args...)
+			break
+		} else if !strings.HasPrefix(args[i], "-") {
+			break
+		}
+	}
+	cmd := exec.Command("git", fullArgs...)
 	cmd.Dir = dir
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -3356,4 +3386,908 @@ func TestExecDetectsOOMAndOmitsRAMFieldsOnNormalRun(t *testing.T) {
 	if !oomResp.OOMKilled || oomResp.RAMObservedPeakBytes != 2<<30 || oomResp.RAMLimitBytes <= 0 || !strings.Contains(oomResp.RAMHint, "hostRequirements.memory") {
 		t.Fatalf("unexpected OOM ExecResponse: %+v", oomResp)
 	}
+}
+
+var (
+	v3KeyOnce                              sync.Once
+	v3RSAPrivPEM, v3EdPrivPEM, v3EdPubLine string
+	v3RSAPub                               *rsa.PublicKey
+)
+
+func ensureV3TestKeys(t *testing.T) {
+	t.Helper()
+	v3KeyOnce.Do(func() {
+		rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+		if err != nil {
+			panic(err)
+		}
+		v3RSAPub = &rsaKey.PublicKey
+		v3RSAPrivPEM = string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(rsaKey)}))
+		pub, priv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			panic(err)
+		}
+		wU32 := func(b *bytes.Buffer, v uint32) { var r [4]byte; binary.BigEndian.PutUint32(r[:], v); b.Write(r[:]) }
+		wStr := func(b *bytes.Buffer, d []byte) { wU32(b, uint32(len(d))); b.Write(d) }
+		var pubBuf, privSec, full bytes.Buffer
+		wStr(&pubBuf, []byte("ssh-ed25519"))
+		wStr(&pubBuf, pub)
+		pubBlob := pubBuf.Bytes()
+		wU32(&privSec, 0x12345678)
+		wU32(&privSec, 0x12345678)
+		wStr(&privSec, []byte("ssh-ed25519"))
+		wStr(&privSec, pub)
+		wStr(&privSec, priv)
+		wStr(&privSec, []byte("v3-test"))
+		for i, pad := 1, (8-(privSec.Len()%8))%8; i <= pad; i++ {
+			privSec.WriteByte(byte(i))
+		}
+		full.WriteString("openssh-key-v1\x00")
+		wStr(&full, []byte("none"))
+		wStr(&full, []byte("none"))
+		wStr(&full, nil)
+		wU32(&full, 1)
+		wStr(&full, pubBlob)
+		wStr(&full, privSec.Bytes())
+		v3EdPrivPEM = string(pem.EncodeToMemory(&pem.Block{Type: "OPENSSH PRIVATE KEY", Bytes: full.Bytes()}))
+		v3EdPubLine = "ssh-ed25519 " + base64.StdEncoding.EncodeToString(pubBlob) + " v3-test"
+	})
+}
+
+type v3FakeGitHub struct {
+	mu                                               sync.Mutex
+	appID, botID, userID                             int64
+	appSlug, pat, userLogin, userName, signingPubKey string
+	appPub                                           *rsa.PublicKey
+	installRepos                                     map[string]int64
+	mintSeq                                          atomic.Int64
+}
+
+func newV3FakeGitHub(t *testing.T) *v3FakeGitHub {
+	t.Helper()
+	ensureV3TestKeys(t)
+	return &v3FakeGitHub{
+		appID: 321654, appSlug: "demo-bot", botID: 9001, appPub: v3RSAPub,
+		installRepos: map[string]int64{"acme/demo-app": 71, "acme/shared-lib": 72},
+		pat:          "gh" + "p_" + strings.Repeat("v", 38), userID: 8002, userLogin: "alice-dev", userName: "Alice Dev", signingPubKey: v3EdPubLine,
+	}
+}
+
+func (f *v3FakeGitHub) Client() *http.Client { return &http.Client{Transport: f} }
+func (f *v3FakeGitHub) verifyAppJWT(authHdr string) bool {
+	parts := strings.Split(strings.TrimPrefix(authHdr, "Bearer "), ".")
+	if !strings.HasPrefix(authHdr, "Bearer ") || len(parts) != 3 {
+		return false
+	}
+	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
+	sum := sha256.Sum256([]byte(parts[0] + "." + parts[1]))
+	return err == nil && rsa.VerifyPKCS1v15(f.appPub, crypto.SHA256, sum[:], sig) == nil
+}
+
+func (f *v3FakeGitHub) RoundTrip(req *http.Request) (*http.Response, error) {
+	rec := httptest.NewRecorder()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	authHdr, p := req.Header.Get("Authorization"), req.URL.Path
+	writeJSON := func(code int, v any) {
+		rec.Header().Set("Content-Type", "application/json")
+		rec.WriteHeader(code)
+		_ = json.NewEncoder(rec).Encode(v)
+	}
+	if strings.HasPrefix(p, "/users/") && strings.HasPrefix(authHdr, "Bearer eyJ") {
+		writeJSON(http.StatusUnauthorized, map[string]any{"message": "Bad credentials"})
+		return rec.Result(), nil
+	}
+	switch {
+	case req.Method == http.MethodGet && p == "/app":
+		if !f.verifyAppJWT(authHdr) {
+			writeJSON(http.StatusUnauthorized, map[string]any{"message": "invalid jwt"})
+		} else {
+			writeJSON(http.StatusOK, map[string]any{"id": f.appID, "slug": f.appSlug})
+		}
+	case req.Method == http.MethodGet && strings.HasPrefix(p, "/repos/") && strings.HasSuffix(p, "/installation"):
+		trimmed := strings.ToLower(strings.TrimSuffix(strings.TrimPrefix(p, "/repos/"), "/installation"))
+		if !f.verifyAppJWT(authHdr) {
+			writeJSON(http.StatusUnauthorized, map[string]any{"message": "invalid jwt"})
+		} else if instID, ok := f.installRepos[trimmed]; !ok {
+			writeJSON(http.StatusNotFound, map[string]any{"message": "not installed"})
+		} else {
+			writeJSON(http.StatusOK, map[string]any{"id": instID})
+		}
+	case req.Method == http.MethodPost && strings.HasPrefix(p, "/app/installations/") && strings.HasSuffix(p, "/access_tokens"):
+		if !f.verifyAppJWT(authHdr) {
+			writeJSON(http.StatusUnauthorized, map[string]any{"message": "invalid jwt"})
+			break
+		}
+		instStr := strings.TrimSuffix(strings.TrimPrefix(p, "/app/installations/"), "/access_tokens")
+		bodyBytes, _ := io.ReadAll(req.Body)
+		var body struct {
+			Repositories []string `json:"repositories"`
+		}
+		_ = json.Unmarshal(bodyBytes, &body)
+		repoTag := "all"
+		if len(body.Repositories) > 0 {
+			repoTag = body.Repositories[0]
+		}
+		writeJSON(http.StatusCreated, map[string]any{
+			"token":      fmt.Sprintf("gh"+"s_inst%s_%s_%d", instStr, repoTag, f.mintSeq.Add(1)),
+			"expires_at": time.Now().UTC().Add(time.Hour).Format(time.RFC3339),
+		})
+	case req.Method == http.MethodGet && p == "/users/"+f.appSlug+"[bot]":
+		writeJSON(http.StatusOK, map[string]any{"id": f.botID, "login": f.appSlug + "[bot]"})
+	case req.Method == http.MethodGet && p == "/user":
+		if authHdr != "Bearer "+f.pat {
+			writeJSON(http.StatusUnauthorized, map[string]any{"message": "bad pat"})
+		} else {
+			writeJSON(http.StatusOK, map[string]any{"id": f.userID, "login": f.userLogin, "name": f.userName})
+		}
+	case req.Method == http.MethodGet && p == "/users/"+f.userLogin+"/ssh_signing_keys":
+		writeJSON(http.StatusOK, []map[string]any{{"id": 1, "key": f.signingPubKey}})
+	default:
+		writeJSON(http.StatusNotFound, map[string]any{"message": "not found: " + p})
+	}
+	return rec.Result(), nil
+}
+
+type v3SlotContainerSim struct {
+	mu                 sync.Mutex
+	wsBySlot, fsBySlot map[string]string
+	onResetFetch       func(slotID string) error
+	onInstallGH        func(slotID string) error
+	t                  *testing.T
+}
+
+func newV3SlotContainerSim(t *testing.T) *v3SlotContainerSim {
+	return &v3SlotContainerSim{wsBySlot: make(map[string]string), fsBySlot: make(map[string]string), t: t}
+}
+
+func (s *v3SlotContainerSim) dirsFor(slotOrCtr string) (wsDir, fsDir, rootHome string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	slotID := strings.TrimPrefix(slotOrCtr, "ctr-")
+	wsDir, ok := s.wsBySlot[slotID]
+	if !ok {
+		base := s.t.TempDir()
+		wsDir, fsDir = filepath.Join(base, "workspaces"), filepath.Join(base, "fs")
+		_ = os.MkdirAll(wsDir, 0o755)
+		_ = os.MkdirAll(filepath.Join(fsDir, "root"), 0o755)
+		s.wsBySlot[slotID], s.fsBySlot[slotID] = wsDir, fsDir
+	} else {
+		fsDir = s.fsBySlot[slotID]
+	}
+	return wsDir, fsDir, filepath.Join(fsDir, "root")
+}
+
+func (s *v3SlotContainerSim) rewriteScript(slotOrCtr, script string) (string, string) {
+	wsDir, fsDir, rootHome := s.dirsFor(slotOrCtr)
+	lines := strings.Split(script, "\n")
+	for i, line := range lines {
+		l := strings.ReplaceAll(strings.ReplaceAll(line, "/workspaces", wsDir), "/tmp/.ado_main.bundle", filepath.Join(rootHome, ".ado_main.bundle"))
+		l = strings.ReplaceAll(l, "fetch origin --prune", "rev-parse --verify HEAD")
+		l = strings.ReplaceAll(l, "chown -R", "true")
+		if tr := strings.TrimSpace(l); !strings.HasPrefix(tr, "git -C ") && !strings.HasPrefix(tr, "git -c ") {
+			l = strings.ReplaceAll(l, "/usr/local/bin", filepath.Join(fsDir, "usr", "local", "bin"))
+			l = strings.ReplaceAll(l, "/root/.ssh", filepath.Join(fsDir, "root", ".ssh"))
+			l = strings.ReplaceAll(l, "/home/", filepath.Join(fsDir, "home")+"/")
+			l = strings.ReplaceAll(l, "git config --system", "git config --file "+filepath.Join(fsDir, "etc-gitconfig"))
+		}
+		lines[i] = l
+	}
+	return strings.Join(lines, "\n"), rootHome
+}
+
+func (s *v3SlotContainerSim) gitopsDockerExec(ctx context.Context, _ string, env []string, stdin []byte, _ string, args ...string) (string, string, error) {
+	if len(args) >= 2 && args[0] == "ps" {
+		for _, a := range args {
+			if strings.HasPrefix(a, "label=agent-devcontainer.slot=") {
+				return "ctr-" + strings.TrimPrefix(a, "label=agent-devcontainer.slot=") + "\t\n", "", nil
+			}
+		}
+		return "", "", nil
+	}
+	var execEnv []string
+	var script, ctrID string
+	for i := 1; i < len(args); i++ {
+		if (args[i] == "-e" || args[i] == "-w" || args[i] == "-u" || args[i] == "-v" || args[i] == "--network" || args[i] == "--entrypoint") && i+1 < len(args) {
+			if args[i] == "-e" {
+				execEnv = append(execEnv, args[i+1])
+			} else if args[i] == "-v" {
+				ctrID = strings.TrimPrefix(strings.SplitN(args[i+1], ":", 2)[0], "ado-ws-")
+			}
+			i++
+		} else if args[i] == "-c" && i+1 < len(args) {
+			script = args[i+1]
+			break
+		} else if args[i] != "-i" && args[i] != "--rm" && ctrID == "" && args[i] != "exec" && args[i] != "run" && args[i] != "sh" {
+			ctrID = args[i]
+		}
+	}
+	if s.onResetFetch != nil && strings.Contains(script, "clean -fd") && strings.Contains(script, "fetch origin --prune") {
+		if err := s.onResetFetch(strings.TrimPrefix(ctrID, "ctr-")); err != nil {
+			return "", err.Error(), err
+		}
+	}
+	if s.onInstallGH != nil && strings.Contains(script, "git-remote-ado") {
+		if err := s.onInstallGH(strings.TrimPrefix(ctrID, "ctr-")); err != nil {
+			return "", err.Error(), err
+		}
+	}
+	rewritten, homeDir := s.rewriteScript(ctrID, script)
+	cmd := exec.CommandContext(ctx, "sh", "-c", rewritten)
+	cmd.Env = append(append(append(os.Environ(), "HOME="+homeDir), env...), execEnv...)
+	if stdin != nil {
+		cmd.Stdin = bytes.NewReader(stdin)
+	}
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &outBuf, &errBuf
+	err := cmd.Run()
+	return outBuf.String(), errBuf.String(), err
+}
+
+func (s *v3SlotContainerSim) authDockerExec(ctx context.Context, stdin []byte, name string, args ...string) (string, string, error) {
+	return s.gitopsDockerExec(ctx, "", nil, stdin, name, args...)
+}
+
+type noopGatewayCommandRunner struct{}
+
+func (noopGatewayCommandRunner) Run(_ context.Context, _ string, args ...string) (string, string, error) {
+	if len(args) > 0 && args[0] == "run" {
+		return "gw-ctr-1\n", "", nil
+	}
+	return "", "", nil
+}
+
+func querySlotTokenBrokerSocket(t *testing.T, sockPath, repoQuery string) (int, string, string) {
+	t.Helper()
+	tr := &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "unix", sockPath)
+		},
+		DisableKeepAlives: true,
+	}
+	defer tr.CloseIdleConnections()
+	client := &http.Client{Transport: tr, Timeout: 2 * time.Second}
+	resp, err := client.Get("http://unix/token?repo=" + url.QueryEscape(repoQuery))
+	if err != nil {
+		t.Fatalf("GET /token on %s failed: %v", sockPath, err)
+	}
+	defer resp.Body.Close()
+	var payload struct {
+		Token string `json:"token"`
+		Error string `json:"error"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&payload)
+	return resp.StatusCode, payload.Token, payload.Error
+}
+
+func createV3HostGitRepo(t *testing.T, dir, remoteURL string) string {
+	t.Helper()
+	bareDir := filepath.Join(t.TempDir(), "bare.git")
+	_ = os.MkdirAll(bareDir, 0o755)
+	runLeaseGit(t, bareDir, "init", "--bare", "-b", "main")
+	_ = os.MkdirAll(filepath.Join(dir, ".devcontainer"), 0o755)
+	_ = os.WriteFile(filepath.Join(dir, ".devcontainer", "devcontainer.json"), []byte(`{"image":"alpine:3.20","remoteUser":"devuser"}`), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "README.md"), []byte("v3\n"), 0o644)
+	runLeaseGit(t, dir, "init", "-b", "main")
+	runLeaseGit(t, dir, "add", ".")
+	runLeaseGit(t, dir, "-c", "user.name=Seed", "-c", "user.email=seed@example.com", "commit", "-m", "seed")
+	runLeaseGit(t, dir, "remote", "add", "origin", bareDir)
+	runLeaseGit(t, dir, "push", "-u", "origin", "main")
+	if remoteURL != "" {
+		runLeaseGit(t, dir, "remote", "set-url", "origin", remoteURL)
+	}
+	return bareDir
+}
+
+func v3DemoProfiles() (*contracts.ProjectProfile, *contracts.ProjectProfile) {
+	app := &contracts.ProjectProfile{
+		Version: contracts.ProfileJSONVersion, Auth: contracts.AuthModeApp, AppID: "321654",
+		GitUserName: "demo-bot[bot]", GitUserEmail: "9001+demo-bot[bot]@users.noreply.github.com",
+		SecretSource: contracts.SecretSourceFile, SecretFile: "secrets/app.pem",
+	}
+	tok := &contracts.ProjectProfile{
+		Version: contracts.ProfileJSONVersion, Auth: contracts.AuthModeToken,
+		GitUserName: "Alice Dev", GitUserEmail: "8002+alice-dev@users.noreply.github.com",
+		SecretSource: contracts.SecretSourceFile, SecretFile: "secrets/pat.token",
+		SigningSource: contracts.SigningSourceFile, SigningFile: "secrets/id_ed25519",
+	}
+	return app, tok
+}
+
+func TestAuthV3_FailFastPrecedenceBeforeEnsureRepo(t *testing.T) {
+	ctx := context.Background()
+	fakeGH := newV3FakeGitHub(t)
+	stateDir := t.TempDir()
+	authMgr := auth.New(auth.Config{
+		StateDir: stateDir, RuntimeDir: filepath.Join(stateDir, "rt"),
+		HTTPClient: fakeGH.Client(), GitHubAPIBaseURL: "https://api.github.test",
+	})
+	repoDir := filepath.Join(t.TempDir(), "demo-app")
+	_ = createV3HostGitRepo(t, repoDir, "https://github.com/acme/demo-app.git")
+	cloner := &clonerStub{id: &contracts.ProjectIdentity{ProjectKey: "a1b2c3d4", ProjectLabel: "demo-app", CanonicalRoot: repoDir, BaseName: "demo-app"}}
+	mgr := lease.New(lease.Dependencies{StateDir: stateDir, ProjectMgr: cloner, Gateway: &fakeGateway{}, Devcontainer: &fakeDevcontainer{}, Auth: authMgr})
+
+	fileApp, _ := v3DemoProfiles()
+	ramApp := *fileApp
+	ramApp.SecretSource, ramApp.SecretFile, ramApp.SecretKey = contracts.SecretSourceRAM, "", "locked-app-key"
+
+	_ = mgr.SetPaused(ctx, true)
+	if _, err := mgr.Acquire(ctx, contracts.AcquireRequest{Project: "acme/demo-app", Holder: "h1", Profile: &ramApp}); !contracts.IsCode(err, contracts.ErrPaused) || cloner.gotRef != "" {
+		t.Fatalf("expected ERR_PAUSED before EnsureRepo, got err=%v ref=%q", err, cloner.gotRef)
+	}
+	_ = mgr.SetPaused(ctx, false)
+
+	badProf := ramApp
+	badProf.Version = 99
+	badCreds := &contracts.EphemeralCredentials{ForgeSecret: "sensitive-secret"}
+	if _, err := mgr.Acquire(ctx, contracts.AcquireRequest{Project: "acme/demo-app", Holder: "h1", Profile: &badProf, Credentials: badCreds}); !contracts.IsCode(err, contracts.ErrInvalidArgument) || cloner.gotRef != "" {
+		t.Fatalf("expected ERR_INVALID_ARGUMENT before EnsureRepo, got err=%v ref=%q", err, cloner.gotRef)
+	}
+	if badCreds.ForgeSecret != "" {
+		t.Fatal("expected req.Credentials wiped even when Acquire fails fast")
+	}
+	if _, err := mgr.Acquire(ctx, contracts.AcquireRequest{Project: "acme/demo-app", Holder: "h1", Profile: &ramApp}); !contracts.IsCode(err, contracts.ErrRAMLocked) || cloner.gotRef != "" {
+		t.Fatalf("expected ERR_RAM_LOCKED before EnsureRepo, got err=%v ref=%q", err, cloner.gotRef)
+	}
+	wrongEmail := *fileApp
+	wrongEmail.GitUserEmail = "wrong@users.noreply.github.com"
+	if _, err := mgr.Acquire(ctx, contracts.AcquireRequest{Project: "acme/demo-app", Holder: "h1", Profile: &wrongEmail, Credentials: &contracts.EphemeralCredentials{ForgeSecret: v3RSAPrivPEM}}); !contracts.IsCode(err, contracts.ErrIdentityMismatch) || cloner.gotRef != "" {
+		t.Fatalf("expected ERR_IDENTITY_MISMATCH before EnsureRepo, got err=%v ref=%q", err, cloner.gotRef)
+	}
+
+	acq, err := mgr.Acquire(ctx, contracts.AcquireRequest{Project: "acme/demo-app", Holder: "h1", SessionID: "s-owner", SlotID: "slot-ff", Profile: fileApp, Credentials: &contracts.EphemeralCredentials{ForgeSecret: v3RSAPrivPEM}})
+	if err != nil {
+		t.Fatalf("valid v3 Acquire failed: %v", err)
+	}
+	if _, err := mgr.Park(ctx, contracts.ParkRequest{SlotID: acq.SlotID, Holder: "h1", SessionID: "s-owner"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.Resume(ctx, contracts.ResumeRequest{SlotID: acq.SlotID, Holder: "h1", SessionID: "s-intruder"}); !contracts.IsCode(err, contracts.ErrForeignSession) {
+		t.Fatalf("expected ErrForeignSession before profile check on Resume, got %v", err)
+	}
+	if _, err := mgr.Resume(ctx, contracts.ResumeRequest{SlotID: acq.SlotID, Holder: "h1", SessionID: "s-owner"}); !contracts.IsCode(err, contracts.ErrIdentityMissing) {
+		t.Fatalf("expected ERR_IDENTITY_MISSING when resuming v3 repo-backed slot with nil Profile, got %v", err)
+	}
+
+	acqInline, err := mgr.Acquire(ctx, contracts.AcquireRequest{Holder: "h1", SessionID: "s-owner", SlotID: "slot-inline-v3", InlineJSON: `{"image":"alpine:3.20"}`})
+	if err != nil {
+		t.Fatalf("inline Acquire failed: %v", err)
+	}
+	_, _ = mgr.Park(ctx, contracts.ParkRequest{SlotID: acqInline.SlotID, Holder: "h1", SessionID: "s-owner"})
+	if _, err := mgr.Resume(ctx, contracts.ResumeRequest{SlotID: acqInline.SlotID, Holder: "h1", SessionID: "s-owner"}); err != nil {
+		t.Fatalf("inline Resume without profile failed: %v", err)
+	}
+}
+
+func TestAuthV3_AppTokenModeTransitionsGitConfigKeyCleanupAndTokenBroker(t *testing.T) {
+	ctx := context.Background()
+	fakeGH := newV3FakeGitHub(t)
+	stateDir := filepath.Join(os.TempDir(), fmt.Sprintf("ado-l3b-%d", time.Now().UnixNano()))
+	t.Cleanup(func() { _ = os.RemoveAll(stateDir) })
+	sim := newV3SlotContainerSim(t)
+	fakeGHBin := filepath.Join(t.TempDir(), "ado-gh")
+	_ = os.WriteFile(fakeGHBin, []byte("#!/bin/sh\n"), 0o755)
+
+	projDir := filepath.Join(t.TempDir(), "demo-app")
+	_ = createV3HostGitRepo(t, projDir, "https://github.com/acme/demo-app.git")
+	cloner := &clonerStub{id: &contracts.ProjectIdentity{ProjectKey: "a1b2c3d4", ProjectLabel: "demo-app", CanonicalRoot: projDir, BaseName: "demo-app"}}
+	authMgr := auth.New(auth.Config{StateDir: stateDir, RuntimeDir: filepath.Join(stateDir, "rt"), HTTPClient: fakeGH.Client(), GitHubAPIBaseURL: "https://api.github.test", DockerExec: sim.authDockerExec})
+	gitMgr := gitops.New(gitops.Config{DockerExec: sim.gitopsDockerExec, SlotGHSourcePath: fakeGHBin})
+	gwMgr := gateway.New(gateway.Config{StateDir: stateDir, Runner: noopGatewayCommandRunner{}})
+	insp := &lifecycleInspector{fakeInspector: fakeInspector{existingCtrs: map[string]bool{"ctr-slot-mode": true}}}
+	mgr := lease.New(lease.Dependencies{StateDir: stateDir, ProjectMgr: cloner, Gateway: gwMgr, Devcontainer: &fakeDevcontainer{}, Auth: authMgr, GitOps: gitMgr, DockerInspect: insp})
+
+	appProfile, tokProfile := v3DemoProfiles()
+	appCreds := &contracts.EphemeralCredentials{ForgeSecret: v3RSAPrivPEM}
+	acq, err := mgr.Acquire(ctx, contracts.AcquireRequest{Project: "acme/demo-app", Holder: "h-mode", SessionID: "s-mode", SlotID: "slot-mode", Profile: appProfile, Credentials: appCreds})
+	if err != nil || acq.SlotID != "slot-mode" {
+		t.Fatalf("Acquire(app) failed: resp=%+v err=%v", acq, err)
+	}
+	if appCreds.ForgeSecret != "" {
+		t.Fatal("expected req.Credentials zeroed after Acquire")
+	}
+	leaseBytes, _ := os.ReadFile(filepath.Join(stateDir, "leases", "slot-mode.json"))
+	if strings.Contains(string(leaseBytes), "BEGIN RSA") || strings.Contains(string(leaseBytes), "forge_secret") || !strings.Contains(string(leaseBytes), `"auth": "app"`) {
+		t.Fatalf("unexpected persisted LeaseRecord: %s", string(leaseBytes))
+	}
+	policyPath := filepath.Join(stateDir, "gateway", "slot-mode", "git_policy.json")
+	if raw, err := os.ReadFile(policyPath); err != nil || !strings.Contains(string(raw), `"auth_mode": "app"`) {
+		t.Fatalf("expected git_policy.json auth_mode=app, err=%v raw=%s", err, string(raw))
+	}
+	sockPath := filepath.Join(stateDir, "gateway", "slot-mode", "auth", "token.sock")
+	st1, tokMain, _ := querySlotTokenBrokerSocket(t, sockPath, "acme/demo-app")
+	st2, tokSecondary, _ := querySlotTokenBrokerSocket(t, sockPath, "acme/shared-lib")
+	st3, tokEmptyRepo, _ := querySlotTokenBrokerSocket(t, sockPath, "")
+	if st1 != 200 || st2 != 200 || st3 != 200 || !strings.Contains(tokMain, "inst71_demo-app") || !strings.Contains(tokSecondary, "inst72_shared-lib") || tokEmptyRepo != tokMain {
+		t.Fatalf("unexpected /token?repo= results: (%d:%s, %d:%s, %d:%s)", st1, tokMain, st2, tokSecondary, st3, tokEmptyRepo)
+	}
+
+	wsDir, fsDir, _ := sim.dirsFor("slot-mode")
+	slotRepo := filepath.Join(wsDir, "demo-app")
+	if _, err := os.Lstat(filepath.Join(fsDir, "usr", "local", "bin", "git-remote-ado")); err != nil {
+		t.Fatalf("expected /usr/local/bin/git-remote-ado symlink installed: %v", err)
+	}
+	if runLeaseGit(t, slotRepo, "config", "commit.gpgsign") != "false" || runLeaseGit(t, slotRepo, "config", "http.http://gateway-slot-mode:3129.proxy") != "" {
+		t.Fatal("app mode git config mismatch")
+	}
+	if len(strings.Split(strings.TrimSpace(runLeaseGit(t, slotRepo, "config", "--local", "--get-all", "url.ado::http://gateway-slot-mode:3129/github/.insteadOf")), "\n")) != 3 {
+		t.Fatal("expected 3 ado:: insteadOf values")
+	}
+
+	if _, err := mgr.Park(ctx, contracts.ParkRequest{SlotID: "slot-mode", Holder: "h-mode", SessionID: "s-mode"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, mErr := authMgr.MintSlotGitToken(ctx, "slot-mode", "acme/demo-app", nil); !contracts.IsCode(mErr, contracts.ErrIdentityMissing) {
+		t.Fatalf("expected RAM credentials wiped on Park, got %v", mErr)
+	}
+
+	tokCreds := &contracts.EphemeralCredentials{ForgeSecret: fakeGH.pat, SigningPrivateKey: v3EdPrivPEM}
+	if _, err := mgr.Resume(ctx, contracts.ResumeRequest{SlotID: "slot-mode", Holder: "h-mode", SessionID: "s-mode", Profile: tokProfile, Credentials: tokCreds}); err != nil {
+		t.Fatalf("Resume(token) failed: %v", err)
+	}
+	if tokCreds.ForgeSecret != "" || tokCreds.SigningPrivateKey != "" {
+		t.Fatal("expected req.Credentials zeroed after Resume")
+	}
+	wantDevPrivKey := "/home/devuser/.s" + "sh/container_signing"
+	if got := runLeaseGit(t, slotRepo, "config", "user.signingkey"); got != wantDevPrivKey || strings.HasSuffix(got, ".pub") {
+		t.Fatalf("token user.signingkey = %q, want private key %q", got, wantDevPrivKey)
+	}
+	if runLeaseGit(t, slotRepo, "config", "commit.gpgsign") != "true" || runLeaseGit(t, slotRepo, "config", "gpg.format") != "ssh" || runLeaseGit(t, slotRepo, "config", "http.http://gateway-slot-mode:3129.proxy") != "" {
+		t.Fatal("token mode git config mismatch")
+	}
+	if len(strings.Split(strings.TrimSpace(runLeaseGit(t, slotRepo, "config", "--local", "--get-all", "url.http://gateway-slot-mode:3129/github/.insteadOf")), "\n")) != 3 {
+		t.Fatal("expected 3 http insteadOf values in token mode")
+	}
+	if out, cErr := exec.Command("git", "-C", slotRepo, "config", "--local", "--get-all", "url.ado::http://gateway-slot-mode:3129/github/.insteadOf").CombinedOutput(); cErr == nil {
+		t.Fatalf("expected ado:: insteadOf cleared in token mode, got %q", string(out))
+	}
+	devSSHDir, rootSSHDir := filepath.Join(fsDir, "home", "devuser", ".ssh"), filepath.Join(fsDir, "root", ".ssh")
+	for _, name := range []string{"container_signing", "container_signing.pub", "allowed_signers"} {
+		if _, err := os.Stat(filepath.Join(devSSHDir, name)); err != nil {
+			t.Fatalf("expected %s provisioned in %s: %v", name, devSSHDir, err)
+		}
+	}
+	if raw, _ := os.ReadFile(policyPath); !strings.Contains(string(raw), `"auth_mode": "token"`) {
+		t.Fatalf("expected git_policy.json auth_mode=token, got %s", string(raw))
+	}
+
+	_ = os.MkdirAll(rootSSHDir, 0o700)
+	for _, name := range []string{"container_signing", "container_signing.pub", "allowed_signers"} {
+		_ = os.WriteFile(filepath.Join(rootSSHDir, name), []byte("root-key"), 0o600)
+	}
+	_, _ = mgr.Park(ctx, contracts.ParkRequest{SlotID: "slot-mode", Holder: "h-mode", SessionID: "s-mode"})
+	if _, err := mgr.Resume(ctx, contracts.ResumeRequest{SlotID: "slot-mode", Holder: "h-mode", SessionID: "s-mode", Profile: appProfile, Credentials: &contracts.EphemeralCredentials{ForgeSecret: v3RSAPrivPEM}}); err != nil {
+		t.Fatalf("Resume(app) failed: %v", err)
+	}
+	for _, dir := range []string{rootSSHDir, devSSHDir} {
+		for _, name := range []string{"container_signing", "container_signing.pub", "allowed_signers"} {
+			if _, err := os.Lstat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+				t.Fatalf("expected %s/%s deleted on Resume(app), err=%v", dir, name, err)
+			}
+		}
+	}
+	if runLeaseGit(t, slotRepo, "config", "commit.gpgsign") != "false" {
+		t.Fatal("expected commit.gpgsign=false after Resume(app)")
+	}
+	if out, cErr := exec.Command("git", "-C", slotRepo, "config", "--local", "--get", "user.signingkey").CombinedOutput(); cErr == nil {
+		t.Fatalf("expected user.signingkey unset in app mode, got %q", string(out))
+	}
+	if raw, _ := os.ReadFile(policyPath); !strings.Contains(string(raw), `"auth_mode": "app"`) {
+		t.Fatalf("expected git_policy.json restored to auth_mode=app, got %s", string(raw))
+	}
+}
+
+type v3FakeRescue struct {
+	mu        sync.Mutex
+	archives  map[string]*contracts.RescueMetadata
+	onRestore func(archiveID, slotID string) error
+}
+
+func (r *v3FakeRescue) ArchiveSlot(_ context.Context, rec *contracts.LeaseRecord) (*contracts.RescueMetadata, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.archives == nil {
+		r.archives = make(map[string]*contracts.RescueMetadata)
+	}
+	var profCopy *contracts.ProjectProfile
+	if rec.Profile != nil {
+		cp := *rec.Profile
+		profCopy = &cp
+	}
+	m := &contracts.RescueMetadata{
+		ArchiveID: "arch-" + rec.SlotID, SlotID: rec.SlotID, ProjectKey: rec.ProjectKey, ProjectLabel: rec.ProjectLabel,
+		RepoRoot: rec.RepoRoot, MainRepoName: rec.MainRepoName, Holder: rec.Holder,
+		Repos: append([]contracts.RepoStatus(nil), rec.Repos...), Profile: profCopy,
+	}
+	r.archives[m.ArchiveID] = m
+	return m, nil
+}
+func (r *v3FakeRescue) RestoreArchive(_ context.Context, archiveID, slotID, _ string) (*contracts.RescueMetadata, error) {
+	r.mu.Lock()
+	m, ok := r.archives[archiveID]
+	fn := r.onRestore
+	r.mu.Unlock()
+	if !ok {
+		return nil, contracts.NewError(contracts.ErrSlotNotFound, "archive not found")
+	}
+	if fn != nil {
+		if err := fn(archiveID, slotID); err != nil {
+			return nil, err
+		}
+	}
+	return m, nil
+}
+func (r *v3FakeRescue) List(context.Context, string) ([]contracts.RescueMetadata, error) {
+	return nil, nil
+}
+func (r *v3FakeRescue) Inspect(_ context.Context, archiveID string) (*contracts.RescueInspectResponse, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	m, ok := r.archives[archiveID]
+	if !ok {
+		return nil, contracts.NewError(contracts.ErrSlotNotFound, "archive not found")
+	}
+	return &contracts.RescueInspectResponse{Metadata: *m}, nil
+}
+func (r *v3FakeRescue) Annotate(context.Context, contracts.RescueAnnotateRequest) (*contracts.RescueMetadata, error) {
+	return nil, nil
+}
+func (r *v3FakeRescue) Purge(context.Context, contracts.RescuePurgeRequest) error { return nil }
+func (r *v3FakeRescue) RunSlowClean(context.Context) (int, error)                 { return 0, nil }
+
+func TestAuthV3_ResumeAndWarmReuseIdentityDriftAndRescueBranchForwarding(t *testing.T) {
+	ctx := context.Background()
+	fakeGH := newV3FakeGitHub(t)
+	stateDir := t.TempDir()
+	sim := newV3SlotContainerSim(t)
+	projDir := filepath.Join(t.TempDir(), "demo-app")
+	_ = createV3HostGitRepo(t, projDir, "")
+
+	authMgr := auth.New(auth.Config{StateDir: stateDir, RuntimeDir: filepath.Join(stateDir, "rt"), HTTPClient: fakeGH.Client(), GitHubAPIBaseURL: "https://api.github.test", DockerExec: sim.authDockerExec})
+	gitMgr := gitops.New(gitops.Config{DockerExec: sim.gitopsDockerExec})
+	rescueSpy := &v3FakeRescue{}
+	insp := &lifecycleInspector{fakeInspector: fakeInspector{existingCtrs: map[string]bool{"ctr-slot-d1": true, "ctr-slot-d2": true}}}
+	var checkedOutBranch string
+	dc := &fakeDevcontainer{
+		execHook: func(_ context.Context, _ string, cmd []string) (int, string, string, error) {
+			if len(cmd) >= 2 && cmd[0] == "id" {
+				return 0, "root\n", "", nil
+			}
+			if len(cmd) >= 4 && cmd[0] == "git" && cmd[3] == "checkout" {
+				checkedOutBranch = cmd[len(cmd)-1]
+				return 0, "", "", nil
+			}
+			return 0, "ok", "", nil
+		},
+	}
+	mgr := lease.New(lease.Dependencies{
+		StateDir: stateDir, ProjectMgr: project.NewManager(filepath.Dir(projDir), stateDir),
+		Gateway: &lifecycleGateway{}, Devcontainer: dc, Auth: authMgr, GitOps: gitMgr, Rescue: rescueSpy, DockerInspect: insp,
+	})
+	appProf, tokProf := v3DemoProfiles()
+	for _, sID := range []string{"slot-d1", "slot-d2"} {
+		if _, err := mgr.Acquire(ctx, contracts.AcquireRequest{Project: projDir, Holder: "h1", SessionID: "s1", SlotID: sID, Profile: appProf, Credentials: &contracts.EphemeralCredentials{ForgeSecret: v3RSAPrivPEM}}); err != nil {
+			t.Fatalf("Acquire %s: %v", sID, err)
+		}
+	}
+	wsD1, _, _ := sim.dirsFor("slot-d1")
+	repoD1 := filepath.Join(wsD1, "demo-app")
+	runLeaseGit(t, repoD1, "checkout", "-b", "feat/untracked-side")
+	_ = os.WriteFile(filepath.Join(repoD1, "drift.txt"), []byte("drift\n"), 0o644)
+	runLeaseGit(t, repoD1, "add", "drift.txt")
+	runLeaseGit(t, repoD1, "-c", "user.name="+appProf.GitUserName, "-c", "user.email="+appProf.GitUserEmail, "commit", "-m", "bot commit")
+	runLeaseGit(t, repoD1, "checkout", "main")
+	_, _ = mgr.Park(ctx, contracts.ParkRequest{SlotID: "slot-d1", Holder: "h1", SessionID: "s1"})
+	_, _ = mgr.Park(ctx, contracts.ParkRequest{SlotID: "slot-d2", Holder: "h1", SessionID: "s1"})
+
+	if _, err := mgr.Resume(ctx, contracts.ResumeRequest{SlotID: "slot-d1", Holder: "h1", SessionID: "s1", Profile: tokProf, Credentials: &contracts.EphemeralCredentials{ForgeSecret: fakeGH.pat, SigningPrivateKey: v3EdPrivPEM}}); !contracts.IsCode(err, contracts.ErrIdentityDrift) {
+		t.Fatalf("expected ERR_IDENTITY_DRIFT on parked Resume, got %v", err)
+	}
+	if st, ok := mgr.GetSlot("slot-d1"); !ok || st.State != contracts.SlotStateParked {
+		t.Fatalf("expected drifted slot-d1 reverted to parked, got %+v", st)
+	}
+	if _, _, mErr := authMgr.MintSlotGitToken(ctx, "slot-d1", "acme/demo-app", nil); !contracts.IsCode(mErr, contracts.ErrIdentityMissing) {
+		t.Fatalf("expected slot-d1 RAM cleared after drift, got %v", mErr)
+	}
+
+	if _, err := mgr.Acquire(ctx, contracts.AcquireRequest{Project: projDir, Holder: "h1", SessionID: "s1", SlotID: "slot-d1", Profile: tokProf, Credentials: &contracts.EphemeralCredentials{ForgeSecret: fakeGH.pat, SigningPrivateKey: v3EdPrivPEM}}); !contracts.IsCode(err, contracts.ErrIdentityDrift) {
+		t.Fatalf("expected ERR_IDENTITY_DRIFT on explicit SlotID warm reuse, got %v", err)
+	}
+	reusedClean, err := mgr.Acquire(ctx, contracts.AcquireRequest{Project: projDir, Holder: "h1", SessionID: "s1", Profile: tokProf, Credentials: &contracts.EphemeralCredentials{ForgeSecret: fakeGH.pat, SigningPrivateKey: v3EdPrivPEM}})
+	if err != nil || !reusedClean.Reused || reusedClean.SlotID != "slot-d2" {
+		t.Fatalf("expected warm reuse to skip slot-d1 and reuse slot-d2, got resp=%+v err=%v", reusedClean, err)
+	}
+
+	d1Rec, _ := mgr.GetSlot("slot-d1")
+	archMeta, _ := rescueSpy.ArchiveSlot(ctx, d1Rec)
+	rescueSpy.onRestore = func(_, targetSlotID string) error {
+		wsTarget, _, _ := sim.dirsFor(targetSlotID)
+		repoTarget := filepath.Join(wsTarget, "demo-app")
+		_ = os.WriteFile(filepath.Join(repoTarget, "rescued.txt"), []byte("rescued\n"), 0o644)
+		runLeaseGit(t, repoTarget, "add", "rescued.txt")
+		runLeaseGit(t, repoTarget, "-c", "commit.gpgsign=false", "-c", "user.name="+appProf.GitUserName, "-c", "user.email="+appProf.GitUserEmail, "commit", "-m", "rescued bot commit")
+		return nil
+	}
+	if _, err := mgr.Resume(ctx, contracts.ResumeRequest{Target: archMeta.ArchiveID, Holder: "h2"}); !contracts.IsCode(err, contracts.ErrIdentityMissing) {
+		t.Fatalf("expected ERR_IDENTITY_MISSING on rescue Resume without Profile, got %v", err)
+	}
+	if _, err := mgr.Resume(ctx, contracts.ResumeRequest{Target: archMeta.ArchiveID, Holder: "h2", SessionID: "s2", Profile: tokProf, Credentials: &contracts.EphemeralCredentials{ForgeSecret: fakeGH.pat, SigningPrivateKey: v3EdPrivPEM}}); !contracts.IsCode(err, contracts.ErrIdentityDrift) {
+		t.Fatalf("expected ERR_IDENTITY_DRIFT on drifted rescue archive Resume, got %v", err)
+	}
+	if _, err := rescueSpy.Inspect(ctx, archMeta.ArchiveID); err != nil {
+		t.Fatalf("expected rescue archive preserved after drift teardown: %v", err)
+	}
+	slotsSnap, _, _ := mgr.Status(ctx, "")
+	for _, sl := range slotsSnap {
+		if sl.Holder == "h2" {
+			t.Fatalf("expected temporary restored slot for h2 torn down on drift: %+v", sl)
+		}
+	}
+	resumedArch, err := mgr.Resume(ctx, contracts.ResumeRequest{Target: archMeta.ArchiveID, Holder: "h2", SessionID: "s2", Profile: appProf, Credentials: &contracts.EphemeralCredentials{ForgeSecret: v3RSAPrivPEM}})
+	if err != nil || resumedArch.RestoredFrom != "archive:"+archMeta.ArchiveID {
+		t.Fatalf("expected matching-author rescue archive Resume to succeed, got resp=%+v err=%v", resumedArch, err)
+	}
+
+	branchCreds := &contracts.EphemeralCredentials{ForgeSecret: v3RSAPrivPEM}
+	resumedBranch, err := mgr.Resume(ctx, contracts.ResumeRequest{Target: "feat/new-branch", Project: projDir, Holder: "h3", SessionID: "s3", Profile: appProf, Credentials: branchCreds})
+	if err != nil || resumedBranch.RestoredFrom != "branch:feat/new-branch" || checkedOutBranch != "feat/new-branch" {
+		t.Fatalf("expected branch Resume with forwarded Profile to succeed, got resp=%+v branch=%q err=%v", resumedBranch, checkedOutBranch, err)
+	}
+	if branchCreds.ForgeSecret != "" {
+		t.Fatal("expected branch Resume to zero req.Credentials on return")
+	}
+}
+
+func TestAuthV3_AllTenRAMWipePathsAndPostRestartTokenMint(t *testing.T) {
+	ctx := context.Background()
+	fakeGH := newV3FakeGitHub(t)
+	stateDir := filepath.Join(os.TempDir(), fmt.Sprintf("ado-wipe-%d", time.Now().UnixNano()))
+	t.Cleanup(func() { _ = os.RemoveAll(stateDir) })
+	sim := newV3SlotContainerSim(t)
+	projDir := filepath.Join(t.TempDir(), "demo-app")
+	_ = createV3HostGitRepo(t, projDir, "https://github.com/acme/demo-app.git")
+	cloner := &clonerStub{id: &contracts.ProjectIdentity{ProjectKey: "a1b2c3d4", ProjectLabel: "demo-app", CanonicalRoot: projDir, BaseName: "demo-app"}}
+	authMgr := auth.New(auth.Config{StateDir: stateDir, RuntimeDir: filepath.Join(stateDir, "rt"), HTTPClient: fakeGH.Client(), GitHubAPIBaseURL: "https://api.github.test", DockerExec: sim.authDockerExec})
+	gitMgr := gitops.New(gitops.Config{DockerExec: sim.gitopsDockerExec})
+	gwMgr := gateway.New(gateway.Config{StateDir: stateDir, Runner: noopGatewayCommandRunner{}})
+	var failUp atomic.Bool
+	insp := &lifecycleInspector{fakeInspector: fakeInspector{existingCtrs: map[string]bool{}}}
+	mgr := lease.New(lease.Dependencies{
+		StateDir: stateDir, IdleLimitSec: 1, ProjectMgr: cloner, Gateway: gwMgr,
+		Devcontainer: &upFailableDevcontainer{fakeDevcontainer: &fakeDevcontainer{}, failUp: &failUp},
+		Auth:         authMgr, GitOps: gitMgr, DockerInspect: insp,
+	})
+	fileAppProf, _ := v3DemoProfiles()
+	assertCleared := func(slotID, label string) {
+		t.Helper()
+		if _, _, err := authMgr.MintSlotGitToken(ctx, slotID, "acme/demo-app", nil); !contracts.IsCode(err, contracts.ErrIdentityMissing) {
+			t.Fatalf("%s: expected RAM credentials cleared for %s, got %v", label, slotID, err)
+		}
+	}
+
+	failUp.Store(true)
+	if _, err := mgr.Acquire(ctx, contracts.AcquireRequest{Project: "acme/demo-app", Holder: "team/a", SlotID: "slot-abort", Profile: fileAppProf, Credentials: &contracts.EphemeralCredentials{ForgeSecret: v3RSAPrivPEM}}); err == nil {
+		t.Fatal("expected Acquire failure when Up fails")
+	}
+	failUp.Store(false)
+	assertCleared("slot-abort", "abortCreating")
+
+	insp.existingCtrs["ctr-slot-park-rel"] = true
+	if _, err := mgr.Acquire(ctx, contracts.AcquireRequest{Project: "acme/demo-app", Holder: "team/a", SlotID: "slot-park-rel", Profile: fileAppProf, Credentials: &contracts.EphemeralCredentials{ForgeSecret: v3RSAPrivPEM}}); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = mgr.Park(ctx, contracts.ParkRequest{SlotID: "slot-park-rel", Holder: "team/a"})
+	assertCleared("slot-park-rel", "Park+stopSlotContainers")
+	if _, err := mgr.Release(ctx, contracts.ReleaseRequest{SlotID: "slot-park-rel", Holder: "team/a", Discard: true}); err != nil {
+		t.Fatal(err)
+	}
+	assertCleared("slot-park-rel", "Release(parked)")
+
+	insp.existingCtrs["ctr-slot-act-rel"] = true
+	_, _ = mgr.Acquire(ctx, contracts.AcquireRequest{Project: "acme/demo-app", Holder: "team/a", SlotID: "slot-act-rel", Profile: fileAppProf, Credentials: &contracts.EphemeralCredentials{ForgeSecret: v3RSAPrivPEM}})
+	_, _ = mgr.Release(ctx, contracts.ReleaseRequest{SlotID: "slot-act-rel", Holder: "team/a", Discard: true})
+	assertCleared("slot-act-rel", "Release(active)+cleanupSlotResources")
+
+	maxOne := 1
+	_ = mgr.SetQuota(ctx, "quota-grp", &maxOne)
+	insp.existingCtrs["ctr-slot-q1"] = true
+	_, _ = mgr.Acquire(ctx, contracts.AcquireRequest{Project: "acme/demo-app", Holder: "quota-grp/w1", SlotID: "slot-q1", Profile: fileAppProf, Credentials: &contracts.EphemeralCredentials{ForgeSecret: v3RSAPrivPEM}})
+	backdateSlotActivity := func(sID string) {
+		lp := filepath.Join(stateDir, "leases", sID+".json")
+		raw, _ := os.ReadFile(lp)
+		var rec contracts.LeaseRecord
+		_ = json.Unmarshal(raw, &rec)
+		rec.LastActivityAt = time.Now().UTC().Add(-1 * time.Hour)
+		b, _ := json.Marshal(rec)
+		_ = os.WriteFile(lp, b, 0o600)
+	}
+	backdateSlotActivity("slot-q1")
+	_ = mgr.ReconcileStartup(ctx)
+	_ = authMgr.BindSlotCredentials(ctx, "slot-q1", "acme/demo-app", fileAppProf, &contracts.EphemeralCredentials{ForgeSecret: v3RSAPrivPEM})
+	insp.existingCtrs["ctr-slot-q2"] = true
+	if _, err := mgr.Acquire(ctx, contracts.AcquireRequest{Project: "acme/demo-app", Holder: "quota-grp/w2", SlotID: "slot-q2", Profile: fileAppProf, Credentials: &contracts.EphemeralCredentials{ForgeSecret: v3RSAPrivPEM}}); err != nil {
+		t.Fatalf("quota eviction Acquire failed: %v", err)
+	}
+	assertCleared("slot-q1", "evictClaimedSlot")
+
+	backdateSlotActivity("slot-q2")
+	_ = mgr.ReconcileStartup(ctx)
+	_ = authMgr.BindSlotCredentials(ctx, "slot-q2", "acme/demo-app", fileAppProf, &contracts.EphemeralCredentials{ForgeSecret: v3RSAPrivPEM})
+	if evicted, err := mgr.RunFastCleanOnce(ctx); err != nil || evicted != 1 {
+		t.Fatalf("RunFastCleanOnce expected 1 evicted, got (%d, %v)", evicted, err)
+	}
+	assertCleared("slot-q2", "FastClean")
+
+	insp.existingCtrs["ctr-slot-rev"] = true
+	_, _ = mgr.Acquire(ctx, contracts.AcquireRequest{Project: "acme/demo-app", Holder: "team/r", SessionID: "s-rev", SlotID: "slot-rev", Profile: fileAppProf, Credentials: &contracts.EphemeralCredentials{ForgeSecret: v3RSAPrivPEM}})
+	wsRev, _, _ := sim.dirsFor("slot-rev")
+	repoRev := filepath.Join(wsRev, "demo-app")
+	runLeaseGit(t, repoRev, "checkout", "-b", "feat/rev-drift")
+	_ = os.WriteFile(filepath.Join(repoRev, "rev.txt"), []byte("r\n"), 0o644)
+	runLeaseGit(t, repoRev, "add", "rev.txt")
+	runLeaseGit(t, repoRev, "-c", "user.name=Old", "-c", "user.email=old-rev@example.com", "commit", "-m", "rev")
+	_, _ = mgr.Park(ctx, contracts.ParkRequest{SlotID: "slot-rev", Holder: "team/r", SessionID: "s-rev"})
+	_ = authMgr.BindSlotCredentials(ctx, "slot-rev", "acme/demo-app", fileAppProf, &contracts.EphemeralCredentials{ForgeSecret: v3RSAPrivPEM})
+	if _, err := mgr.Acquire(ctx, contracts.AcquireRequest{Project: "acme/demo-app", Holder: "team/r", SessionID: "s-rev", SlotID: "slot-rev", Profile: fileAppProf, Credentials: &contracts.EphemeralCredentials{ForgeSecret: v3RSAPrivPEM}}); !contracts.IsCode(err, contracts.ErrIdentityDrift) {
+		t.Fatalf("expected ERR_IDENTITY_DRIFT triggering revertParked, got %v", err)
+	}
+	assertCleared("slot-rev", "revertParked")
+
+	ramAppProf := *fileAppProf
+	ramAppProf.SecretSource, ramAppProf.SecretFile, ramAppProf.SecretKey = contracts.SecretSourceRAM, "", "survive-ram-app"
+	_ = authMgr.UnlockRAM(ctx, contracts.SecretKindForge, "survive-ram-app", v3RSAPrivPEM)
+	insp.existingCtrs["ctr-slot-survive"] = true
+	_, _ = mgr.Acquire(ctx, contracts.AcquireRequest{Project: "acme/demo-app", Holder: "team/s", SlotID: "slot-survive", Profile: &ramAppProf})
+	insp.existingCtrs["ctr-slot-vanished"] = true
+	_, _ = mgr.Acquire(ctx, contracts.AcquireRequest{Project: "acme/demo-app", Holder: "team/v", SlotID: "slot-vanished", Profile: fileAppProf, Credentials: &contracts.EphemeralCredentials{ForgeSecret: v3RSAPrivPEM}})
+	insp.existingCtrs["ctr-slot-vanished"] = false
+	authMgr.ClearSlotCredentials("slot-survive")
+	if err := mgr.ReconcileStartup(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertCleared("slot-vanished", "ReconcileStartup(vanished)")
+	stSurv, tokSurv, errSurv := querySlotTokenBrokerSocket(t, filepath.Join(stateDir, "gateway", "slot-survive", "auth", "token.sock"), "")
+	if stSurv != 200 || !strings.Contains(tokSurv, "inst71_demo-app") {
+		t.Fatalf("post-restart empty-repo /token?repo= failed: status=%d tok=%q err=%q", stSurv, tokSurv, errSurv)
+	}
+	if raw, _ := os.ReadFile(filepath.Join(stateDir, "gateway", "slot-survive", "git_policy.json")); !strings.Contains(string(raw), `"auth_mode": "app"`) {
+		t.Fatalf("expected ReconcileStartup to preserve auth_mode=app, got %s", string(raw))
+	}
+
+	sd, hasShutdown := any(mgr).(interface{ Shutdown() })
+	if !hasShutdown {
+		t.Fatal("expected *lease.Manager to implement Shutdown()")
+	}
+	_ = authMgr.BindSlotCredentials(ctx, "slot-extra-shutdown", "acme/demo-app", fileAppProf, &contracts.EphemeralCredentials{ForgeSecret: v3RSAPrivPEM})
+	sd.Shutdown()
+	assertCleared("slot-extra-shutdown", "Shutdown")
+}
+
+func TestAuthV3_WarmReuseResetTokenMintAndActiveResumeDriftPreservesBinding(t *testing.T) {
+	ctx := context.Background()
+	fakeGH := newV3FakeGitHub(t)
+	stateDir := filepath.Join(os.TempDir(), fmt.Sprintf("ado-waking-%d", time.Now().UnixNano()))
+	t.Cleanup(func() { _ = os.RemoveAll(stateDir) })
+	sim := newV3SlotContainerSim(t)
+	projDir := filepath.Join(t.TempDir(), "demo-app")
+	_ = createV3HostGitRepo(t, projDir, "https://github.com/acme/demo-app.git")
+	cloner := &clonerStub{id: &contracts.ProjectIdentity{ProjectKey: "w1a2b3c4", ProjectLabel: "demo-app", CanonicalRoot: projDir, BaseName: "demo-app"}}
+	authMgr := auth.New(auth.Config{StateDir: stateDir, RuntimeDir: filepath.Join(stateDir, "rt"), HTTPClient: fakeGH.Client(), GitHubAPIBaseURL: "https://api.github.test", DockerExec: sim.authDockerExec})
+	ghSrc := filepath.Join(t.TempDir(), "ado-gh")
+	_ = os.WriteFile(ghSrc, []byte("#!/bin/sh\n"), 0o755)
+	gitMgr := gitops.New(gitops.Config{DockerExec: sim.gitopsDockerExec, SlotGHSourcePath: ghSrc})
+	gwMgr := gateway.New(gateway.Config{StateDir: stateDir, Runner: noopGatewayCommandRunner{}})
+	insp := &lifecycleInspector{fakeInspector: fakeInspector{existingCtrs: map[string]bool{"ctr-slot-w1": true, "ctr-slot-act": true}}}
+	mgr := lease.New(lease.Dependencies{
+		StateDir: stateDir, ProjectMgr: cloner, Gateway: gwMgr, Devcontainer: &fakeDevcontainer{},
+		Auth: authMgr, GitOps: gitMgr, DockerInspect: insp,
+	})
+	appProf, tokProf := v3DemoProfiles()
+
+	// 1. Park a slot (clearing persisted Profile to nil), then warm-reuse it with tokProf and query token.sock inside ResetWarmSlot.
+	if _, err := mgr.Acquire(ctx, contracts.AcquireRequest{Project: "acme/demo-app", Holder: "h1", SessionID: "s1", SlotID: "slot-w1", Profile: appProf, Credentials: &contracts.EphemeralCredentials{ForgeSecret: v3RSAPrivPEM}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.Park(ctx, contracts.ParkRequest{SlotID: "slot-w1", Holder: "h1", SessionID: "s1"}); err != nil {
+		t.Fatal(err)
+	}
+	lp := filepath.Join(stateDir, "leases", "slot-w1.json")
+	rawLease, _ := os.ReadFile(lp)
+	var parkedRec contracts.LeaseRecord
+	_ = json.Unmarshal(rawLease, &parkedRec)
+	parkedRec.Profile = nil
+	rawNilProf, _ := json.Marshal(parkedRec)
+	_ = os.WriteFile(lp, rawNilProf, 0o600)
+	_ = mgr.ReconcileStartup(ctx)
+	sockW1 := filepath.Join(stateDir, "gateway", "slot-w1", "auth", "token.sock")
+	var resetHookCalls int
+	sim.onResetFetch = func(slotID string) error {
+		resetHookCalls++
+		st, tok, errMsg := querySlotTokenBrokerSocket(t, sockW1, "acme/demo-app")
+		if st != 200 || tok != fakeGH.pat {
+			return fmt.Errorf("token.sock during ResetWarmSlot on %s returned status=%d tok=%q err=%q", slotID, st, tok, errMsg)
+		}
+		return nil
+	}
+	reused, err := mgr.Acquire(ctx, contracts.AcquireRequest{
+		Project: "acme/demo-app", Holder: "h1", SessionID: "s1", Profile: tokProf,
+		Credentials: &contracts.EphemeralCredentials{ForgeSecret: fakeGH.pat, SigningPrivateKey: v3EdPrivPEM},
+	})
+	if err != nil || !reused.Reused || resetHookCalls != 1 {
+		t.Fatalf("expected warm reuse with in-flight ResetWarmSlot token.sock mint to succeed (calls=%d), got resp=%+v err=%v", resetHookCalls, reused, err)
+	}
+
+	// Verify failed ResetWarmSlot during warm reuse rolls back waking state and wipes newly bound RAM credentials.
+	_, _ = mgr.Park(ctx, contracts.ParkRequest{SlotID: "slot-w1", Holder: "h1", SessionID: "s1"})
+	sim.onResetFetch = func(string) error { return fmt.Errorf("simulated fetch failure") }
+	if _, err := mgr.Acquire(ctx, contracts.AcquireRequest{
+		Project: "acme/demo-app", Holder: "h1", SessionID: "s1", SlotID: "slot-w1", Profile: appProf,
+		Credentials: &contracts.EphemeralCredentials{ForgeSecret: v3RSAPrivPEM},
+	}); err == nil {
+		t.Fatal("expected warm reuse to fail when ResetWarmSlot fails")
+	}
+	sim.onResetFetch = nil
+	if _, err := os.Stat(sockW1); !os.IsNotExist(err) {
+		t.Fatalf("expected PauseGateway on failed warm-reuse rollback to close token.sock, err=%v", err)
+	}
+	_, _ = gwMgr.EnsureTokenBroker("slot-w1")
+	if st, _, _ := querySlotTokenBrokerSocket(t, sockW1, "acme/demo-app"); st == 200 {
+		t.Fatal("expected token.sock to reject parked slot after failed warm-reuse rollback")
+	}
+	if _, _, err := authMgr.MintSlotGitToken(ctx, "slot-w1", "acme/demo-app", nil); !contracts.IsCode(err, contracts.ErrIdentityMissing) {
+		t.Fatalf("expected failed warm-reuse rollback to clear bound RAM credentials, got %v", err)
+	}
+	var resumeInstallCalls int
+	sim.onInstallGH = func(slotID string) error {
+		resumeInstallCalls++
+		if st, tok, errMsg := querySlotTokenBrokerSocket(t, sockW1, "acme/demo-app"); st != 200 || tok != fakeGH.pat {
+			return fmt.Errorf("token.sock during parked Resume on %s returned status=%d tok=%q err=%q", slotID, st, tok, errMsg)
+		}
+		return nil
+	}
+	if _, err := mgr.Resume(ctx, contracts.ResumeRequest{
+		SlotID: "slot-w1", Holder: "h1", SessionID: "s1", Profile: tokProf,
+		Credentials: &contracts.EphemeralCredentials{ForgeSecret: fakeGH.pat, SigningPrivateKey: v3EdPrivPEM},
+	}); err != nil || resumeInstallCalls != 1 {
+		t.Fatalf("expected parked Resume in-flight token.sock mint to succeed (calls=%d): %v", resumeInstallCalls, err)
+	}
+	sim.onInstallGH = nil
+
+	// 2. Active SecretSourceFile slot with unpushed commits preserves RAM binding when Resume rejects on ERR_IDENTITY_DRIFT.
+	if _, err := mgr.Acquire(ctx, contracts.AcquireRequest{
+		Project: "acme/demo-app", Holder: "h1", SessionID: "s1", SlotID: "slot-act", Profile: tokProf,
+		Credentials: &contracts.EphemeralCredentials{ForgeSecret: fakeGH.pat, SigningPrivateKey: v3EdPrivPEM},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	wsAct, _, _ := sim.dirsFor("slot-act")
+	repoAct := filepath.Join(wsAct, "demo-app")
+	runLeaseGit(t, repoAct, "checkout", "-b", "feat/active-work")
+	_ = os.WriteFile(filepath.Join(repoAct, "active.txt"), []byte("work\n"), 0o644)
+	runLeaseGit(t, repoAct, "add", "active.txt")
+	runLeaseGit(t, repoAct, "-c", "commit.gpgsign=false", "-c", "user.name="+tokProf.GitUserName, "-c", "user.email="+tokProf.GitUserEmail, "commit", "-m", "active commit")
+
+	if _, err := mgr.Resume(ctx, contracts.ResumeRequest{
+		SlotID: "slot-act", Holder: "h2", SessionID: "s2", Takeover: true, Profile: appProf,
+		Credentials: &contracts.EphemeralCredentials{ForgeSecret: v3RSAPrivPEM},
+	}); !contracts.IsCode(err, contracts.ErrIdentityDrift) {
+		t.Fatalf("expected ERR_IDENTITY_DRIFT on active-slot Resume with mismatched profile, got %v", err)
+	}
+	sockAct := filepath.Join(stateDir, "gateway", "slot-act", "auth", "token.sock")
+	if st, tok, errMsg := querySlotTokenBrokerSocket(t, sockAct, "acme/demo-app"); st != 200 || tok != fakeGH.pat {
+		t.Fatalf("expected active SecretSourceFile slot /token minting intact after rejected Resume, got status=%d tok=%q err=%q", st, tok, errMsg)
+	}
+}
+
+type upFailableDevcontainer struct {
+	*fakeDevcontainer
+	failUp *atomic.Bool
+}
+
+func (u *upFailableDevcontainer) Up(ctx context.Context, slotID, ws, cfg string) (string, error) {
+	if u.failUp != nil && u.failUp.Load() {
+		return "", contracts.NewError(contracts.ErrInternal, "simulated Up failure")
+	}
+	return u.fakeDevcontainer.Up(ctx, slotID, ws, cfg)
 }

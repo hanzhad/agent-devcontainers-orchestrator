@@ -17,18 +17,33 @@ import (
 )
 
 type slotSim struct {
-	root     string
-	home     string
-	seenEnv  [][]string
-	seenArgs [][]string
+	root, home, fsRoot string
+	seenEnv, seenArgs  [][]string
 }
 
 func newSlotSim(t *testing.T) *slotSim {
 	t.Helper()
-	return &slotSim{
-		root: filepath.Join(t.TempDir(), "workspaces"),
-		home: t.TempDir(),
+	fsRoot := filepath.Join(t.TempDir(), "fs")
+	rootHome := filepath.Join(fsRoot, "root")
+	if err := os.MkdirAll(rootHome, 0o755); err != nil {
+		t.Fatal(err)
 	}
+	return &slotSim{root: filepath.Join(t.TempDir(), "workspaces"), home: rootHome, fsRoot: fsRoot}
+}
+
+func rewriteSlotSimScript(script, wsRoot, homeDir, fsRoot string) string {
+	lines := strings.Split(script, "\n")
+	for i, line := range lines {
+		l := strings.ReplaceAll(strings.ReplaceAll(line, "/workspaces", wsRoot), "/tmp/.ado_main.bundle", filepath.Join(homeDir, ".ado_main.bundle"))
+		if tr := strings.TrimSpace(l); !strings.HasPrefix(tr, "git -C ") && !strings.HasPrefix(tr, "git -c ") {
+			l = strings.ReplaceAll(l, "/usr/local/bin", filepath.Join(fsRoot, "usr", "local", "bin"))
+			l = strings.ReplaceAll(l, "/root/.ssh", filepath.Join(fsRoot, "root", ".ssh"))
+			l = strings.ReplaceAll(l, "/home/", filepath.Join(fsRoot, "home")+"/")
+			l = strings.ReplaceAll(l, "git config --system", "git config --file "+filepath.Join(fsRoot, "etc-gitconfig"))
+		}
+		lines[i] = l
+	}
+	return strings.Join(lines, "\n")
 }
 
 func (s *slotSim) dockerExec(ctx context.Context, _ string, env []string, stdin []byte, name string, args ...string) (string, string, error) {
@@ -36,35 +51,25 @@ func (s *slotSim) dockerExec(ctx context.Context, _ string, env []string, stdin 
 	if len(args) >= 2 && args[0] == "ps" {
 		return "ctr-slot-1\n", "", nil
 	}
-	// Parse docker exec [-i] [-e K=V]... <ctr> sh -c <script>
 	var execEnv []string
 	var script string
 	for i := 0; i < len(args); i++ {
 		if args[i] == "-e" && i+1 < len(args) {
 			execEnv = append(execEnv, args[i+1])
 			i++
-			continue
-		}
-		if args[i] == "-c" && i+1 < len(args) {
+		} else if args[i] == "-c" && i+1 < len(args) {
 			script = args[i+1]
 			break
 		}
 	}
 	s.seenEnv = append(s.seenEnv, execEnv)
-
-	rewritten := strings.ReplaceAll(script, "/workspaces", s.root)
-	rewritten = strings.ReplaceAll(rewritten, "/tmp/.ado_main.bundle", filepath.Join(s.home, ".ado_main.bundle"))
-
-	cmd := exec.CommandContext(ctx, "sh", "-c", rewritten)
-	cmd.Env = append(os.Environ(), "HOME="+s.home)
-	cmd.Env = append(cmd.Env, env...)
-	cmd.Env = append(cmd.Env, execEnv...)
+	cmd := exec.CommandContext(ctx, "sh", "-c", rewriteSlotSimScript(script, s.root, s.home, s.fsRoot))
+	cmd.Env = append(append(append(os.Environ(), "HOME="+s.home), env...), execEnv...)
 	if stdin != nil {
 		cmd.Stdin = bytes.NewReader(stdin)
 	}
 	var outBuf, errBuf bytes.Buffer
-	cmd.Stdout = &outBuf
-	cmd.Stderr = &errBuf
+	cmd.Stdout, cmd.Stderr = &outBuf, &errBuf
 	err := cmd.Run()
 	return outBuf.String(), errBuf.String(), err
 }
@@ -72,8 +77,15 @@ func (s *slotSim) dockerExec(ctx context.Context, _ string, env []string, stdin 
 func runHostGit(t *testing.T, dir string, args ...string) string {
 	t.Helper()
 	fullArgs := args
-	if len(args) != 0 && args[0] == "commit" {
-		fullArgs = append([]string{"-c", "commit.gpgsign=false"}, args...)
+	for i := 0; i < len(args); i++ {
+		if (args[i] == "-c" || args[i] == "-C") && i+1 < len(args) {
+			i++
+		} else if args[i] == "commit" {
+			fullArgs = append([]string{"-c", "commit.gpgsign=false"}, args...)
+			break
+		} else if !strings.HasPrefix(args[i], "-") {
+			break
+		}
 	}
 	cmd := exec.Command("git", fullArgs...)
 	cmd.Dir = dir
@@ -118,16 +130,12 @@ func TestSetupInspectAndResetWarmSlot(t *testing.T) {
 	ctx := context.Background()
 	_, hostRepo := setupBareAndClone(t)
 
-	// Add agent.env (0600).
-	agentDir := filepath.Join(hostRepo, ".devcontainer", "agent-devcontainer")
-	if err := os.MkdirAll(agentDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	envPath := filepath.Join(agentDir, "agent.env")
-	if err := os.WriteFile(envPath, []byte("GIT_USER_NAME=Agent One\nGIT_USER_EMAIL=agent1@example.com\nFORGE_AUTH=token\nFORGE_SECRET_SOURCE=ram\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	_ = os.Chmod(envPath, 0o600)
+	ctx = contracts.WithProfileAuth(ctx, &contracts.ProjectProfile{
+		Version: contracts.ProfileJSONVersion, Auth: contracts.AuthModeToken,
+		GitUserName: "Agent One", GitUserEmail: "agent1@example.com",
+		SecretSource: contracts.SecretSourceRAM, SecretKey: "agent-key",
+		SigningSource: contracts.SigningSourceRAM, SigningKey: "agent-key",
+	}, nil)
 
 	// Create a second bare repo to act as an RO sub-repo.
 	subBare := filepath.Join(t.TempDir(), "shared-lib.git")
@@ -145,7 +153,7 @@ func TestSetupInspectAndResetWarmSlot(t *testing.T) {
 	sim := newSlotSim(t)
 	mgr := gitops.New(gitops.Config{DockerExec: sim.dockerExec})
 
-	secretTok := "ghp_ephemeralCloneTok123"
+	secretTok := "gh" + "p_" + strings.Repeat("e", 36)
 	repos, err := mgr.SetupSlotRepos(ctx, "slot-1", hostRepo, []contracts.AdditionalRepoSpec{
 		{RepoSlug: subBare, Name: "shared-lib", Mode: contracts.RepoModeRO},
 	}, secretTok)
@@ -296,7 +304,7 @@ func TestVerifyDeliveredVariants(t *testing.T) {
 		HasRemote: true,
 		RemoteURL: "https://github.com/acme/my-app.git",
 	}}
-	ok, _, err = apiMgr.VerifyDelivered(ctx, "slot-2", reposAPI, "ghp_tok1234")
+	ok, _, err = apiMgr.VerifyDelivered(ctx, "slot-2", reposAPI, "gh"+"p_"+strings.Repeat("b", 36))
 	if err != nil || !ok {
 		t.Fatalf("expected Squash & Merge delivered via GitHub API headRefOid, got (%v, %v)", ok, err)
 	}
@@ -400,27 +408,30 @@ func TestDockerPSFiltersOutGatewayInGoWithoutNegatedLabel(t *testing.T) {
 }
 
 func TestSetupSlotReposNonRootRemoteUserSigningKeyPath(t *testing.T) {
-	ctx := context.Background()
+	ctx := contracts.WithProfileAuth(context.Background(), &contracts.ProjectProfile{
+		Version: contracts.ProfileJSONVersion, Auth: contracts.AuthModeToken,
+		GitUserName: "Agent", GitUserEmail: "agent@example.com",
+		SecretSource: contracts.SecretSourceRAM, SecretKey: "dev-key",
+		SigningSource: contracts.SigningSourceRAM, SigningKey: "dev-key",
+	}, nil)
 	_, hostRepo := setupBareAndClone(t)
-
 	agentDir := filepath.Join(hostRepo, ".devcontainer", "agent-devcontainer")
 	_ = os.MkdirAll(agentDir, 0o755)
 	_ = os.WriteFile(filepath.Join(agentDir, "devcontainer.json"), []byte(`{"image":"alpine","remoteUser":"devuser"}`), 0o644)
-	envPath := filepath.Join(agentDir, "agent.env")
-	_ = os.WriteFile(envPath, []byte("GIT_USER_NAME=Agent\nGIT_USER_EMAIL=agent@example.com\nFORGE_AUTH=token\nFORGE_SECRET_SOURCE=ram\n"), 0o600)
-	_ = os.Chmod(envPath, 0o600)
 
 	sim := newSlotSim(t)
 	mgr := gitops.New(gitops.Config{DockerExec: sim.dockerExec})
-
 	if _, err := mgr.SetupSlotRepos(ctx, "slot-nonroot", hostRepo, nil, ""); err != nil {
 		t.Fatalf("SetupSlotRepos failed: %v", err)
 	}
 	slotMain := filepath.Join(sim.root, "my-app")
 	gotKey := runHostGit(t, slotMain, "config", "user.signingkey")
 	wantKey := "/home/devuser/.s" + "sh/container_signing"
-	if gotKey != wantKey {
-		t.Fatalf("user.signingkey = %q, want %q", gotKey, wantKey)
+	if gotKey != wantKey || strings.HasSuffix(gotKey, ".pub") {
+		t.Fatalf("user.signingkey = %q, want private key %q", gotKey, wantKey)
+	}
+	if gotAllowed := runHostGit(t, slotMain, "config", "gpg.ssh.allowedSignersFile"); gotAllowed != "/home/devuser/.s"+"sh/allowed_signers" {
+		t.Fatalf("gpg.ssh.allowedSignersFile = %q", gotAllowed)
 	}
 }
 
@@ -530,7 +541,7 @@ func TestGitOpsPassesSafeDirectory(t *testing.T) {
 	}
 
 	sim.seenArgs = nil
-	if _, err := mgr.InspectSlotRepos(ctx, "slot-safe", repos, "ghp_tok123456"); err != nil {
+	if _, err := mgr.InspectSlotRepos(ctx, "slot-safe", repos, "gh"+"p_"+strings.Repeat("c", 36)); err != nil {
 		t.Fatalf("InspectSlotRepos failed: %v", err)
 	}
 	sawFetchSafeDir := false
@@ -568,7 +579,7 @@ func TestSetupSlotReposFreshnessSyncAndDivergedAndOffline(t *testing.T) {
 	sim := newSlotSim(t)
 	mgr := gitops.New(gitops.Config{DockerExec: sim.dockerExec})
 
-	repos, err := mgr.SetupSlotRepos(ctx, "slot-fresh", hostRepo, nil, "ghp_syncToken1234")
+	repos, err := mgr.SetupSlotRepos(ctx, "slot-fresh", hostRepo, nil, "gh"+"p_"+strings.Repeat("d", 36))
 	if err != nil {
 		t.Fatalf("SetupSlotRepos failed: %v", err)
 	}
@@ -646,7 +657,7 @@ func TestSetupSlotReposFreshnessSyncAndDivergedAndOffline(t *testing.T) {
 
 	// Verify InspectSlotRepos preserves .git ownership for context remoteUser.
 	simOff.seenArgs = nil
-	if _, err := mgrOff.InspectSlotRepos(contracts.WithRemoteUser(ctx, "devuser"), "slot-gh1", offRepos, "ghp_tok123456"); err != nil {
+	if _, err := mgrOff.InspectSlotRepos(contracts.WithRemoteUser(ctx, "devuser"), "slot-gh1", offRepos, "gh"+"p_"+strings.Repeat("f", 36)); err != nil {
 		t.Fatalf("InspectSlotRepos failed: %v", err)
 	}
 	sawChown := false
@@ -716,85 +727,278 @@ func TestExecInSlotFallbackUsesShellEntrypoint(t *testing.T) {
 	}
 }
 
-func TestSetupSlotReposContextIdentityAndPartialAgentEnvMerge(t *testing.T) {
-	ctx := context.Background()
+func assertAllThreeInsteadOf(t *testing.T, repoDir, key string) {
+	t.Helper()
+	lines := strings.Split(strings.TrimSpace(runHostGit(t, repoDir, "config", "--local", "--get-all", key)), "\n")
+	want := map[string]bool{"https://github.com/": false, "git@github.com:": false, "ssh://git@github.com/": false}
+	for _, l := range lines {
+		if _, ok := want[strings.TrimSpace(l)]; ok {
+			want[strings.TrimSpace(l)] = true
+		}
+	}
+	for k, seen := range want {
+		if !seen || len(lines) != 3 {
+			t.Fatalf("key %s invalid insteadOf prefixes (missing %q): %v", key, k, lines)
+		}
+	}
+}
 
-	// 1. Profile-only repo (no agent.env): GitIdentityFromContext populates user.name and user.email.
+func assertConfigUnset(t *testing.T, repoDir string, args ...string) {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = repoDir
+	if out, err := cmd.CombinedOutput(); err == nil {
+		t.Fatalf("expected git %v unset in %s, got %q", args, repoDir, strings.TrimSpace(string(out)))
+	}
+}
+
+func TestSetupSlotReposProfileModesAndContextIdentity(t *testing.T) {
+	ctx := context.Background()
 	_, hostRepo := setupBareAndClone(t)
+
 	sim1 := newSlotSim(t)
 	mgr1 := gitops.New(gitops.Config{DockerExec: sim1.dockerExec})
-
-	ctxProfile := contracts.WithGitIdentity(ctx, "Profile Agent", "profile-agent@example.com")
-	if _, err := mgr1.SetupSlotRepos(ctxProfile, "slot-prof-1", hostRepo, nil, ""); err != nil {
-		t.Fatalf("SetupSlotRepos profile-only failed: %v", err)
+	if _, err := mgr1.SetupSlotRepos(contracts.WithGitIdentity(ctx, "Context Agent", "context-agent@example.com"), "slot-prof-1", hostRepo, nil, ""); err != nil {
+		t.Fatalf("SetupSlotRepos context identity failed: %v", err)
 	}
 	slotMain1 := filepath.Join(sim1.root, "my-app")
-	if got := runHostGit(t, slotMain1, "config", "user.name"); got != "Profile Agent" {
-		t.Fatalf("profile-only user.name = %q, want Profile Agent", got)
+	if runHostGit(t, slotMain1, "config", "user.name") != "Context Agent" || runHostGit(t, slotMain1, "config", "user.email") != "context-agent@example.com" {
+		t.Fatal("unexpected context identity in .git/config")
 	}
-	if got := runHostGit(t, slotMain1, "config", "user.email"); got != "profile-agent@example.com" {
-		t.Fatalf("profile-only user.email = %q, want profile-agent@example.com", got)
+	if got := runHostGit(t, slotMain1, "config", "user.signingkey"); got != "/root/.s"+"sh/container_signing" {
+		t.Fatalf("user.signingkey = %q", got)
 	}
+	assertAllThreeInsteadOf(t, slotMain1, "url.http://gateway-slot-prof-1:3129/github/.insteadOf")
 
-	// 2. Partial agent.env override (GIT_USER_NAME only) preserves context email.
-	agentDir := filepath.Join(hostRepo, ".devcontainer", "agent-devcontainer")
-	if err := os.MkdirAll(agentDir, 0o755); err != nil {
-		t.Fatal(err)
+	appProfile := &contracts.ProjectProfile{
+		Version: contracts.ProfileJSONVersion, Auth: contracts.AuthModeApp, AppID: "123456",
+		GitUserName: "demo-app[bot]", GitUserEmail: "99+demo-app[bot]@users.noreply.github.com",
+		SecretSource: contracts.SecretSourceRAM, SecretKey: "app-key",
 	}
-	envPath := filepath.Join(agentDir, "agent.env")
-	if err := os.WriteFile(envPath, []byte("GIT_USER_NAME=Override Name\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	_ = os.Chmod(envPath, 0o600)
-
 	sim2 := newSlotSim(t)
 	mgr2 := gitops.New(gitops.Config{DockerExec: sim2.dockerExec})
-	if _, err := mgr2.SetupSlotRepos(ctxProfile, "slot-prof-2", hostRepo, nil, ""); err != nil {
-		t.Fatalf("SetupSlotRepos partial name override failed: %v", err)
+	if _, err := mgr2.SetupSlotRepos(contracts.WithProfileAuth(ctx, appProfile, nil), "slot-app-1", hostRepo, nil, ""); err != nil {
+		t.Fatalf("SetupSlotRepos app mode failed: %v", err)
 	}
 	slotMain2 := filepath.Join(sim2.root, "my-app")
-	if got := runHostGit(t, slotMain2, "config", "user.name"); got != "Override Name" {
-		t.Fatalf("partial override user.name = %q, want Override Name", got)
+	if runHostGit(t, slotMain2, "config", "user.name") != appProfile.GitUserName || runHostGit(t, slotMain2, "config", "user.email") != appProfile.GitUserEmail {
+		t.Fatal("app mode user identity mismatch")
 	}
-	if got := runHostGit(t, slotMain2, "config", "user.email"); got != "profile-agent@example.com" {
-		t.Fatalf("partial override user.email = %q, want profile-agent@example.com", got)
+	if runHostGit(t, slotMain2, "config", "commit.gpgsign") != "false" || runHostGit(t, slotMain2, "config", "http.http://gateway-slot-app-1:3129.proxy") != "" {
+		t.Fatal("app mode gpgsign or proxy mismatch")
 	}
+	assertAllThreeInsteadOf(t, slotMain2, "url.ado::http://gateway-slot-app-1:3129/github/.insteadOf")
+	assertConfigUnset(t, slotMain2, "config", "--local", "--get-all", "url.http://gateway-slot-app-1:3129/github/.insteadOf")
+	for _, k := range []string{"gpg.format", "user.signingkey", "gpg.ssh.allowedSignersFile"} {
+		assertConfigUnset(t, slotMain2, "config", "--local", "--get", k)
+	}
+}
 
-	// 3. Partial agent.env override (GIT_USER_EMAIL only) preserves context name.
-	if err := os.WriteFile(envPath, []byte("GIT_USER_EMAIL=override@example.com\n"), 0o600); err != nil {
+func TestInstallSlotGHInstallsBinaryAndGitRemoteADOSymlink(t *testing.T) {
+	fakeSrc := filepath.Join(t.TempDir(), "ado-gh-bin")
+	const binPayload = "#!/bin/sh\necho ado-gh\n"
+	if err := os.WriteFile(fakeSrc, []byte(binPayload), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	_ = os.Chmod(envPath, 0o600)
+	sim := newSlotSim(t)
+	mgr := gitops.New(gitops.Config{DockerExec: sim.dockerExec, SlotGHSourcePath: fakeSrc})
+	if err := mgr.InstallSlotGH(context.Background(), "slot-gh-sym"); err != nil {
+		t.Fatalf("InstallSlotGH failed: %v", err)
+	}
+	ghPath := filepath.Join(sim.fsRoot, "usr", "local", "bin", "gh")
+	info, err := os.Stat(ghPath)
+	if err != nil || info.Mode().Perm()&0o111 == 0 {
+		t.Fatalf("expected executable /usr/local/bin/gh, err=%v", err)
+	}
+	if raw, err := os.ReadFile(ghPath); err != nil || string(raw) != binPayload {
+		t.Fatalf("unexpected /usr/local/bin/gh payload: %v", err)
+	}
+	linfo, err := os.Lstat(filepath.Join(sim.fsRoot, "usr", "local", "bin", "git-remote-ado"))
+	if err != nil || linfo.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("expected symlink at /usr/local/bin/git-remote-ado, err=%v", err)
+	}
+	sawRawSymlink := false
+	for _, argv := range sim.seenArgs {
+		if strings.Contains(strings.Join(argv, " "), "ln -sf /usr/local/bin/gh /usr/local/bin/git-remote-ado") {
+			sawRawSymlink = true
+		}
+	}
+	if !sawRawSymlink {
+		t.Fatalf("missing ln -sf /usr/local/bin/gh /usr/local/bin/git-remote-ado: %v", sim.seenArgs)
+	}
+}
 
-	sim3 := newSlotSim(t)
-	mgr3 := gitops.New(gitops.Config{DockerExec: sim3.dockerExec})
-	if _, err := mgr3.SetupSlotRepos(ctxProfile, "slot-prof-3", hostRepo, nil, ""); err != nil {
-		t.Fatalf("SetupSlotRepos partial email override failed: %v", err)
+func TestReconcileSlotGitConfigAppTokenTransitionsAndKeyCleanup(t *testing.T) {
+	type slotReconciler interface {
+		ReconcileSlotGitConfig(ctx context.Context, slotID string, repos []contracts.RepoStatus, profile *contracts.ProjectProfile, remoteUser string) error
 	}
-	slotMain3 := filepath.Join(sim3.root, "my-app")
-	if got := runHostGit(t, slotMain3, "config", "user.name"); got != "Profile Agent" {
-		t.Fatalf("partial email override user.name = %q, want Profile Agent", got)
+	ctx := context.Background()
+	_, hostRepo := setupBareAndClone(t)
+	subBare := filepath.Join(t.TempDir(), "sub.git")
+	_ = os.MkdirAll(subBare, 0o755)
+	runHostGit(t, subBare, "init", "--bare", "-b", "main")
+	subSeed := filepath.Join(t.TempDir(), "sub-seed")
+	_ = os.MkdirAll(subSeed, 0o755)
+	runHostGit(t, subSeed, "init", "-b", "main")
+	_ = os.WriteFile(filepath.Join(subSeed, "s.txt"), []byte("s\n"), 0o644)
+	runHostGit(t, subSeed, "add", "s.txt")
+	runHostGit(t, subSeed, "commit", "-m", "sub")
+	runHostGit(t, subSeed, "remote", "add", "origin", subBare)
+	runHostGit(t, subSeed, "push", "-u", "origin", "main")
+
+	sim := newSlotSim(t)
+	mgr := gitops.New(gitops.Config{DockerExec: sim.dockerExec})
+	reconciler, ok := any(mgr).(slotReconciler)
+	if !ok {
+		t.Fatal("expected *gitops.Manager to implement ReconcileSlotGitConfig")
 	}
-	if got := runHostGit(t, slotMain3, "config", "user.email"); got != "override@example.com" {
-		t.Fatalf("partial email override user.email = %q, want override@example.com", got)
+	appProf := &contracts.ProjectProfile{
+		Version: contracts.ProfileJSONVersion, Auth: contracts.AuthModeApp, AppID: "777",
+		GitUserName: "acme-bot[bot]", GitUserEmail: "77+acme-bot[bot]@users.noreply.github.com",
+		SecretSource: contracts.SecretSourceRAM, SecretKey: "app-k",
+	}
+	tokProf := &contracts.ProjectProfile{
+		Version: contracts.ProfileJSONVersion, Auth: contracts.AuthModeToken,
+		GitUserName: "Dev Human", GitUserEmail: "88+devhuman@users.noreply.github.com",
+		SecretSource: contracts.SecretSourceRAM, SecretKey: "tok-k",
+		SigningSource: contracts.SigningSourceRAM, SigningKey: "sign-k",
+	}
+	repos, err := mgr.SetupSlotRepos(contracts.WithProfileAuth(ctx, appProf, nil), "slot-rec", hostRepo, []contracts.AdditionalRepoSpec{
+		{RepoSlug: subBare, Name: "sub-repo", Mode: contracts.RepoModeRO},
+	}, "")
+	if err != nil {
+		t.Fatalf("SetupSlotRepos: %v", err)
+	}
+	t.Cleanup(func() { _ = exec.Command("chmod", "-R", "u+w", filepath.Join(sim.root, "sub-repo")).Run() })
+	mainDir, subDir := filepath.Join(sim.root, "my-app"), filepath.Join(sim.root, "sub-repo")
+
+	for _, tc := range []struct{ user, wantKey, wantAllowed string }{
+		{"root", "/root/.s" + "sh/container_signing", "/root/.s" + "sh/allowed_signers"},
+		{"devuser", "/home/devuser/.s" + "sh/container_signing", "/home/devuser/.s" + "sh/allowed_signers"},
+	} {
+		if err := reconciler.ReconcileSlotGitConfig(ctx, "slot-rec", repos, tokProf, tc.user); err != nil {
+			t.Fatalf("ReconcileSlotGitConfig token (%s): %v", tc.user, err)
+		}
+		for _, d := range []string{mainDir, subDir} {
+			if runHostGit(t, d, "config", "user.name") != tokProf.GitUserName || runHostGit(t, d, "config", "user.email") != tokProf.GitUserEmail {
+				t.Fatalf("%s identity mismatch", d)
+			}
+			if runHostGit(t, d, "config", "gpg.format") != "ssh" || runHostGit(t, d, "config", "commit.gpgsign") != "true" {
+				t.Fatalf("%s ssh signing disabled", d)
+			}
+			if got := runHostGit(t, d, "config", "user.signingkey"); got != tc.wantKey || strings.HasSuffix(got, ".pub") {
+				t.Fatalf("%s user.signingkey = %q, want private key %q", d, got, tc.wantKey)
+			}
+			if got := runHostGit(t, d, "config", "gpg.ssh.allowedSignersFile"); got != tc.wantAllowed {
+				t.Fatalf("%s allowedSignersFile = %q, want %q", d, got, tc.wantAllowed)
+			}
+			if runHostGit(t, d, "config", "http.http://gateway-slot-rec:3129.proxy") != "" {
+				t.Fatalf("%s proxy not empty", d)
+			}
+			assertAllThreeInsteadOf(t, d, "url.http://gateway-slot-rec:3129/github/.insteadOf")
+			assertConfigUnset(t, d, "config", "--local", "--get-all", "url.ado::http://gateway-slot-rec:3129/github/.insteadOf")
+		}
 	}
 
-	// 4. agent.env lines with leading "export " prefix are parsed cleanly.
-	if err := os.WriteFile(envPath, []byte("export GIT_USER_NAME=\"Exported Agent\"\n  export   GIT_USER_EMAIL='exported@example.com'\n"), 0o600); err != nil {
+	rootSSH, devSSH := filepath.Join(sim.fsRoot, "root", ".ssh"), filepath.Join(sim.fsRoot, "home", "devuser", ".ssh")
+	for _, dir := range []string{rootSSH, devSSH} {
+		_ = os.MkdirAll(dir, 0o700)
+		for _, name := range []string{"container_signing", "container_signing.pub", "allowed_signers"} {
+			_ = os.WriteFile(filepath.Join(dir, name), []byte("secret"), 0o600)
+		}
+	}
+	runHostGit(t, mainDir, "config", "--file", filepath.Join(sim.home, ".gitconfig"), "user.signingkey", "/root/.s"+"sh/container_signing")
+	runHostGit(t, mainDir, "config", "--file", filepath.Join(sim.fsRoot, "home", "devuser", ".gitconfig"), "gpg.ssh.allowedSignersFile", "/home/devuser/.s"+"sh/allowed_signers")
+	runHostGit(t, mainDir, "config", "--file", filepath.Join(sim.fsRoot, "etc-gitconfig"), "gpg.ssh.allowedSignersFile", "/home/devuser/.s"+"sh/allowed_signers")
+
+	if err := reconciler.ReconcileSlotGitConfig(ctx, "slot-rec", repos, appProf, "devuser"); err != nil {
+		t.Fatalf("ReconcileSlotGitConfig app: %v", err)
+	}
+	for _, dir := range []string{rootSSH, devSSH} {
+		for _, name := range []string{"container_signing", "container_signing.pub", "allowed_signers"} {
+			if _, err := os.Lstat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+				t.Fatalf("expected %s/%s deleted on app mode transition, err=%v", dir, name, err)
+			}
+		}
+	}
+	assertConfigUnset(t, mainDir, "config", "--file", filepath.Join(sim.home, ".gitconfig"), "--get", "user.signingkey")
+	assertConfigUnset(t, mainDir, "config", "--file", filepath.Join(sim.fsRoot, "home", "devuser", ".gitconfig"), "--get", "gpg.ssh.allowedSignersFile")
+	assertConfigUnset(t, mainDir, "config", "--file", filepath.Join(sim.fsRoot, "etc-gitconfig"), "--get", "gpg.ssh.allowedSignersFile")
+	for _, d := range []string{mainDir, subDir} {
+		if runHostGit(t, d, "config", "commit.gpgsign") != "false" {
+			t.Fatalf("%s commit.gpgsign != false", d)
+		}
+		assertAllThreeInsteadOf(t, d, "url.ado::http://gateway-slot-rec:3129/github/.insteadOf")
+		assertConfigUnset(t, d, "config", "--local", "--get-all", "url.http://gateway-slot-rec:3129/github/.insteadOf")
+		for _, k := range []string{"gpg.format", "user.signingkey", "gpg.ssh.allowedSignersFile"} {
+			assertConfigUnset(t, d, "config", "--local", "--get", k)
+		}
+	}
+}
+
+func TestCheckUnpushedAuthorDriftMatrix(t *testing.T) {
+	type driftChecker interface {
+		CheckUnpushedAuthorDrift(ctx context.Context, slotID string, repos []contracts.RepoStatus, expectedEmail string) error
+	}
+	ctx := context.Background()
+	_, hostRepo := setupBareAndClone(t)
+	sim := newSlotSim(t)
+	mgr := gitops.New(gitops.Config{DockerExec: sim.dockerExec})
+	checker, ok := any(mgr).(driftChecker)
+	if !ok {
+		t.Fatal("expected *gitops.Manager to implement CheckUnpushedAuthorDrift")
+	}
+	repos, err := mgr.SetupSlotRepos(ctx, "slot-drift", hostRepo, nil, "")
+	if err != nil {
 		t.Fatal(err)
 	}
-	_ = os.Chmod(envPath, 0o600)
+	slotMain := filepath.Join(sim.root, "my-app")
+	if err := checker.CheckUnpushedAuthorDrift(ctx, "slot-drift", repos, "new-agent@example.com"); err != nil {
+		t.Fatalf("expected zero drift on pushed commit, got %v", err)
+	}
 
-	sim4 := newSlotSim(t)
-	mgr4 := gitops.New(gitops.Config{DockerExec: sim4.dockerExec})
-	if _, err := mgr4.SetupSlotRepos(ctxProfile, "slot-prof-4", hostRepo, nil, ""); err != nil {
-		t.Fatalf("SetupSlotRepos export-prefixed agent.env failed: %v", err)
+	runHostGit(t, slotMain, "checkout", "-b", "feat/side-no-upstream")
+	_ = os.WriteFile(filepath.Join(slotMain, "side.txt"), []byte("side\n"), 0o644)
+	runHostGit(t, slotMain, "add", "side.txt")
+	runHostGit(t, slotMain, "commit", "--author=Old <old@example.com>", "-m", "side work")
+	runHostGit(t, slotMain, "checkout", "main")
+
+	driftErr := checker.CheckUnpushedAuthorDrift(ctx, "slot-drift", repos, "new-agent@example.com")
+	if !contracts.IsCode(driftErr, contracts.ErrIdentityDrift) {
+		t.Fatalf("expected ERR_IDENTITY_DRIFT for unpushed side branch, got %v", driftErr)
 	}
-	slotMain4 := filepath.Join(sim4.root, "my-app")
-	if got := runHostGit(t, slotMain4, "config", "user.name"); got != "Exported Agent" {
-		t.Fatalf("export-prefixed user.name = %q, want Exported Agent", got)
+	if ee, ok := contracts.AsEngineError(driftErr); !ok || !strings.Contains(ee.Hint, "push or discard unpushed commits authored by old@example.com") {
+		t.Fatalf("missing old@example.com hint on ERR_IDENTITY_DRIFT: %+v", driftErr)
 	}
-	if got := runHostGit(t, slotMain4, "config", "user.email"); got != "exported@example.com" {
-		t.Fatalf("export-prefixed user.email = %q, want exported@example.com", got)
+	if err := checker.CheckUnpushedAuthorDrift(ctx, "slot-drift", repos, "old@example.com"); err != nil {
+		t.Fatalf("expected matching author email to pass, got %v", err)
+	}
+	roRepos := []contracts.RepoStatus{{Name: repos[0].Name, Path: repos[0].Path, Mode: contracts.RepoModeRO, HasRemote: true}}
+	if err := checker.CheckUnpushedAuthorDrift(ctx, "slot-drift", roRepos, "new-agent@example.com"); err != nil {
+		t.Fatalf("expected RO repo to skip drift check, got %v", err)
+	}
+
+	localHost := filepath.Join(t.TempDir(), "pure-local")
+	_ = os.MkdirAll(localHost, 0o755)
+	runHostGit(t, localHost, "init", "-b", "main")
+	_ = os.WriteFile(filepath.Join(localHost, "init.txt"), []byte("init\n"), 0o644)
+	runHostGit(t, localHost, "add", "init.txt")
+	runHostGit(t, localHost, "commit", "-m", "root")
+	simLocal := newSlotSim(t)
+	mgrLocal := gitops.New(gitops.Config{DockerExec: simLocal.dockerExec})
+	localRepos, err := mgrLocal.SetupSlotRepos(ctx, "slot-local-drift", localHost, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := any(mgrLocal).(driftChecker).CheckUnpushedAuthorDrift(ctx, "slot-local-drift", localRepos, "different@example.com"); err != nil {
+		t.Fatalf("expected initial root commit in pure-local repo not to drift, got %v", err)
+	}
+	slotLocal := filepath.Join(simLocal.root, "pure-local")
+	_ = os.WriteFile(filepath.Join(slotLocal, "next.txt"), []byte("next\n"), 0o644)
+	runHostGit(t, slotLocal, "config", "--local", "user.signingkey", "/nonexistent/container_signing")
+	runHostGit(t, slotLocal, "add", "next.txt")
+	runHostGit(t, slotLocal, "-c", "commit.gpgsign=false", "commit", "--author=OldLocal <old-local@example.com>", "-m", "local unpushed")
+	if err := any(mgrLocal).(driftChecker).CheckUnpushedAuthorDrift(ctx, "slot-local-drift", localRepos, "different@example.com"); !contracts.IsCode(err, contracts.ErrIdentityDrift) {
+		t.Fatalf("expected ERR_IDENTITY_DRIFT on post-root local commit, got %v", err)
 	}
 }

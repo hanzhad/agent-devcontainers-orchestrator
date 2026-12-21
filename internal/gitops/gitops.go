@@ -3,6 +3,7 @@ package gitops
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -14,7 +15,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -33,6 +33,28 @@ const (
 var validRemoteUserRe = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 
 var tokenSanitizeRe = regexp.MustCompile(`(gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,}|Authorization:\s*Basic\s+[A-Za-z0-9+/=]+)`)
+
+type repoTokenMinterKey struct{}
+
+// WithRepoTokenMinter attaches a per-repository token resolver to ctx.
+func WithRepoTokenMinter(ctx context.Context, fn func(ctx context.Context, targetRepo string) (string, error)) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, repoTokenMinterKey{}, fn)
+}
+
+func resolveTokenForRepo(ctx context.Context, remoteOrSlug, fallback string) string {
+	if ctx != nil {
+		fn, _ := ctx.Value(repoTokenMinterKey{}).(func(context.Context, string) (string, error))
+		if o, r, ok := parseGitHubOwnerRepo(resolveRepoCloneURL(remoteOrSlug)); ok && fn != nil {
+			if tok, err := fn(ctx, o+"/"+r); err == nil {
+				return cmp.Or(strings.TrimSpace(tok), fallback)
+			}
+		}
+	}
+	return fallback
+}
 
 // CommandRunner executes host git or docker CLI commands with optional dir, env, and stdin.
 type CommandRunner func(ctx context.Context, dir string, env []string, stdin []byte, name string, args ...string) (stdout, stderr string, err error)
@@ -142,15 +164,11 @@ func (m *Manager) SetupSlotRepos(
 	}
 
 	userName, userEmail := contracts.GitIdentityFromContext(ctx)
-	envName, envEmail, err := readProjectIdentity(repoRoot)
-	if err != nil {
-		return nil, err
-	}
-	if strings.TrimSpace(envName) != "" {
-		userName = strings.TrimSpace(envName)
-	}
-	if strings.TrimSpace(envEmail) != "" {
-		userEmail = strings.TrimSpace(envEmail)
+	authMode := contracts.AuthModeToken
+	if p, _ := contracts.ProfileAuthFromContext(ctx); p != nil {
+		userName = cmp.Or(strings.TrimSpace(p.GitUserName), userName)
+		userEmail = cmp.Or(strings.TrimSpace(p.GitUserEmail), userEmail)
+		authMode = cmp.Or(p.Auth, authMode)
 	}
 
 	hostEnv := []string{"GIT_TERMINAL_PROMPT=0"}
@@ -188,14 +206,10 @@ func (m *Manager) SetupSlotRepos(
 	if remoteUser == "" || !validRemoteUserRe.MatchString(remoteUser) {
 		remoteUser = resolveProjectRemoteUser(ctx, repoRoot)
 	}
-	mainSlotPath := "/workspaces/" + mainName
-	setupMainScript := buildMainCloneScript(slotID, mainSlotPath, mainName, mainBranch, originURL, userName, userEmail, remoteUser)
-	if _, stderr, err := m.execInSlot(ctx, slotID, ephemeralTokenEnv(token), []byte(bundleOut), setupMainScript); err != nil {
-		return nil, contracts.WrapError(
-			contracts.ErrInternal,
-			fmt.Sprintf("clone main repo into slot (%s)", redactToken(strings.TrimSpace(stderr), token)),
-			err,
-		)
+	mainSlotPath, mainTok := "/workspaces/"+mainName, resolveTokenForRepo(ctx, originURL, token)
+	setupMainScript := buildMainCloneScript(slotID, mainSlotPath, mainName, mainBranch, originURL, userName, userEmail, authMode, remoteUser)
+	if _, stderr, err := m.execInSlot(ctx, slotID, ephemeralTokenEnv(mainTok), []byte(bundleOut), setupMainScript); err != nil {
+		return nil, contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("clone main repo into slot (%s)", redactToken(strings.TrimSpace(stderr), mainTok)), err)
 	}
 
 	statuses := make([]contracts.RepoStatus, 0, 1+len(additional))
@@ -225,14 +239,10 @@ func (m *Manager) SetupSlotRepos(
 			mode = contracts.RepoModeRO
 		}
 
-		subEnv := ephemeralTokenEnv(token)
-		subScript := buildSubRepoCloneScript(slotID, repoPath, repoName, cloneURL, mode, userName, userEmail, remoteUser)
-		if _, stderr, err := m.execInSlot(ctx, slotID, subEnv, nil, subScript); err != nil {
-			return nil, contracts.WrapError(
-				contracts.ErrInternal,
-				fmt.Sprintf("clone additional repo %s (%s)", spec.RepoSlug, redactToken(strings.TrimSpace(stderr), token)),
-				err,
-			)
+		subTok := resolveTokenForRepo(ctx, cloneURL, token)
+		subScript := buildSubRepoCloneScript(slotID, repoPath, repoName, cloneURL, mode, userName, userEmail, authMode, remoteUser)
+		if _, stderr, err := m.execInSlot(ctx, slotID, ephemeralTokenEnv(subTok), nil, subScript); err != nil {
+			return nil, contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("clone additional repo %s (%s)", spec.RepoSlug, redactToken(strings.TrimSpace(stderr), subTok)), err)
 		}
 
 		subStatus, err := m.inspectSingleRepo(ctx, slotID, contracts.RepoStatus{
@@ -279,7 +289,7 @@ func (m *Manager) InstallSlotGH(ctx context.Context, slotID string) error {
 	if err != nil {
 		return contracts.WrapError(contracts.ErrInternal, "read ado-gh binary", err)
 	}
-	const installScript = "mkdir -p /usr/local/bin && cat > /usr/local/bin/gh.tmp && chmod 0755 /usr/local/bin/gh.tmp && mv -f /usr/local/bin/gh.tmp /usr/local/bin/gh"
+	const installScript = "mkdir -p /usr/local/bin && cat > /usr/local/bin/gh.tmp && chmod 0755 /usr/local/bin/gh.tmp && mv -f /usr/local/bin/gh.tmp /usr/local/bin/gh && ln -sf /usr/local/bin/gh /usr/local/bin/git-remote-ado"
 	if _, stderr, err := m.dockerExec(ctx, "", nil, raw, "docker", "exec", "-u", "0", "-i", containerID, "sh", "-c", installScript); err != nil {
 		return contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("install /usr/local/bin/gh in slot %s (%s)", slotID, strings.TrimSpace(stderr)), err)
 	}
@@ -294,14 +304,14 @@ func (m *Manager) InspectSlotRepos(ctx context.Context, slotID string, repos []c
 	remoteUser := sanitizedRemoteUser(contracts.RemoteUserFromContext(ctx))
 	out := make([]contracts.RepoStatus, 0, len(repos))
 	for _, repo := range repos {
-		if token != "" && repo.HasRemote {
-			fetchScript := fmt.Sprintf("git -c 'safe.directory=*' -C %s fetch origin --prune 2>/dev/null || true", shellQuote(repo.Path))
-			fetchScript += "\n" + preserveGitDirOwnershipSnippet(repo.Path, remoteUser)
-			_, _, _ = m.execInSlot(ctx, slotID, ephemeralTokenEnv(token), nil, fetchScript)
+		repoTok := resolveTokenForRepo(ctx, repo.RemoteURL, token)
+		if repoTok != "" && repo.HasRemote {
+			fetchScript := fmt.Sprintf("git -c 'safe.directory=*' -C %s fetch origin --prune 2>/dev/null || true\n%s", shellQuote(repo.Path), preserveGitDirOwnershipSnippet(repo.Path, remoteUser))
+			_, _, _ = m.execInSlot(ctx, slotID, ephemeralTokenEnv(repoTok), nil, fetchScript)
 		}
 		st, err := m.inspectSingleRepo(ctx, slotID, repo)
 		if err != nil {
-			return nil, redactErr(err, token)
+			return nil, redactErr(err, repoTok)
 		}
 		out = append(out, st)
 	}
@@ -393,9 +403,10 @@ func (m *Manager) VerifyDelivered(ctx context.Context, slotID string, repos []co
 			continue
 		}
 
-		delivered, err := m.checkRemoteDelivery(ctx, slotID, st, token)
+		repoTok := resolveTokenForRepo(ctx, st.RemoteURL, token)
+		delivered, err := m.checkRemoteDelivery(ctx, slotID, st, repoTok)
 		if err != nil {
-			return false, nil, redactErr(err, token)
+			return false, nil, redactErr(err, repoTok)
 		}
 		st.Delivered = delivered
 		if !st.Delivered {
@@ -670,52 +681,54 @@ func (m *Manager) execInSlot(ctx context.Context, slotID string, env []string, s
 	return m.dockerExec(ctx, "", nil, stdin, "docker", args...)
 }
 
-func readProjectIdentity(repoRoot string) (string, string, error) {
-	agentEnvPath := filepath.Join(repoRoot, ".devcontainer", "agent-devcontainer", "agent.env")
-	info, err := os.Stat(agentEnvPath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return "", "", nil
-		}
-		return "", "", contracts.WrapError(contracts.ErrAuthFailed, "stat agent.env", err)
+// CheckUnpushedAuthorDrift returns ERR_IDENTITY_DRIFT if any rw repo has unpushed commits not authored by expectedEmail.
+func (m *Manager) CheckUnpushedAuthorDrift(ctx context.Context, slotID string, repos []contracts.RepoStatus, expectedEmail string) error {
+	wantEmail := strings.TrimSpace(expectedEmail)
+	if strings.TrimSpace(slotID) == "" || wantEmail == "" {
+		return contracts.NewError(contracts.ErrInvalidArgument, "slotID and expectedEmail are required")
 	}
-	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
-		return "", "", contracts.NewError(
-			contracts.ErrAuthFailed,
-			fmt.Sprintf("agent.env permissions %#o are too permissive; 0600 required", info.Mode().Perm()),
-		).WithLocation(agentEnvPath, 0, "permissions")
-	}
-	raw, err := os.ReadFile(agentEnvPath)
-	if err != nil {
-		return "", "", contracts.WrapError(contracts.ErrAuthFailed, "read agent.env", err)
-	}
-	var name, email string
-	scanner := bufio.NewScanner(bytes.NewReader(raw))
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
+	for _, repo := range repos {
+		if repo.Mode == contracts.RepoModeRO || strings.TrimSpace(repo.Path) == "" {
 			continue
 		}
-		if strings.HasPrefix(line, "export ") {
-			line = strings.TrimSpace(strings.TrimPrefix(line, "export "))
+		script := fmt.Sprintf("set -e\np=%s\nif ! git -c safe.directory=* -C \"$p\" rev-parse --verify --quiet HEAD >/dev/null 2>&1; then exit 0; fi\nif git -c safe.directory=* -C \"$p\" remote get-url origin >/dev/null 2>&1; then\n  git -c safe.directory=* -C \"$p\" log --format=%%ae HEAD --branches --not --remotes=origin\nelse\n  roots=$(git -c safe.directory=* -C \"$p\" rev-list --max-parents=0 HEAD)\n  if [ -n \"$roots\" ]; then git -c safe.directory=* -C \"$p\" log --format=%%ae HEAD --branches --not $roots; fi\nfi", shellQuote(repo.Path))
+		stdout, stderr, err := m.execInSlot(ctx, slotID, []string{"GIT_TERMINAL_PROMPT=0"}, nil, script)
+		if err != nil {
+			return contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("check unpushed author drift in %s (%s)", repo.Name, strings.TrimSpace(stderr)), err)
 		}
-		idx := strings.IndexByte(line, '=')
-		if idx <= 0 {
-			continue
-		}
-		k := strings.TrimSpace(line[:idx])
-		v := strings.TrimSpace(line[idx+1:])
-		if len(v) >= 2 && ((v[0] == '"' && v[len(v)-1] == '"') || (v[0] == '\'' && v[len(v)-1] == '\'')) {
-			v = v[1 : len(v)-1]
-		}
-		switch k {
-		case "GIT_USER_NAME":
-			name = v
-		case "GIT_USER_EMAIL":
-			email = v
+		for _, line := range strings.Split(stdout, "\n") {
+			if email := strings.TrimSpace(line); email != "" && email != wantEmail {
+				return contracts.NewError(contracts.ErrIdentityDrift, fmt.Sprintf("repository %q has unpushed commits authored by %q (profile requires %q)", repo.Name, email, wantEmail)).WithHint(fmt.Sprintf("push or discard unpushed commits authored by %s", email))
+			}
 		}
 	}
-	return name, email, nil
+	return nil
+}
+
+// ReconcileSlotGitConfig rewrites local git identity, gateway rules, and mode-specific signing config across slot repositories.
+func (m *Manager) ReconcileSlotGitConfig(ctx context.Context, slotID string, repos []contracts.RepoStatus, profile *contracts.ProjectProfile, remoteUser string) error {
+	if strings.TrimSpace(slotID) == "" {
+		return contracts.NewError(contracts.ErrInvalidArgument, "slotID is required")
+	}
+	if err := contracts.ValidateProjectProfile(profile); err != nil {
+		return err
+	}
+	u := cmp.Or(sanitizedRemoteUser(remoteUser), sanitizedRemoteUser(contracts.RemoteUserFromContext(ctx)))
+	var b strings.Builder
+	b.WriteString("set -e\n")
+	if profile.Auth == contracts.AuthModeApp {
+		writeAppSigningCleanup(&b, u)
+	}
+	for _, repo := range repos {
+		if strings.TrimSpace(repo.Path) != "" {
+			writeRepoGitConfig(&b, slotID, repo.Path, profile.GitUserName, profile.GitUserEmail, profile.Auth, u)
+			b.WriteString(preserveGitDirOwnershipSnippet(repo.Path, u) + "\n")
+		}
+	}
+	if _, stderr, err := m.execInSlot(ctx, slotID, []string{"GIT_TERMINAL_PROMPT=0"}, nil, b.String()); err != nil {
+		return contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("reconcile slot git config in %s (%s)", slotID, strings.TrimSpace(stderr)), err)
+	}
+	return nil
 }
 
 func resolveProjectRemoteUser(ctx context.Context, repoRoot string) string {
@@ -733,7 +746,7 @@ func resolveProjectRemoteUser(ctx context.Context, repoRoot string) string {
 	return ""
 }
 
-func buildMainCloneScript(slotID, slotPath, repoName, branch, originURL, userName, userEmail, remoteUser string) string {
+func buildMainCloneScript(slotID, slotPath, repoName, branch, originURL, userName, userEmail string, authMode contracts.AuthMode, remoteUser string) string {
 	var b strings.Builder
 	b.WriteString("set -e\n")
 	b.WriteString("cd /\n")
@@ -762,49 +775,32 @@ func buildMainCloneScript(slotID, slotPath, repoName, branch, originURL, userNam
 			shellQuote(slotPath),
 			shellQuote("origin/"+branch),
 		))
-		writeGitHubGatewayConfig(&b, slotID, slotPath, originURL)
 	} else {
 		b.WriteString(fmt.Sprintf("git -C %s remote remove origin 2>/dev/null || true\n", shellQuote(slotPath)))
 	}
-	writeGitIdentityAndSigning(&b, slotPath, userName, userEmail, remoteUser)
+	if authMode == contracts.AuthModeApp {
+		writeAppSigningCleanup(&b, remoteUser)
+	}
+	writeRepoGitConfig(&b, slotID, slotPath, userName, userEmail, authMode, remoteUser)
+	writeSlotOwnership(&b, slotPath, remoteUser)
 	b.WriteString(fmt.Sprintf("printf 'rw\\n' > /workspaces/.ado-repos/%s\n", shellQuote(repoName)))
 	return b.String()
 }
 
-func buildSubRepoCloneScript(slotID, slotPath, repoName, cloneURL string, mode contracts.RepoMode, userName, userEmail, remoteUser string) string {
+func buildSubRepoCloneScript(slotID, slotPath, repoName, cloneURL string, mode contracts.RepoMode, userName, userEmail string, authMode contracts.AuthMode, remoteUser string) string {
 	var b strings.Builder
-	b.WriteString("set -e\n")
-	b.WriteString("cd /\n")
-	b.WriteString("mkdir -p /workspaces /workspaces/.ado-repos\n")
-	b.WriteString(fmt.Sprintf("rm -rf %s\n", shellQuote(slotPath)))
-	b.WriteString(fmt.Sprintf("git clone %s %s >/dev/null\n", shellQuote(cloneURL), shellQuote(slotPath)))
-	writeGitHubGatewayConfig(&b, slotID, slotPath, cloneURL)
+	b.WriteString("set -e\ncd /\nmkdir -p /workspaces /workspaces/.ado-repos\n")
+	b.WriteString(fmt.Sprintf("rm -rf %s\ngit clone %s %s >/dev/null\n", shellQuote(slotPath), shellQuote(cloneURL), shellQuote(slotPath)))
+	writeRepoGitConfig(&b, slotID, slotPath, userName, userEmail, authMode, remoteUser)
+	modeTag := "rw"
 	if mode == contracts.RepoModeRO {
+		modeTag = "ro"
 		b.WriteString(fmt.Sprintf("git -C %s config remote.origin.pushurl no_push\n", shellQuote(slotPath)))
 		b.WriteString(fmt.Sprintf("find %s -maxdepth 1 -mindepth 1 -not -name .git -exec chmod -R a-w {} +\n", shellQuote(slotPath)))
-		writeSlotOwnership(&b, slotPath, remoteUser)
-		b.WriteString(fmt.Sprintf("printf 'ro\\n' > /workspaces/.ado-repos/%s\n", shellQuote(repoName)))
-	} else {
-		writeGitIdentityAndSigning(&b, slotPath, userName, userEmail, remoteUser)
-		b.WriteString(fmt.Sprintf("printf 'rw\\n' > /workspaces/.ado-repos/%s\n", shellQuote(repoName)))
 	}
+	writeSlotOwnership(&b, slotPath, remoteUser)
+	b.WriteString(fmt.Sprintf("printf '%s\\n' > /workspaces/.ado-repos/%s\n", modeTag, shellQuote(repoName)))
 	return b.String()
-}
-
-func writeGitHubGatewayConfig(b *strings.Builder, slotID, slotPath, remoteURL string) {
-	if strings.TrimSpace(slotID) == "" || !isGitHubHTTPSURL(remoteURL) {
-		return
-	}
-	gwBase := "http://gateway-" + strings.TrimSpace(slotID) + ":3129"
-	b.WriteString(fmt.Sprintf("git -C %s config %s %s\n",
-		shellQuote(slotPath),
-		shellQuote("url."+gwBase+"/github/.insteadOf"),
-		shellQuote("https://github.com/"),
-	))
-	b.WriteString(fmt.Sprintf("git -C %s config %s ''\n",
-		shellQuote(slotPath),
-		shellQuote("http."+gwBase+".proxy"),
-	))
 }
 
 func writeSlotOwnership(b *strings.Builder, slotPath, remoteUser string) {
@@ -836,38 +832,50 @@ func preserveRepoOwnershipSnippet(repoPath, remoteUser string) string {
 	return fmt.Sprintf(`if [ "$(id -u)" = "0" ]; then owner=$(stat -c '%%u:%%g' %s 2>/dev/null || true); if [ -n "$owner" ] && [ "$owner" != "0:0" ]; then chown -R "$owner" %s 2>/dev/null || true; fi; fi`, shellQuote(repoPath), shellQuote(repoPath))
 }
 
-func isGitHubHTTPSURL(raw string) bool {
-	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil {
-		return false
-	}
-	return strings.EqualFold(u.Scheme, "https") && strings.EqualFold(u.Hostname(), "github.com")
-}
-
 // ParseGitHubOwnerRepo extracts (owner, repo) from a GitHub HTTPS or SSH remote URL.
 func ParseGitHubOwnerRepo(remoteURL string) (owner, repo string, ok bool) {
 	return parseGitHubOwnerRepo(remoteURL)
 }
 
-func writeGitIdentityAndSigning(b *strings.Builder, slotPath, userName, userEmail, remoteUser string) {
+func resolveContainerSSHDir(remoteUser string) string {
+	if u := sanitizedRemoteUser(remoteUser); u != "" && u != "root" {
+		return "/home/" + u + "/" + sshSubDir
+	}
+	return "/root/" + sshSubDir
+}
+
+func writeAppSigningCleanup(b *strings.Builder, remoteUser string) {
+	u, sshDir, rootSSH := sanitizedRemoteUser(remoteUser), resolveContainerSSHDir(remoteUser), "/root/"+sshSubDir
+	for _, k := range []string{"gpg.format", "user.signingkey", "gpg.ssh.allowedSignersFile"} {
+		fmt.Fprintf(b, "git config --global --unset-all %[1]s 2>/dev/null || true\ngit config --system --unset-all %[1]s 2>/dev/null || true\n", shellQuote(k))
+		if u != "" && u != "root" {
+			fmt.Fprintf(b, "git config --file %s --unset-all %s 2>/dev/null || true\n", shellQuote("/home/"+u+"/.gitconfig"), shellQuote(k))
+		}
+	}
+	fmt.Fprintf(b, "rm -f %s %s %s %s %s %s\n", shellQuote(sshDir+"/container_signing"), shellQuote(sshDir+"/container_signing.pub"), shellQuote(sshDir+"/allowed_signers"), shellQuote(rootSSH+"/container_signing"), shellQuote(rootSSH+"/container_signing.pub"), shellQuote(rootSSH+"/allowed_signers"))
+}
+
+func writeRepoGitConfig(b *strings.Builder, slotID, slotPath, userName, userEmail string, authMode contracts.AuthMode, remoteUser string) {
+	p := shellQuote(slotPath)
 	if userName != "" {
-		b.WriteString(fmt.Sprintf("git -C %s config user.name %s\n", shellQuote(slotPath), shellQuote(userName)))
+		fmt.Fprintf(b, "git -C %s config --local user.name %s\n", p, shellQuote(userName))
 	}
 	if userEmail != "" {
-		b.WriteString(fmt.Sprintf("git -C %s config user.email %s\n", shellQuote(slotPath), shellQuote(userEmail)))
+		fmt.Fprintf(b, "git -C %s config --local user.email %s\n", p, shellQuote(userEmail))
 	}
-	b.WriteString(fmt.Sprintf("git -C %s config gpg.format ssh\n", shellQuote(slotPath)))
-	b.WriteString(fmt.Sprintf("git -C %s config commit.gpgsign true\n", shellQuote(slotPath)))
-	signingKey := fmt.Sprintf(`"$HOME/%s/container_signing"`, sshSubDir)
-	if remoteUser == "root" {
-		signingKey = shellQuote("/root/" + sshSubDir + "/container_signing")
-	} else if remoteUser != "" {
-		signingKey = shellQuote("/home/" + remoteUser + "/" + sshSubDir + "/container_signing")
+	if id := strings.TrimSpace(slotID); id != "" {
+		gw, pfx := "http://gateway-"+id+":3129", "url."
+		if authMode == contracts.AuthModeApp {
+			pfx = "url.ado::"
+		}
+		fmt.Fprintf(b, "git -C %[1]s config --local %[2]s ''\ngit -C %[1]s config --local --unset-all %[3]s 2>/dev/null || true\ngit -C %[1]s config --local --unset-all %[4]s 2>/dev/null || true\ngit -C %[1]s config --local --add %[5]s 'git@github.com:'\ngit -C %[1]s config --local --add %[5]s 'ssh://git@github.com/'\ngit -C %[1]s config --local --add %[5]s 'https://github.com/'\n", p, shellQuote("http."+gw+".proxy"), shellQuote("url."+gw+"/github/.insteadOf"), shellQuote("url.ado::"+gw+"/github/.insteadOf"), shellQuote(pfx+gw+"/github/.insteadOf"))
 	}
-	b.WriteString(fmt.Sprintf("git -C %s config user.signingkey %s\n", shellQuote(slotPath), signingKey))
-	if remoteUser != "" && remoteUser != "root" {
-		b.WriteString(fmt.Sprintf(`if [ "$(id -u)" = "0" ]; then chown -R %s %s 2>/dev/null || true; fi`+"\n", shellQuote(remoteUser), shellQuote(slotPath)))
+	if authMode == contracts.AuthModeApp {
+		fmt.Fprintf(b, "git -C %[1]s config --local commit.gpgsign false\ngit -C %[1]s config --local --unset-all gpg.format 2>/dev/null || true\ngit -C %[1]s config --local --unset-all user.signingkey 2>/dev/null || true\ngit -C %[1]s config --local --unset-all gpg.ssh.allowedSignersFile 2>/dev/null || true\n", p)
+		return
 	}
+	sshDir := resolveContainerSSHDir(remoteUser)
+	fmt.Fprintf(b, "git -C %[1]s config --local gpg.format ssh\ngit -C %[1]s config --local commit.gpgsign true\ngit -C %[1]s config --local user.signingkey %[2]s\ngit -C %[1]s config --local gpg.ssh.allowedSignersFile %[3]s\n", p, shellQuote(sshDir+"/container_signing"), shellQuote(sshDir+"/allowed_signers"))
 }
 
 func ephemeralTokenEnv(token string) []string {
@@ -894,6 +902,9 @@ func resolveRepoCloneURL(slug string) string {
 
 func parseGitHubOwnerRepo(remoteURL string) (owner, repo string, ok bool) {
 	s := strings.TrimSpace(remoteURL)
+	if len(s) >= 5 && strings.EqualFold(s[:5], "ado::") {
+		s = s[5:]
+	}
 	s = strings.TrimSuffix(s, ".git")
 	if strings.HasPrefix(s, "git@github.com:") {
 		pathPart := strings.TrimPrefix(s, "git@github.com:")

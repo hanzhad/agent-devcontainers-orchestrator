@@ -44,7 +44,8 @@ COPY --from=builder /out/devcontainer-orchestrator /usr/local/bin/devcontainer-o
 COPY --from=builder /out/agent-devcontainers-orchestrator-mcp /usr/local/bin/agent-devcontainers-orchestrator-mcp
 COPY --from=builder /out/ado-gh /usr/local/bin/ado-gh
 
-RUN mkdir -p /projects /state /run/devcontainer-orchestrator \
+RUN ln -sf /usr/local/bin/ado-gh /usr/local/bin/git-remote-ado \
+ && mkdir -p /projects /state /run/devcontainer-orchestrator \
  && chmod 0700 /run/devcontainer-orchestrator
 
 ENV PROJECTS_ROOT=/projects \
