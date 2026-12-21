@@ -20,18 +20,22 @@ import (
 )
 
 type stubEngineClient struct {
-	mu           sync.Mutex
-	calls        []string
-	lastAcquire  *contracts.AcquireRequest
-	lastResume   *contracts.ResumeRequest
-	lastRelease  *contracts.ReleaseRequest
-	lastExec     *contracts.ExecRequest
-	lastClone    *contracts.ProjectCloneRequest
-	lastFS       *contracts.SlotFSRequest
-	slots        []contracts.SlotTelemetryV1
-	blockAcquire chan struct{}
-	acquireCtxCh chan context.Context
-	nextErr      error
+	mu              sync.Mutex
+	calls           []string
+	lastAcquire     *contracts.AcquireRequest
+	lastResume      *contracts.ResumeRequest
+	lastRelease     *contracts.ReleaseRequest
+	lastExec        *contracts.ExecRequest
+	lastClone       *contracts.ProjectCloneRequest
+	lastProfileInit *contracts.ProfileInitRequest
+	lastDoctor      *contracts.DoctorRequest
+	lastStatus      *contracts.StatusRequest
+	lastFS          *contracts.SlotFSRequest
+	slots           []contracts.SlotTelemetryV1
+	projects        []contracts.ProjectTelemetryV1
+	blockAcquire    chan struct{}
+	acquireCtxCh    chan context.Context
+	nextErr         error
 }
 
 func (s *stubEngineClient) Call(ctx context.Context, method string, req any, resp any) error {
@@ -46,10 +50,53 @@ func (s *stubEngineClient) Call(ctx context.Context, method string, req any, res
 
 	switch method {
 	case contracts.MethodStatus, contracts.MethodOperatorPool:
+		if r, ok := req.(contracts.StatusRequest); ok {
+			s.mu.Lock()
+			s.lastStatus = &r
+			s.mu.Unlock()
+		}
 		out := resp.(*contracts.PoolStatusV1)
 		out.Version = contracts.OperatorAPIVersion
 		out.RAM.PoolLimitBytes = 8 << 30
 		out.Slots = append([]contracts.SlotTelemetryV1(nil), s.slots...)
+		out.Projects = append([]contracts.ProjectTelemetryV1(nil), s.projects...)
+		return nil
+	case contracts.MethodProfileInit:
+		r := req.(contracts.ProfileInitRequest)
+		s.mu.Lock()
+		s.lastProfileInit = &r
+		s.mu.Unlock()
+		out := resp.(*contracts.ProfileInitResponse)
+		out.Profile = contracts.ProjectProfile{
+			Version:       1,
+			Auth:          r.Auth,
+			AppID:         r.AppID,
+			GitUserName:   "demo-app[bot]",
+			GitUserEmail:  "101+demo-app[bot]@users.noreply.github.com",
+			SecretSource:  r.SecretSource,
+			SecretKey:     r.SecretKey,
+			SecretFile:    r.SecretFile,
+			SigningSource: r.SigningSource,
+			SigningKey:    r.SigningKey,
+			SigningFile:   r.SigningFile,
+		}
+		if r.Auth == contracts.AuthModeToken {
+			out.Profile.GitUserName = "Demo User"
+			out.Profile.GitUserEmail = "202+demo-user@users.noreply.github.com"
+			out.VerifiedLogin = "demo-user"
+			out.VerifiedDatabaseID = 202
+		} else {
+			out.VerifiedLogin = "demo-app[bot]"
+			out.VerifiedDatabaseID = 101
+		}
+		return nil
+	case contracts.MethodDoctor:
+		r := req.(contracts.DoctorRequest)
+		s.mu.Lock()
+		s.lastDoctor = &r
+		s.mu.Unlock()
+		out := resp.(*contracts.DoctorResponse)
+		out.OK = r.ProfileLoadError == nil
 		return nil
 	case contracts.MethodAcquire:
 		if s.acquireCtxCh != nil {
@@ -269,7 +316,10 @@ func TestAgentMCP_ROAndRWModes(t *testing.T) {
 	if len(lines) > 15 {
 		t.Fatalf("expected initialize instructions <= 15 lines, got %d:\n%s", len(lines), initRes.Instructions)
 	}
-	for _, kw := range []string{"acquire", "config_source", "project_clone", "inline_json", "ERR_DEVCONTAINER_MISSING", "ERR_RAM_LOCKED", "auth-unlock"} {
+	for _, kw := range []string{
+		"profile_init", "profile.json", "acquire", "config_source", "project_clone", "inline_json",
+		"ERR_DEVCONTAINER_MISSING", "ERR_IDENTITY_MISSING", "ERR_IDENTITY_MISMATCH", "ERR_IDENTITY_DRIFT", "ERR_RAM_LOCKED", "auth-unlock",
+	} {
 		if !strings.Contains(initRes.Instructions, kw) {
 			t.Fatalf("initialize instructions missing %q:\n%s", kw, initRes.Instructions)
 		}
@@ -285,10 +335,22 @@ func TestAgentMCP_ROAndRWModes(t *testing.T) {
 	if len(listRes.Tools) != len(wantRO) {
 		t.Fatalf("expected %d --ro tools, got %d", len(wantRO), len(listRes.Tools))
 	}
+	if len(listRes.Tools) != 8 {
+		t.Fatalf("expected 8 --ro tools, got %d", len(listRes.Tools))
+	}
 	for _, tool := range listRes.Tools {
-		if tool.Name == "acquire" || tool.Name == "write" || tool.Name == "exec" {
+		if tool.Name == "acquire" || tool.Name == "profile_init" || tool.Name == "write" || tool.Name == "exec" {
 			t.Fatalf("mutating tool %q must not appear in --ro tools/list", tool.Name)
 		}
+	}
+	roPIResp := runStdioSession(t, roSrv,
+		`{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"profile_init","arguments":{"auth":"app","app_id":"123","secret_source":"ram","secret_key":"k"}}}`,
+	)
+	var callPI mcpCallResult
+	bPI, _ := json.Marshal(roPIResp["9"].Result)
+	_ = json.Unmarshal(bPI, &callPI)
+	if !callPI.IsError || !strings.Contains(callPI.Content[0].Text, string(contracts.ErrHolderForbidden)) {
+		t.Fatalf("expected --ro error for profile_init, got %+v", callPI)
 	}
 
 	// Calling write in --ro returns isError: true with ERR_HOLDER_FORBIDDEN
@@ -307,19 +369,25 @@ func TestAgentMCP_ROAndRWModes(t *testing.T) {
 		t.Fatalf("expected read to succeed, got %+v", callRead)
 	}
 
-	// --rw exposes all 22 agent tools
+	// --rw exposes all 23 agent tools
 	rwSrv := newMCPServer(serverConfig{ReadOnly: false}, client)
 	rwResps := runStdioSession(t, rwSrv, `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`)
 	listBytes, _ = json.Marshal(rwResps["1"].Result)
-	listRes = struct{ Tools []mcpTool `json:"tools"` }{}
+	listRes = struct {
+		Tools []mcpTool `json:"tools"`
+	}{}
 	_ = json.Unmarshal(listBytes, &listRes)
-	if len(listRes.Tools) != 22 {
-		t.Fatalf("expected 22 --rw tools, got %d", len(listRes.Tools))
+	if len(listRes.Tools) != 23 {
+		t.Fatalf("expected 23 --rw tools, got %d", len(listRes.Tools))
 	}
 	foundClone := false
+	foundProfileInit := false
 	for _, tool := range listRes.Tools {
 		if tool.Name == "project_clone" {
 			foundClone = true
+		}
+		if tool.Name == "profile_init" {
+			foundProfileInit = true
 		}
 		if tool.Name == "exec" {
 			props := tool.InputSchema["properties"].(map[string]any)
@@ -332,8 +400,8 @@ func TestAgentMCP_ROAndRWModes(t *testing.T) {
 			}
 		}
 	}
-	if !foundClone {
-		t.Fatal("expected project_clone tool in --rw tools/list")
+	if !foundClone || !foundProfileInit {
+		t.Fatalf("expected project_clone (%v) and profile_init (%v) in --rw tools/list", foundClone, foundProfileInit)
 	}
 }
 
@@ -588,7 +656,7 @@ func TestAgentMCP_HolderPrefixBlocksSlotFSMutations(t *testing.T) {
 	}
 }
 
-func TestAgentMCP_AcquireSchemaAndNoManualCloneOrMandatoryAgentEnv(t *testing.T) {
+func TestAgentMCP_AcquireAndProfileInitSchemas(t *testing.T) {
 	srv := newMCPServer(serverConfig{ReadOnly: false}, &stubEngineClient{})
 	resps := runStdioSession(t, srv, `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`)
 	listBytes, _ := json.Marshal(resps["1"].Result)
@@ -597,31 +665,50 @@ func TestAgentMCP_AcquireSchemaAndNoManualCloneOrMandatoryAgentEnv(t *testing.T)
 	}
 	_ = json.Unmarshal(listBytes, &listRes)
 
-	var acquireTool *mcpTool
+	var acquireTool, profileInitTool, cloneTool *mcpTool
 	for i := range listRes.Tools {
 		tool := &listRes.Tools[i]
 		lowerDesc := strings.ToLower(tool.Description)
-		if strings.Contains(lowerDesc, "git clone") || strings.Contains(lowerDesc, "agent.env") {
-			t.Fatalf("tool %q description must not mention manual git clone or mandatory agent.env: %q", tool.Name, tool.Description)
+		if strings.Contains(lowerDesc, "git clone") {
+			t.Fatalf("tool %q description must not mention manual git clone: %q", tool.Name, tool.Description)
 		}
 		if props, ok := tool.InputSchema["properties"].(map[string]any); ok {
 			for pname, rawProp := range props {
 				if pm, ok := rawProp.(map[string]any); ok {
 					if d, ok := pm["description"].(string); ok {
 						ld := strings.ToLower(d)
-						if strings.Contains(ld, "git clone") || strings.Contains(ld, "agent.env") {
-							t.Fatalf("tool %q property %q description must not mention manual git clone or mandatory agent.env: %q", tool.Name, pname, d)
+						if strings.Contains(ld, "git clone") {
+							t.Fatalf("tool %q property %q description must not mention manual git clone: %q", tool.Name, pname, d)
 						}
 					}
 				}
 			}
 		}
-		if tool.Name == "acquire" {
+		switch tool.Name {
+		case "acquire":
 			acquireTool = tool
+		case "profile_init":
+			profileInitTool = tool
+		case "project_clone":
+			cloneTool = tool
 		}
 	}
-	if acquireTool == nil {
-		t.Fatal("acquire tool not found")
+	if acquireTool == nil || profileInitTool == nil || cloneTool == nil {
+		t.Fatalf("missing acquire (%v), profile_init (%v), or project_clone (%v)", acquireTool != nil, profileInitTool != nil, cloneTool != nil)
+	}
+	piProps := profileInitTool.InputSchema["properties"].(map[string]any)
+	if _, hasMode := piProps["mode"]; hasMode {
+		t.Fatal("profile_init schema must expose 'auth', never 'mode'")
+	}
+	authEnum := piProps["auth"].(map[string]any)["enum"].([]any)
+	if len(authEnum) != 2 || authEnum[0] != "app" || authEnum[1] != "token" {
+		t.Fatalf("unexpected profile_init.auth enum: %#v", authEnum)
+	}
+	cloneProps := cloneTool.InputSchema["properties"].(map[string]any)
+	for _, p := range []string{"profile_json", "auth", "app_id", "secret_source", "secret_key", "secret_file", "signing_source", "signing_key", "signing_file"} {
+		if _, ok := cloneProps[p]; !ok {
+			t.Fatalf("project_clone schema missing %q", p)
+		}
 	}
 
 	props := acquireTool.InputSchema["properties"].(map[string]any)
@@ -762,19 +849,31 @@ func TestAgentMCP_LocalDevcontainerScan(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dcDir, "Dockerfile"), []byte("FROM ubuntu:24.04\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	// Secret files & .git inside .devcontainer must be stripped silently during auto-scan
+	if err := os.MkdirAll(filepath.Join(subDir, "secrets"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Secret files, profile.json, secrets/*, & .git inside .devcontainer must be stripped silently during auto-scan
 	for _, secretRel := range []string{
 		".env",
 		"dev.env",
 		".env.local",
 		"cert.pem",
 		"priv.key",
-		"agent-devcontainer/agent.env",
+		"api.token",
+		"user.pat",
+		"db.secret",
+		"id_ed25519",
+		"container_signing",
+		"agent-devcontainer/secrets/app.pem",
 		".git/HEAD",
 	} {
 		if err := os.WriteFile(filepath.Join(dcDir, filepath.FromSlash(secretRel)), []byte("SECRET=1\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
+	}
+	validProf := `{"version":1,"auth":"app","app_id":"321","git_user_name":"svc[bot]","git_user_email":"3+svc[bot]@users.noreply.github.com","secret_source":"file","secret_file":"secrets/app.pem"}`
+	if err := os.WriteFile(filepath.Join(subDir, "profile.json"), []byte(validProf), 0o644); err != nil {
+		t.Fatal(err)
 	}
 
 	client := &stubEngineClient{}
@@ -802,10 +901,16 @@ func TestAgentMCP_LocalDevcontainerScan(t *testing.T) {
 	if got := client.lastAcquire.DevcontainerFiles["Dockerfile"]; got != "FROM ubuntu:24.04\n" {
 		t.Fatalf("missing Dockerfile in scanned files: %+v", client.lastAcquire.DevcontainerFiles)
 	}
-	for _, stripped := range []string{".env", "dev.env", ".env.local", "cert.pem", "priv.key", "agent-devcontainer/agent.env", ".git/HEAD"} {
+	for _, stripped := range []string{
+		".env", "dev.env", ".env.local", "cert.pem", "priv.key", "api.token", "user.pat", "db.secret",
+		"id_ed25519", "container_signing", "agent-devcontainer/profile.json", "agent-devcontainer/secrets/app.pem", ".git/HEAD",
+	} {
 		if _, exists := client.lastAcquire.DevcontainerFiles[stripped]; exists {
 			t.Fatalf("auto-scan must strip secret/.git file %q", stripped)
 		}
+	}
+	if client.lastAcquire.Profile == nil || client.lastAcquire.Profile.AppID != "321" || client.lastAcquire.Credentials == nil || client.lastAcquire.Credentials.ForgeSecret != "SECRET=1" {
+		t.Fatalf("expected acquire to load profile.json + 0600 file credential separately from devcontainer_files, got profile=%+v creds=%+v", client.lastAcquire.Profile, client.lastAcquire.Credentials)
 	}
 
 	// 2. Bare repo name fallback via <wsRoot>/<repo> with conflicting origin rejection
@@ -854,7 +959,8 @@ func TestAgentMCP_LocalDevcontainerScan(t *testing.T) {
 
 	// 5. Explicit devcontainer_files rejects forbidden secrets and traversal on host client
 	badPayloads := []string{
-		`{"holder":"h1","devcontainer_files":{"devcontainer.json":"{}","agent.env":"GH_TOKEN=x"}}`,
+		`{"holder":"h1","devcontainer_files":{"devcontainer.json":"{}","profile.json":"{}"}}`,
+		`{"holder":"h1","devcontainer_files":{"devcontainer.json":"{}","secrets/app.pem":"PEM"}}`,
 		`{"holder":"h1","devcontainer_files":{"devcontainer.json":"{}",".env":"A=1"}}`,
 		`{"holder":"h1","devcontainer_files":{"devcontainer.json":"{}","prod.env":"A=1"}}`,
 		`{"holder":"h1","devcontainer_files":{"devcontainer.json":"{}",".env.local":"A=1"}}`,
@@ -1093,6 +1199,88 @@ func TestMCPStatusOmitsOperatorTelemetryAndToolDocsClean(t *testing.T) {
 	}
 	if !strings.Contains(statusText, `"slot-1"`) {
 		t.Fatalf("status missing slot-1:\n%s", statusText)
+	}
+}
+
+func TestAgentMCP_ProfileInitResumeAndColdClone(t *testing.T) {
+	wsRoot := t.TempDir()
+	repoDir := filepath.Join(wsRoot, "acme", "demo-app")
+	if err := os.MkdirAll(filepath.Join(repoDir, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, ".git", "config"), []byte("[remote \"origin\"]\n\turl = https://github.com/acme/demo-app.git\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	client := &stubEngineClient{
+		slots: []contracts.SlotTelemetryV1{
+			{
+				SlotID:       "slot-demo",
+				ProjectKey:   "9dd4c1c3",
+				ProjectLabel: "demo-app_9dd4c1c3",
+				RepoRoot:     "/projects/acme/demo-app",
+				State:        contracts.SlotStateParked,
+				Holder:       "h1",
+				Repos:        []contracts.RepoStatus{{Name: "demo-app", RemoteURL: "https://github.com/acme/demo-app.git"}},
+			},
+			{
+				SlotID:       "slot-inline",
+				ProjectKey:   "11223344",
+				ProjectLabel: "inline-11223344",
+				State:        contracts.SlotStateParked,
+				Holder:       "h1",
+			},
+		},
+	}
+	srv := newMCPServer(serverConfig{ReadOnly: false, WorkspaceRoot: wsRoot}, client)
+
+	// 1. profile_init writes profile.json and .gitignore in <wsRoot>/acme/demo-app.
+	resps := runStdioSession(t, srv,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"profile_init","arguments":{"project":"acme/demo-app","auth":"app","app_id":"456","secret_source":"ram","secret_key":"demo-app-key"}}}`,
+	)
+	var piRes mcpCallResult
+	b1, _ := json.Marshal(resps["1"].Result)
+	_ = json.Unmarshal(b1, &piRes)
+	if piRes.IsError {
+		t.Fatalf("MCP profile_init failed: %+v", piRes)
+	}
+	if client.lastProfileInit == nil || len(client.lastProfileInit.TargetRepos) != 1 || client.lastProfileInit.TargetRepos[0] != "acme/demo-app" {
+		t.Fatalf("unexpected MCP ProfileInitRequest: %+v", client.lastProfileInit)
+	}
+	if _, err := os.Stat(filepath.Join(repoDir, ".devcontainer", "agent-devcontainer", "profile.json")); err != nil {
+		t.Fatalf("expected written profile.json: %v", err)
+	}
+
+	// 2. resume without project resolves <wsRoot>/acme/demo-app via MethodStatus; inline_json slot sends nil Profile.
+	resps2 := runStdioSession(t, srv,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"resume","arguments":{"slot_id":"slot-demo","session_id":"s1"}}}`,
+	)
+	var rRes mcpCallResult
+	b2, _ := json.Marshal(resps2["2"].Result)
+	_ = json.Unmarshal(b2, &rRes)
+	if rRes.IsError || client.lastResume == nil || client.lastResume.Profile == nil || client.lastResume.Profile.AppID != "456" {
+		t.Fatalf("expected MCP resume to attach resolved profile, got res=%+v req=%+v", rRes, client.lastResume)
+	}
+
+	resps3 := runStdioSession(t, srv,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"resume","arguments":{"slot_id":"slot-inline","session_id":"s1"}}}`,
+	)
+	var inlRes mcpCallResult
+	b3, _ := json.Marshal(resps3["3"].Result)
+	_ = json.Unmarshal(b3, &inlRes)
+	if inlRes.IsError || client.lastResume == nil || client.lastResume.Profile != nil {
+		t.Fatalf("expected MCP repo-less resume to succeed with nil Profile, got res=%+v req=%+v", inlRes, client.lastResume)
+	}
+
+	// 3. Cold project_clone with explicit profile fields.
+	resps4 := runStdioSession(t, srv,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"project_clone","arguments":{"repo":"acme/cold-app","auth":"app","app_id":"987","git_user_name":"cold[bot]","git_user_email":"9+cold[bot]@users.noreply.github.com","secret_source":"ram","secret_key":"cold-key"}}}`,
+	)
+	var clRes mcpCallResult
+	b4, _ := json.Marshal(resps4["4"].Result)
+	_ = json.Unmarshal(b4, &clRes)
+	if clRes.IsError || client.lastClone == nil || client.lastClone.Profile == nil || client.lastClone.Profile.AppID != "987" {
+		t.Fatalf("expected MCP cold project_clone profile app_id=987, got res=%+v req=%+v", clRes, client.lastClone)
 	}
 }
 
