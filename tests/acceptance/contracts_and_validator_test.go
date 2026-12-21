@@ -1,6 +1,7 @@
 package acceptance
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"os/exec"
@@ -78,6 +79,9 @@ func TestContractInvariants_LegacyBanAndZeroExternalCoupling(t *testing.T) {
 		raw, err := os.ReadFile(p)
 		if err != nil {
 			return err
+		}
+		if bytes.IndexByte(raw, 0) >= 0 {
+			return nil
 		}
 		text := string(raw)
 		if m := legacyBanRe.FindString(text); m != "" {
@@ -320,4 +324,193 @@ volumes:
 			t.Fatalf("expected ERR_CONFIG_VALIDATION from ValidatePostRead, got %v", err)
 		}
 	})
+}
+
+var authV3LegacyBanRe = regexp.MustCompile(`(profiles\.json|agent\.env|SigningSourceAuto|pin-vault|ProjectAuthConfig|(contracts\.|type[[:space:]]+)IdentityProfile([^A-Za-z0-9_]|$)|IdentityProfilesFile|ProfileAuthProvider|contracts\.AuthProviderV3|FORGE_AUTH|FORGE_SECRET_|FORGE_APP_|GIT_SIGNING_|populateAuthTelemetryFromAgentEnv|readProjectIdentity)`)
+
+func scanRepoForAuthV3Bans(root string) ([]string, error) {
+	var violations []string
+	legacyProfilesGo := filepath.Join(root, "internal", "auth", "profiles.go")
+	if _, err := os.Stat(legacyProfilesGo); err == nil {
+		violations = append(violations, "internal/auth/profiles.go: deleted legacy file still exists")
+	} else if !os.IsNotExist(err) {
+		return nil, err
+	}
+
+	err := filepath.WalkDir(root, func(p string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(root, p)
+		if err != nil {
+			return err
+		}
+		relSlash := filepath.ToSlash(rel)
+		if d.IsDir() {
+			if d.Name() == ".git" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if relSlash == "scripts/check-contracts.sh" || relSlash == "tests/acceptance/contracts_and_validator_test.go" {
+			return nil
+		}
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		if bytes.IndexByte(raw, 0) >= 0 {
+			return nil
+		}
+		text := string(raw)
+		if m := authV3LegacyBanRe.FindString(text); m != "" {
+			violations = append(violations, relSlash+": banned Auth v3 legacy token "+m)
+		}
+		if strings.HasSuffix(relSlash, ".go") && !strings.HasSuffix(relSlash, "_test.go") &&
+			(strings.HasPrefix(relSlash, "internal/") || strings.HasPrefix(relSlash, "cmd/")) {
+			if strings.Contains(text, "generateEd25519Keypair") {
+				violations = append(violations, relSlash+": generateEd25519Keypair must not exist in production code")
+			}
+		}
+		return nil
+	})
+	return violations, err
+}
+
+func TestAuthV3_ZeroLegacySymbolsAndFiles(t *testing.T) {
+	// 1. Falsification check on a synthetic repository tree: verify self-exclusion, tests/ coverage, and keygen rules.
+	synth := t.TempDir()
+	mustWrite := func(rel, body string) {
+		t.Helper()
+		full := filepath.Join(synth, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustWrite(".git/config", "pin-vault profiles.json agent.env\n")
+	mustWrite("scripts/check-contracts.sh", "BANNED='profiles.json|agent.env|SigningSourceAuto|pin-vault'\n")
+	mustWrite("tests/acceptance/contracts_and_validator_test.go", "pin-vault profiles.json SigningSourceAuto\n")
+	mustWrite("internal/auth/testkey_test.go", "package auth\nfunc generateEd25519Keypair() {}\n")
+	mustWrite("internal/auth/profile_v3.go", "package auth\n")
+
+	if got, err := scanRepoForAuthV3Bans(synth); err != nil || len(got) != 0 {
+		t.Fatalf("expected clean synthetic repo to pass Auth v3 ban scan, got violations=%v err=%v", got, err)
+	}
+
+	plantedCases := []struct {
+		rel  string
+		body string
+	}{
+		{"internal/auth/profiles.go", "package auth\n"},
+		{"internal/auth/sshkey.go", "package auth\nfunc generateEd25519Keypair() {}\n"},
+		{"tests/acceptance/planted_test.go", "package acceptance\n// pin-vault fixture\n"},
+		{"tests/unit_legacy_test.go", "package tests\nconst k = \"SigningSourceAuto\"\n"},
+		{"docs/HOW_TO_USE.md", "Configure profiles.json and agent.env\n"},
+		{"internal/pkg/env.go", "package pkg\nconst a = \"FORGE_AUTH\"\nconst b = \"GIT_SIGNING_KEY\"\n"},
+	}
+	for _, tc := range plantedCases {
+		mustWrite(tc.rel, tc.body)
+		got, err := scanRepoForAuthV3Bans(synth)
+		_ = os.Remove(filepath.Join(synth, filepath.FromSlash(tc.rel)))
+		if err != nil || len(got) == 0 {
+			t.Fatalf("expected planted legacy artifact %s to fail Auth v3 ban scan, got violations=%v err=%v", tc.rel, got, err)
+		}
+	}
+
+	// 2. Verify scripts/check-contracts.sh enforces Auth v3 bans across the repository including tests/.
+	root := repoRootDir(t)
+	scriptBytes, err := os.ReadFile(filepath.Join(root, "scripts", "check-contracts.sh"))
+	if err != nil {
+		t.Fatalf("read scripts/check-contracts.sh: %v", err)
+	}
+	scriptStr := string(scriptBytes)
+	for _, tok := range []string{
+		"BANNED_AUTH_V3_PATTERN",
+		"profiles\\.json",
+		"agent\\.env",
+		"SigningSourceAuto",
+		"pin-vault",
+		"FORGE_AUTH",
+		"GIT_SIGNING_",
+		"internal/auth/profiles.go",
+	} {
+		if !strings.Contains(scriptStr, tok) {
+			t.Fatalf("scripts/check-contracts.sh missing Auth v3 contract check %q", tok)
+		}
+	}
+	expectedPatLine := "BANNED_AUTH_V3_PATTERN='" + authV3LegacyBanRe.String() + "'"
+	if !strings.Contains(scriptStr, expectedPatLine) {
+		t.Fatalf("expected scripts/check-contracts.sh to share exact canonical regex %s", expectedPatLine)
+	}
+
+	// Parity cases on synthetic tree: suffixed IdentityProfileV2 and NUL binary files pass; nested sub/check-contracts.sh fails.
+	mustWrite("internal/pkg/v2.go", "package pkg\ntype IdentityProfileStore struct{}\nvar _ = contracts.IdentityProfileV2{}\n")
+	mustWrite("assets/fixture.bin", "BIN\x00"+("agent"+".env")+"\n")
+	if got, pErr := scanRepoForAuthV3Bans(synth); pErr != nil || len(got) != 0 {
+		t.Fatalf("expected IdentityProfileV2 and NUL binary file to pass Go scanner, got violations=%v err=%v", got, pErr)
+	}
+	mustWrite("internal/pkg/v1_bad.go", "package pkg\nvar _ = contracts.IdentityProfile{}\n")
+	if got, pErr := scanRepoForAuthV3Bans(synth); pErr != nil || len(got) == 0 {
+		t.Fatalf("expected exact contracts.IdentityProfile to fail Go scanner, got violations=%v err=%v", got, pErr)
+	}
+	_ = os.Remove(filepath.Join(synth, "internal", "pkg", "v1_bad.go"))
+
+	mustWrite("sub/check-contracts.sh", "echo "+("pin"+"-vault")+"\n")
+	if got, pErr := scanRepoForAuthV3Bans(synth); pErr != nil || len(got) == 0 {
+		t.Fatalf("expected nested sub/check-contracts.sh to fail Go scanner, got violations=%v err=%v", got, pErr)
+	}
+	_ = os.Remove(filepath.Join(synth, "sub", "check-contracts.sh"))
+
+	if _, err := exec.LookPath("bash"); err == nil {
+		cutIdx := strings.Index(scriptStr, "echo \"Verifying Go race test suite...\"")
+		if cutIdx < 0 {
+			t.Fatalf("unexpected scripts/check-contracts.sh format")
+		}
+		runStaticOn := func(targetDir string) (string, error) {
+			partial := strings.Replace(scriptStr[:cutIdx], `ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"`, `ROOT_DIR="`+targetDir+`"`, 1)
+			tmpScript := filepath.Join(t.TempDir(), "check-auth-v3-static.sh")
+			if wErr := os.WriteFile(tmpScript, []byte(partial), 0o755); wErr != nil {
+				t.Fatal(wErr)
+			}
+			cmd := exec.Command("bash", tmpScript)
+			cmd.Dir = targetDir
+			out, rErr := cmd.CombinedOutput()
+			return string(out), rErr
+		}
+
+		// Clean synth (with IdentityProfileV2, NUL binary file, and root self-excluded files) must pass bash scanner too.
+		if out, rErr := runStaticOn(synth); rErr != nil {
+			t.Fatalf("expected clean synthetic repo with IdentityProfileV2 and NUL binary to pass check-contracts.sh, err=%v:\n%s", rErr, out)
+		}
+
+		// Exact contracts.IdentityProfile, tests/planted_test.go, and nested sub/check-contracts.sh must all fail bash scanner too.
+		for _, bad := range []struct {
+			rel  string
+			body string
+		}{
+			{"tests/planted_test.go", "package tests\n// " + ("pin" + "-vault") + "\n"},
+			{"internal/pkg/v1_bad.go", "package pkg\nvar _ = contracts.IdentityProfile{}\n"},
+			{"sub/check-contracts.sh", "echo " + ("pin" + "-vault") + "\n"},
+			{"sub/contracts_and_validator_test.go", "package sub\n// " + ("agent" + ".env") + "\n"},
+		} {
+			mustWrite(bad.rel, bad.body)
+			out, rErr := runStaticOn(synth)
+			_ = os.Remove(filepath.Join(synth, filepath.FromSlash(bad.rel)))
+			if rErr == nil {
+				t.Fatalf("expected check-contracts.sh to reject %s, output:\n%s", bad.rel, out)
+			}
+		}
+	}
+
+	// 3. Scan the live repository (including tests/) for zero Auth v3 legacy symbols or files.
+	violations, err := scanRepoForAuthV3Bans(root)
+	if err != nil {
+		t.Fatalf("walk live repository: %v", err)
+	}
+	for _, v := range violations {
+		t.Errorf("Auth v3 hard-cutover violation: %s", v)
+	}
 }

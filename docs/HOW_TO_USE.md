@@ -85,7 +85,7 @@ Slot containers never mount `PROJECTS_ROOT`, `STATE_DIR`, or `/var/run/docker.so
   Run `agent-devcontainers-orchestrator-mcp` on your host so it reads local `.devcontainer/` changes and sends them to the daemon over `docker`, `wsl`, or `ssh`.
 - **Optional `PROJECTS_ROOT` bind-mount:**
   **Warning:** Do not place `PROJECTS_ROOT` under `/mnt/c/...` on Windows + WSL2.
-  The daemon runs in a Linux container and rejects optional `agent.env`, `*.pem`, or `*.key` files without POSIX `0600` permissions.
+  Keep `PROJECTS_ROOT` on a native Linux filesystem (such as `/home/<user>/Projects`) for POSIX permissions and fast Git I/O.
   When using `PROJECTS_ROOT` on WSL2, keep it on ext4 (such as `/home/<user>/Projects`) while keeping Windows IDE checkouts under `C:\Users\<user>\IdeaProjects\<repo>` (or `Projects`, `Repos`, `Workspace`, `Workspaces`).
   CLI commands and `agent-devcontainers-orchestrator-mcp` accept `owner/repo`, client host paths (`C:\...`, `//wsl.localhost/...`, `/Users/...`, `/opt/...`), sticky `project_label`, 8-hex `project_key`, or relative `PROJECTS_ROOT` paths.
 - **Remote VPS:** Run `docker-compose.yml` on the VPS with `STATE_DIR` on VPS storage.
@@ -103,13 +103,24 @@ Run `init` (via MCP or CLI) on an existing repository to generate `.devcontainer
 The generated `.gitignore` uses this exact template:
 
 ```gitignore
-# Remove the "*" line below to commit this directory's configs to Git:
+# Remove the "*" line below to track devcontainer.json, README.md, and AGENTS.md in Git:
 *
 
-# Secrets are ALWAYS ignored:
+# Keep local identity profiles and secret files untracked:
+profile.json
+secrets/
+.env
 *.env
+.env.*
 *.pem
 *.key
+*.token
+*.pat
+*.secret
+id_rsa*
+id_ed25519*
+id_ecdsa*
+container_signing*
 ```
 
 ### Mode A — Default Local Config (`*` Present in `.gitignore`)
@@ -121,7 +132,7 @@ If your editor runs on Windows or a laptop and `PROJECTS_ROOT` lives on WSL2 or 
 Sync changes with one of these options:
 
 1. Edit `.devcontainer/agent-devcontainer/devcontainer.json` directly inside `PROJECTS_ROOT` on WSL2 or the VPS (or copy via `scp`).
-2. **Warning:** `project_sync` strips `.env`, `*.env`, `*.pem`, `*.key`, and `.git/` from uploaded files or archives.
+2. **Warning:** `project_sync` strips `.devcontainer` `profile.json`, `secrets/`, `.env*`, `*.pem`, `*.key`, `*.token`, `*.pat`, `*.secret`, SSH private keys, and `.git/`.
    Run `project_sync` (MCP `project_sync` or CLI `devcontainer-orchestrator project sync <name>`).
    `project_sync` accepts a single directory `<name>` (no `/`) under `PROJECTS_ROOT`, initializes Git if missing, and runs `init`.
 
@@ -133,11 +144,11 @@ For two-level `PROJECTS_ROOT/<owner>/<repo>` directories, edit directly on WSL2 
 2. Commit and push `devcontainer.json`, `README.md`, `AGENTS.md`, and any Compose `*.yml` files in `.devcontainer/agent-devcontainer/`.
 3. Pull changes in `PROJECTS_ROOT` on WSL2 or the VPS with `git pull`.
 
-The patterns `*.env`, `*.pem`, and `*.key` stay ignored permanently, so `agent.env` and private keys never enter Git.
+The rules for `profile.json`, `secrets/`, and key or token files stay active, keeping per-developer credentials untracked.
 
 ### Local `.devcontainer/` Transfer and `config_source`
 
-When `agent-devcontainers-orchestrator-mcp` runs on the host, `acquire` scans your local `.devcontainer/` directory automatically (skipping symlinks, `.git/`, `.env`, `*.env`, `.env.*`, `*.pem`, and `*.key`) and sends `devcontainer_files` to the daemon.
+When `agent-devcontainers-orchestrator-mcp` runs on the host, `acquire` scans local `.devcontainer/` files (stripping symlinks, `profile.json`, `secrets/`, keys, tokens, and `.git/`) into `devcontainer_files`.
 The daemon builds from a temporary slot-scoped `snapshot/` directory without mutating `/projects`.
 Control config selection with `config_source`:
 
@@ -156,82 +167,78 @@ Without `project`, inline mode forces `ephemeral=true` (`15m` idle limit, no `re
 With `project` (such as `owner/repo`), the daemon mounts the repository at `/workspaces/<repo>` and keeps commit signing active.
 Inline mode blocks local references (`build.*`, `dockerComposeFile`, `env_file`, `initializeCommand`, `./`, `../`).
 
-## 4. Configure Identity Profiles (`profiles.json`), Auth Modes, and Signing
+## 4. Configure Project Identity (`profile.json`), Auth Modes, and Verified Pushes
 
-Create `STATE_DIR/profiles.json` on the daemon host to assign Git identity, forge auth, and signing defaults across repositories by remote URL or `owner/repo` pattern:
+Each project stores non-secret identity settings on the client workspace at `.devcontainer/agent-devcontainer/profile.json` (`"version": 1`).
+The daemon stores zero private keys, tokens, or global identity files on persistent disk (`STATE_DIR` or `ado-projects`).
+**Warning:** Never put private keys (`-----BEGIN`), plaintext tokens (`ghp_*`, `github_pat_*`), unknown fields, or `"auto"` values in `profile.json`.
+
+### Mode A — GitHub App (`--auth app`, Recommended)
+
+GitHub App mode mints short-lived installation tokens per repository and produces GitHub-verified `<slug>[bot]` commits without SSH keys in slots.
+`installation_id` is omitted from `profile.json` and resolved dynamically via GitHub API for the primary repository and `customizations.codespaces.repositories`.
+
+1. Unlock the GitHub App RSA private key in daemon RAM over `stdin` (`--secret-source ram`):
+   ```bash
+   cat /path/to/github-app.pem | docker exec -i devcontainer-orchestrator devcontainer-orchestrator auth-unlock --key demo-app
+   ```
+2. Generate and verify `.devcontainer/agent-devcontainer/profile.json` against GitHub API (`GET /app`, installation check, and bot account lookup):
+   ```bash
+   devcontainer-orchestrator profile init --project . --auth app --app-id 123456 --secret-source ram --secret-key demo-app
+   ```
+   Or call MCP `profile_init(auth="app", app_id="123456", secret_source="ram", secret_key="demo-app")`.
+3. To keep the key on the client instead (`--secret-source file`), save `.devcontainer/agent-devcontainer/secrets/github-app.pem` (`chmod 600`) and pass `--secret-file secrets/github-app.pem`.
+
+Generated `profile.json` (`app` + `ram`):
 
 ```json
 {
   "version": 1,
-  "profiles": [
-    {
-      "pattern": "github.com/your-org/*",
-      "git_user_name": "Your Name",
-      "git_user_email": "you@example.com",
-      "forge_auth": "token",
-      "forge_secret_source": "ram",
-      "forge_secret_key": "your-org-agent",
-      "git_signing_source": "ram",
-      "git_signing_key": "your-org-agent"
-    }
-  ]
+  "auth": "app",
+  "app_id": "123456",
+  "git_user_name": "demo-app[bot]",
+  "git_user_email": "4242+demo-app[bot]@users.noreply.github.com",
+  "secret_source": "ram",
+  "secret_key": "demo-app"
 }
 ```
 
-Do not put plaintext tokens (`ghp_*`, `github_pat_*`), `gh_token` fields, or PEM keys inside `profiles.json`.
-Shorthand patterns like `your-org/*` automatically expand to match `github.com/your-org/*`.
+Inside the slot, run standard `git commit`, `git push`, and `gh` commands.
+`git-remote-ado` translates `git push` into server-signed GitHub Git Data API commits (`Verified`) and updates local refs on disconnect.
+In `app` mode, the slot `gateway` sidecar blocks direct `git-receive-pack` pushes (`403`) and rejects custom commit `author`, `committer`, or `signature` fields (`403`).
 
-### Optional Per-Repository Override (`agent.env`)
+### Mode B — Personal Access Token and SSH Signing (`--auth token`)
 
-**Warning:** The daemon runs in Linux and rejects auth or key files whose POSIX mode is not `0600`.
-Set POSIX mode `0600` (`chmod 0600`) on `agent.env`, `*.pem`, and `*.key` files on Linux, WSL2, and VPS hosts.
+Token mode authenticates with a GitHub PAT and signs commits inside the slot with a registered OpenSSH signing key.
 
-Create `.devcontainer/agent-devcontainer/agent.env` only when a single repository must override `STATE_DIR/profiles.json` (or when no profile matches):
+1. Register the public SSH key on GitHub as a Signing Key:
+   ```bash
+   gh ssh-key add <pub-key-file> --type signing
+   ```
+2. Unlock both the PAT and the OpenSSH private key in daemon RAM (`ram` source):
+   ```bash
+   printf '%s' "$GH_TOKEN" | docker exec -i devcontainer-orchestrator devcontainer-orchestrator auth-unlock --key demo-pat
+   cat ~/.ssh/id_ed25519 | docker exec -i devcontainer-orchestrator devcontainer-orchestrator auth-unlock --key demo-sign --kind signing
+   ```
+3. Run `profile init` (or MCP `profile_init`) to verify `GET /user` and `GET /users/{login}/ssh_signing_keys`:
+   ```bash
+   devcontainer-orchestrator profile init --project . --auth token --secret-source ram --secret-key demo-pat --signing-source ram --signing-key demo-sign
+   ```
+   For client-local files (`--secret-source file` / `--signing-source file`), store `0600` regular non-symlink files under `.devcontainer/agent-devcontainer/secrets/`.
 
-```env
-GIT_USER_NAME=Your Name
-GIT_USER_EMAIL=you@example.com
-FORGE_AUTH=token
-FORGE_SECRET_SOURCE=ram
-# FORGE_SECRET_KEY=shared-pat
-```
+### Secret Sources (`ram` vs `file`), Verification Cache, and Drift Guard
 
-Configure forge authentication on two independent axes:
-
-1. **Auth mode (`FORGE_AUTH`, required):**
-   - `token`: uses a personal access token.
-   - `app`: signs a GitHub App JWT (`FORGE_APP_ID`, `FORGE_APP_INSTALLATION_ID`, optional `FORGE_APP_REPOS`) and mints short-lived installation tokens.
-2. **Secret source (`FORGE_SECRET_SOURCE`, optional, default `ram`):**
-   - `ram`: reads the PAT or GitHub App RSA private key PEM from daemon RAM (`/run/devcontainer-orchestrator/ram-tokens/<secret_key>`, `tmpfs`, mode `0600`).
-     Set optional `FORGE_SECRET_KEY=<name>` to share one named secret across projects; when omitted, `<secret_key>` defaults to `<project_key>`.
-     Zero secret files or `.pem` keys stay on disk.
-   - `file`: reads `GH_TOKEN` from `agent.env` (for `token`) or `FORGE_APP_KEY_FILE` (`.pem` or `.key`, mode `0600`, resolved under `.devcontainer/agent-devcontainer/` then `<projectRoot>/`, for `app`).
-
-#### Unlocking RAM Secrets (`FORGE_SECRET_SOURCE=ram` and `GIT_SIGNING_SOURCE=ram`)
-
-- Pipe secrets via stdin with `auth-unlock`:
-  - Named forge key: `devcontainer-orchestrator auth-unlock --key <name>`
-  - Project forge key (resolves `FORGE_SECRET_KEY` or `<project_key>`): `devcontainer-orchestrator auth-unlock --project <key_or_label>`
-  - Named signing key: `devcontainer-orchestrator auth-unlock --key <name> --kind signing`
-- Register a `pin-vault` receiver for a named key (`--key <name>`) or project (`--project <label>`):
-  - Local Docker: `pin-vault add <name> --receiver "docker exec -i devcontainer-orchestrator devcontainer-orchestrator auth-unlock --key <name>"`
-  - Windows WSL: `pin-vault add <name> --receiver "wsl.exe -e docker exec -i devcontainer-orchestrator devcontainer-orchestrator auth-unlock --key <name>"`
-  - Remote VPS: `pin-vault add <name> --receiver "ssh -T user@<vps-ip> docker exec -i devcontainer-orchestrator devcontainer-orchestrator auth-unlock --key <name>"`
-- Run `pin-vault unlock` after container or host restarts.
-
-### Secret Isolation and Commit Signing
-
-- `slot_exec` strips `GH_TOKEN`, `GITHUB_TOKEN`, and `FORGE_APP_KEY_FILE` from slot processes.
-- The daemon injects tokens only into engine-mediated Git or forge operations and redacts secrets from logs and errors.
-- Configure per-project SSH commit signing in `agent.env` with `GIT_SIGNING_SOURCE=ram|file|auto` (when omitted, defaults to `ram` if `GIT_SIGNING_KEY` is set, `file` if `GIT_SIGNING_KEY_FILE` is set, otherwise `auto`):
-  - `ram`: reads an OpenSSH private key from `/run/devcontainer-orchestrator/ram-signing/<signing_key>` (`0600`). Unlock with `devcontainer-orchestrator auth-unlock --key <name> --kind signing`.
-  - `file`: reads `GIT_SIGNING_KEY_FILE` (regular file, POSIX `0600`, resolved under `.devcontainer/agent-devcontainer/` then `<projectRoot>/`).
-  - `auto`: generates and reuses an ed25519 keypair in `STATE_DIR/signing/<project_key>/container_signing` (`0600`) and `.pub` (`0644`).
-- On slot startup, the daemon streams `~/.ssh/container_signing`, derives `~/.ssh/container_signing.pub`, writes `~/.ssh/allowed_signers` (`<GIT_USER_EMAIL> <pubkey>`), and sets `gpg.format=ssh`, `commit.gpgsign=true`, `user.signingkey`, and `gpg.ssh.allowedSignersFile`.
-- Register the public key on GitHub as a Signing Key:
-  ```bash
-  gh ssh-key add <pub-key-file> --type signing
-  ```
+- **`ram` source:** Secrets reside in daemon `tmpfs` (`/run/devcontainer-orchestrator/`, mode `0600`).
+  Run `devcontainer-orchestrator auth-unlock --key <name> [--kind forge|signing]` (or `--project <dir>` on a client checkout with `profile.json`) after daemon restarts.
+- **`file` source:** The host client reads the `0600` file under `.devcontainer/agent-devcontainer/` and sends it in memory over IPC.
+  The daemon never writes `file` secrets to Engine disk or `/workspaces/`.
+  The daemon wipes bound slot secrets from RAM on `park`, `release`, eviction, and daemon shutdown.
+- **Cold `project_clone`:** Pass explicit profile flags (`--auth`, `--app-id`, `--git-user-name`, `--git-user-email`, `--secret-source`, `--secret-key` or `--secret-file`) or `--profile-json`.
+  Missing identity fails fast with `ERR_IDENTITY_MISSING`.
+- **Verification cache:** `acquire`, `resume`, and `doctor` verify `profile.json` against GitHub API with a 15-minute SHA-256 RAM cache (`ERR_IDENTITY_MISMATCH` on mismatch).
+  Run `doctor --live` to bypass the 15-minute cache.
+- **Drift checks:** On `resume` or warm reuse, unpushed commits from a different `author.email` fail with `ERR_IDENTITY_DRIFT`.
+  Clean slots reconcile `.git/config` and delete `~/.ssh/container_signing*` when switching to `app`.
 
 ## 5. Size the Shared Resource Pool Alongside CI/CD
 
@@ -326,7 +333,7 @@ Use these flags to customize transport, target clients, output format, or cleanu
 - `--ssh <user@host>` and `--ssh-port <port>`: configures `ssh -T` transport (`--ssh-port` applies only with `ssh` transport).
 - `--container <name>`: sets the daemon container name (default `devcontainer-orchestrator`).
 - `--server-name <name>`: sets the MCP server key (defaults to `mcp` in `antigravity` plugin mode, else `agent-devcontainers-orchestrator-mcp`).
-- `--ro` / `--rw`: appends `--ro` (`6` read-only tools) or `--rw` (`28` tools) to the MCP command.
+- `--ro` / `--rw`: appends `--ro` (`8` read-only tools) or `--rw` (`23` tools) to the MCP command.
 - `--holder-prefix <name>`: appends `--holder-prefix <name>` to restrict slot ownership.
 - `--client <name>` (repeatable): targets specific clients instead of auto-detecting all installed clients.
 - `--mode <plugin|config>`: switches between plugin isolation and config-file merge (`plugin` applies only to `antigravity` and `claude-code`).
@@ -357,8 +364,8 @@ Build the thin binary from source (`go build ./cmd/agent-devcontainers-orchestra
 
 Append these flags after `agent-devcontainers-orchestrator-mcp` as needed:
 
-- `--rw` (default `true`): exposes all `28` orchestration and inspection tools (including `project_clone`).
-- `--ro`: exposes only `6` read-only tools (`slot_read`, `slot_grep`, `slot_glob`, `slot_diff`, `slot_status`, `doctor`).
+- `--rw` (default `true`): exposes all `23` lifecycle, mutation, and read-only tools (including `profile_init` and `project_clone`).
+- `--ro`: exposes only `8` read-only tools (`doctor`, `status`, `read`, `glob`, `grep`, `diff`, `get`, `rescue_inspect`).
 - `--transport <mode>`: selects `unix` (default), `docker`, `wsl`, or `ssh`.
 - `--container <name>`: daemon container name for `docker`, `wsl`, or `ssh` (default `DEVCONTAINER_ORCHESTRATOR_CONTAINER` or `devcontainer-orchestrator`).
 - `--ssh-target <user@host>` and `--ssh-opt <opt>` (repeatable): SSH destination and options for `--transport ssh`.
@@ -372,15 +379,16 @@ Append these flags after `agent-devcontainers-orchestrator-mcp` as needed:
 
 Follow this sequence for daily tasks via `agent-devcontainers-orchestrator-mcp` (or the equivalent `devcontainer-orchestrator` CLI subcommands):
 
-1. Run `doctor` (`--project <id>` and optional `--live`) to verify Docker, cgroups v2, identity profiles, optional `0600` auth files, and config safety.
-2. Call `acquire(project="owner/repo", holder="<id>")` in one step to auto-clone the repo, transfer local `.devcontainer/` edits (`config_source="auto"`), and start an active slot.
-   Use `config_source="remote"` only when you want to ignore local `.devcontainer/` edits explicitly, or pass `inline_json` for a custom config.
-   If `acquire` returns `ERR_RAM_LOCKED`, unlock the named key with `devcontainer-orchestrator auth-unlock --key <key>`.
-3. Pre-warm or refresh a mirror anytime with `project_clone`, or create/import new projects with `init`, `project_create`, `project_sync`, and `set_remote`.
-4. Inspect and edit `/workspaces` with `slot_read`, `slot_edit`, `slot_write`, `slot_grep`, `slot_glob`, `slot_diff`, `slot_put`, and `slot_get`.
-   `slot_edit` uses `expected_sha256` from `slot_read` for compare-and-swap safety.
-5. Run commands inside the slot with `slot_exec` (defaulting to `/workspaces/<main_repo_name>`).
-6. Call `park` to pause a slot and `resume` to restore a slot, rescue archive, or branch.
+1. Run `profile_init` once per checkout.
+   Run `doctor` (with `live=true` when needed) to verify Docker, cgroups v2, `profile.json`, and config safety.
+2. Call `acquire(project="owner/repo", holder="<id>")` to verify `profile.json`, auto-clone the repository, transfer local `.devcontainer/` edits (`config_source="auto"`), and start an active slot.
+   Use `config_source="remote"` to ignore local `.devcontainer/` edits, or pass `inline_json` for an inline sandbox.
+   On `ERR_RAM_LOCKED`, unlock the named key with `devcontainer-orchestrator auth-unlock --key <key>`.
+3. Pre-warm or cold-clone a mirror with `project_clone`, or manage projects with `init`, `project_create`, `project_sync`, and `set_remote`.
+4. Inspect and edit `/workspaces` (or read `@main`) with `read`, `edit`, `write`, `grep`, `glob`, `diff`, `put`, and `get`.
+   `edit` uses `expected_sha256` from `read` for compare-and-swap safety.
+5. Run commands inside the slot with `exec` (defaulting to `/workspaces/<main_repo_name>`).
+6. Call `park` to stop containers and wipe slot RAM secrets, and `resume` to reconcile `.git/config` (`ERR_IDENTITY_DRIFT` blocks unpushed author changes).
 7. **Warning:** `release` with `discard: true` (CLI `--discard`) permanently drops uncommitted slot changes and skips saving a rescue archive.
    Call `release` when your changes are clean or delivered.
 
@@ -388,5 +396,5 @@ Follow this sequence for daily tasks via `agent-devcontainers-orchestrator-mcp` 
 
 - CLI `exec <slot_id> --lease-token <tok> -- <cmd...>` requires `--lease-token` explicitly, unlike `agent-devcontainers-orchestrator-mcp`.
 - CLI `project clone <owner/repo|url>` mirrors MCP `project_clone`, and `acquire --config-source auto|local|remote` selects config precedence.
-- CLI `fs <op> <slot_id|@main> --stdin-json` maps to the `slot_*` file tools, and `status` maps to `slot_status`.
-- Operators can also run `operator_pool`, `operator_logs`, `operator_pause`, `operator_quota`, `operator_cache_prune`, `rescue_inspect`, `rescue_annotate`, and `rescue_purge` (CLI `operator ...` and `rescue ...`).
+- CLI `profile init` maps to MCP `profile_init`, and CLI `fs <op> <slot_id|@main>` maps to `read`, `edit`, `write`, `grep`, `glob`, `diff`, `put`, and `get`.
+- Operators can run CLI `auth-unlock`, `operator` (`pool`, `logs`, `pause`, `quota`, `cache`, `quiesce`), and `rescue` (`list`, `inspect`, `annotate`, `purge`).
