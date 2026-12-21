@@ -291,11 +291,6 @@ func setupTestProject(t *testing.T, projectsRoot, stateDir string) string {
 	if err != nil {
 		t.Fatalf("project create: %v", err)
 	}
-	envPath := filepath.Join(created.RepoRoot, ".devcontainer", "agent-devcontainer", "agent.env")
-	if err := os.WriteFile(envPath, []byte("GIT_USER_NAME=Dev\nGIT_USER_EMAIL=dev@example.com\nFORGE_AUTH=token\nFORGE_SECRET_SOURCE=file\nGH_TOKEN=ghp_SecretProjectTok123\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	_ = os.Chmod(envPath, 0o600)
 	return created.RepoRoot
 }
 
@@ -307,7 +302,6 @@ func TestLeaseLifecycleExecTokenIsolationAndLeaseCheck(t *testing.T) {
 	gw := &fakeGateway{}
 	dc := &fakeDevcontainer{}
 	sched := &fakeScheduler{}
-	authMgr := auth.New(auth.Config{StateDir: stateDir, DockerExec: func(context.Context, []byte, string, ...string) (string, string, error) { return "", "", nil }})
 
 	mgr := lease.New(lease.Dependencies{
 		StateDir:     stateDir,
@@ -315,7 +309,6 @@ func TestLeaseLifecycleExecTokenIsolationAndLeaseCheck(t *testing.T) {
 		Scheduler:    sched,
 		Gateway:      gw,
 		Devcontainer: dc,
-		Auth:         authMgr,
 	})
 
 	acq, err := mgr.Acquire(ctx, contracts.AcquireRequest{
@@ -585,7 +578,7 @@ func TestHierarchicalQuotasWaitQueuePausedAndCallerLifeline(t *testing.T) {
 		ProjectMgr:   project.NewManager(filepath.Dir(projRoot), stateDir),
 		Gateway:      &fakeGateway{},
 		Devcontainer: dc,
-		Auth:         auth.New(auth.Config{StateDir: stateDir, DockerExec: func(context.Context, []byte, string, ...string) (string, string, error) { return "", "", nil }}),
+		Auth:         nil,
 	})
 
 	// Set hierarchical quota: "org" = 2, "org/team" = 1.
@@ -652,7 +645,7 @@ func TestHierarchicalQuotasWaitQueuePausedAndCallerLifeline(t *testing.T) {
 		ProjectMgr:   project.NewManager(filepath.Dir(projRoot), stateDir),
 		Gateway:      gw,
 		Devcontainer: dc,
-		Auth:         auth.New(auth.Config{StateDir: stateDir, DockerExec: func(context.Context, []byte, string, ...string) (string, string, error) { return "", "", nil }}),
+		Auth:         nil,
 	})
 	callCtx, cancel := context.WithCancel(ctx)
 	lifeErrCh := make(chan error, 1)
@@ -787,7 +780,7 @@ func TestFastCleanRaceSafetyAndCPUGuard(t *testing.T) {
 		ProjectMgr:            project.NewManager(filepath.Dir(projRoot), stateDir),
 		Gateway:               &fakeGateway{},
 		Devcontainer:          dc,
-		Auth:                  auth.New(auth.Config{StateDir: stateDir, DockerExec: func(context.Context, []byte, string, ...string) (string, string, error) { return "", "", nil }}),
+		Auth:                  nil,
 		Rescue:                rescueMgr,
 		DockerInspect:         insp,
 		FastCleanInterval:     25 * time.Millisecond,
@@ -897,7 +890,7 @@ func TestResumeAndOperatorTelemetry(t *testing.T) {
 		ProjectMgr:   project.NewManager(filepath.Dir(projRoot), stateDir),
 		Gateway:      &fakeGateway{},
 		Devcontainer: dc,
-		Auth:         auth.New(auth.Config{StateDir: stateDir, DockerExec: func(context.Context, []byte, string, ...string) (string, string, error) { return "", "", nil }}),
+		Auth:         nil,
 		Rescue:       rm,
 	})
 
@@ -973,7 +966,7 @@ func TestWorkspaceFolderPassedToDevcontainerCLI(t *testing.T) {
 		ProjectMgr:   project.NewManager(filepath.Dir(projRoot), stateDir),
 		Gateway:      &fakeGateway{},
 		Devcontainer: dc,
-		Auth:         auth.New(auth.Config{StateDir: stateDir, DockerExec: func(context.Context, []byte, string, ...string) (string, string, error) { return "", "", nil }}),
+		Auth:         nil,
 	})
 
 	// 1. Project Acquire with Refresh=true -> ReadConfiguration, Build, Up receive plan.SlotDir.
@@ -1099,7 +1092,7 @@ func TestGate2LeaseFixes_CgroupSchedulerLeaseCheckAndPureLocalArchive(t *testing
 		Scheduler:    sched,
 		Gateway:      &fakeGateway{},
 		Devcontainer: &fakeDevcontainer{},
-		Auth:         auth.New(auth.Config{StateDir: stateDir, DockerExec: func(context.Context, []byte, string, ...string) (string, string, error) { return "", "", nil }}),
+		Auth:         nil,
 		GitOps:       &fakeGitOpsLocalBranch{},
 		Rescue:       rescueMgr,
 	})
@@ -1168,7 +1161,7 @@ func TestPostReadAllowsEngineNetworkAndRejectsForeignNetwork(t *testing.T) {
 		ProjectMgr:   pm,
 		Gateway:      &fakeGateway{},
 		Devcontainer: dcOK,
-		Auth:         auth.New(auth.Config{StateDir: stateDir, DockerExec: func(context.Context, []byte, string, ...string) (string, string, error) { return "", "", nil }}),
+		Auth:         nil,
 	})
 	acq, err := mgr.Acquire(ctx, contracts.AcquireRequest{
 		Project: projRoot,
@@ -1193,7 +1186,7 @@ func TestPostReadAllowsEngineNetworkAndRejectsForeignNetwork(t *testing.T) {
 			ProjectMgr:   pm,
 			Gateway:      &fakeGateway{},
 			Devcontainer: dcBad,
-			Auth:         auth.New(auth.Config{StateDir: stateDir, DockerExec: func(context.Context, []byte, string, ...string) (string, string, error) { return "", "", nil }}),
+			Auth:         nil,
 		})
 		if _, err := badMgr.Acquire(ctx, contracts.AcquireRequest{
 			Project: projRoot,
@@ -1298,7 +1291,7 @@ func TestAcquireEnsuresWorkspaceAndDataVolumesBeforeUp(t *testing.T) {
 		ProjectMgr:    project.NewManager(projectsRoot, stateDir),
 		Gateway:       &fakeGateway{},
 		Devcontainer:  dc,
-		Auth:          auth.New(auth.Config{StateDir: stateDir, DockerExec: func(context.Context, []byte, string, ...string) (string, string, error) { return "", "", nil }}),
+		Auth:          nil,
 		DockerInspect: insp,
 	})
 
@@ -1362,7 +1355,7 @@ func TestAcquireEnsuresWorkspaceAndDataVolumesBeforeUp(t *testing.T) {
 		ProjectMgr:    project.NewManager(projectsRoot, stateDir),
 		Gateway:       &fakeGateway{},
 		Devcontainer:  dcFail,
-		Auth:          auth.New(auth.Config{StateDir: stateDir, DockerExec: func(context.Context, []byte, string, ...string) (string, string, error) { return "", "", nil }}),
+		Auth:          nil,
 		DockerInspect: inspFail,
 	})
 	if _, err := mgrFail.Acquire(ctx, contracts.AcquireRequest{
@@ -1391,7 +1384,7 @@ func TestExecCwdResolutionDefaultWrappingAndEscapeRejection(t *testing.T) {
 		Scheduler:    sched,
 		Gateway:      &fakeGateway{},
 		Devcontainer: dc,
-		Auth:         auth.New(auth.Config{StateDir: stateDir, DockerExec: func(context.Context, []byte, string, ...string) (string, string, error) { return "", "", nil }}),
+		Auth:         nil,
 	})
 
 	// Single-repo slot (project "demo").
@@ -1660,7 +1653,7 @@ func TestParkStopsDevcontainerAndGatewayAndResumeStartsGatewayFirst(t *testing.T
 		ProjectMgr:    project.NewManager(filepath.Dir(projRoot), stateDir),
 		Gateway:       gw,
 		Devcontainer:  dc,
-		Auth:          auth.New(auth.Config{StateDir: stateDir, DockerExec: func(context.Context, []byte, string, ...string) (string, string, error) { return "", "", nil }}),
+		Auth:          nil,
 		DockerInspect: insp,
 	})
 
@@ -1722,7 +1715,7 @@ func TestComposeSidecarsStopOnParkAndRestartOnResume(t *testing.T) {
 		ProjectMgr:    project.NewManager(filepath.Dir(projRoot), stateDir),
 		Gateway:       gw,
 		Devcontainer:  dc,
-		Auth:          auth.New(auth.Config{StateDir: stateDir, DockerExec: func(context.Context, []byte, string, ...string) (string, string, error) { return "", "", nil }}),
+		Auth:          nil,
 		DockerInspect: insp,
 	})
 
@@ -1791,7 +1784,7 @@ func TestResumeRecreatesVanishedContainer(t *testing.T) {
 		ProjectMgr:    project.NewManager(filepath.Dir(projRoot), stateDir),
 		Gateway:       gw,
 		Devcontainer:  dc,
-		Auth:          auth.New(auth.Config{StateDir: stateDir, DockerExec: func(context.Context, []byte, string, ...string) (string, string, error) { return "", "", nil }}),
+		Auth:          nil,
 		DockerInspect: insp,
 	})
 
@@ -1863,7 +1856,7 @@ func TestResumeAndAcquireRecreateRemovesStaleSlotContainersBeforeUp(t *testing.T
 		ProjectMgr:    project.NewManager(filepath.Dir(projRoot), stateDir),
 		Gateway:       gw,
 		Devcontainer:  dc,
-		Auth:          auth.New(auth.Config{StateDir: stateDir, DockerExec: func(context.Context, []byte, string, ...string) (string, string, error) { return "", "", nil }}),
+		Auth:          nil,
 		GitOps:        gitSpy,
 		DockerInspect: insp,
 	})
@@ -1992,7 +1985,7 @@ func TestStatusRefreshesLiveRepoState(t *testing.T) {
 		Gateway:      &fakeGateway{},
 		Devcontainer: &fakeDevcontainer{},
 		GitOps:       gops,
-		Auth:         auth.New(auth.Config{StateDir: stateDir, DockerExec: func(context.Context, []byte, string, ...string) (string, string, error) { return "", "", nil }}),
+		Auth:         nil,
 	})
 
 	if _, err := mgr.Acquire(ctx, contracts.AcquireRequest{
@@ -2066,7 +2059,7 @@ func TestReconcileStartupIsolatesInstances(t *testing.T) {
 		ProjectMgr:    project.NewManager(filepath.Dir(projRoot), stateDir),
 		Gateway:       &fakeGateway{},
 		Devcontainer:  &fakeDevcontainer{},
-		Auth:          auth.New(auth.Config{StateDir: stateDir, DockerExec: func(context.Context, []byte, string, ...string) (string, string, error) { return "", "", nil }}),
+		Auth:          nil,
 		DockerInspect: insp,
 	})
 	if _, err := mgr2.Acquire(ctx, contracts.AcquireRequest{
@@ -2122,28 +2115,40 @@ type spyAuth struct {
 	provisionedUsers []string
 }
 
-func (a *spyAuth) ValidateIdentity(context.Context, string) (string, string, contracts.AuthMode, error) {
-	return "Agent", "agent@example.com", contracts.AuthModeToken, nil
-}
-func (a *spyAuth) ResolveAuthConfig(context.Context, string, string) (*contracts.ProjectAuthConfig, error) {
-	return &contracts.ProjectAuthConfig{GitUserName: "Agent", GitUserEmail: "agent@example.com", AuthMode: contracts.AuthModeToken}, nil
-}
 func (a *spyAuth) UnlockRAM(context.Context, contracts.SecretKind, string, string) error { return nil }
+func (a *spyAuth) LockRAM(context.Context, string) error                                 { return nil }
 func (a *spyAuth) IsRAMUnlocked(contracts.SecretKind, string) bool                       { return true }
-func (a *spyAuth) MintGitToken(context.Context, string, string) (string, error) {
+func (a *spyAuth) ValidateProfile(p *contracts.ProjectProfile) error {
+	return contracts.ValidateProjectProfile(p)
+}
+func (a *spyAuth) VerifyProfile(_ context.Context, p *contracts.ProjectProfile, _ *contracts.EphemeralCredentials, _ []string, _ bool) (*contracts.VerifiedIdentity, error) {
+	return &contracts.VerifiedIdentity{Login: "agent", DatabaseID: 1, GitName: p.GitUserName, GitEmail: p.GitUserEmail}, nil
+}
+func (a *spyAuth) InitProfile(context.Context, contracts.ProfileInitRequest) (*contracts.ProfileInitResponse, error) {
+	return &contracts.ProfileInitResponse{}, nil
+}
+func (a *spyAuth) BindSlotCredentials(context.Context, string, string, *contracts.ProjectProfile, *contracts.EphemeralCredentials) error {
+	return nil
+}
+func (a *spyAuth) ClearSlotCredentials(string) {}
+func (a *spyAuth) ClearAllSlotCredentials()    {}
+func (a *spyAuth) MintSlotGitToken(context.Context, string, string, *contracts.ProjectProfile) (string, time.Time, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.mintCalls++
-	return a.mintToken, nil
+	return a.mintToken, time.Now().Add(time.Hour), nil
 }
-func (a *spyAuth) ProvisionSigningKey(_ context.Context, _, _, _ string, remoteUser string) (string, error) {
+func (a *spyAuth) MintTokenForProfile(context.Context, *contracts.ProjectProfile, *contracts.EphemeralCredentials, string) (string, time.Time, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.mintCalls++
+	return a.mintToken, time.Now().Add(time.Hour), nil
+}
+func (a *spyAuth) ProvisionSlotSigningKey(_ context.Context, _, _ string, remoteUser string) (string, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.provisionedUsers = append(a.provisionedUsers, remoteUser)
 	return "ssh-ed25519 AAAA", nil
-}
-func (a *spyAuth) DoctorLive(context.Context, string, string) (*contracts.DoctorCheck, error) {
-	return &contracts.DoctorCheck{Status: "ok"}, nil
 }
 
 type remoteUserDevcontainer struct {
@@ -2232,16 +2237,18 @@ func TestAcquireRemoteUserFallbackTokenMintAndGatewayGitPolicy(t *testing.T) {
 		GitOps:       goSpy,
 	})
 
+	_, tokProf := v3DemoProfiles()
 	resp, err := mgr.Acquire(ctx, contracts.AcquireRequest{
 		Project: projRoot,
 		Holder:  "agent-a",
 		SlotID:  "slot-ru-1",
+		Profile: tokProf,
 	})
 	if err != nil {
 		t.Fatalf("Acquire failed: %v", err)
 	}
 
-	// 1. Effective remoteUser detected via `id -un` propagated to SetupSlotRepos, ProvisionSigningKey, and LeaseRecord.
+	// 1. Effective remoteUser detected via `id -un` propagated to SetupSlotRepos, ProvisionSlotSigningKey, and LeaseRecord.
 	goSpy.mu.Lock()
 	if goSpy.setupRemoteUser != "devuser" {
 		t.Fatalf("SetupSlotRepos remoteUser = %q, want devuser", goSpy.setupRemoteUser)
@@ -2253,7 +2260,7 @@ func TestAcquireRemoteUserFallbackTokenMintAndGatewayGitPolicy(t *testing.T) {
 
 	au.mu.Lock()
 	if len(au.provisionedUsers) != 1 || au.provisionedUsers[0] != "devuser" {
-		t.Fatalf("ProvisionSigningKey remoteUsers = %v, want [devuser]", au.provisionedUsers)
+		t.Fatalf("ProvisionSlotSigningKey remoteUsers = %v, want [devuser]", au.provisionedUsers)
 	}
 	au.mu.Unlock()
 
@@ -2355,7 +2362,7 @@ func TestM3AConflictConfigSourceMissingAndSecurityPreflight(t *testing.T) {
 		files map[string]string
 		code  contracts.ErrorCode
 	}{
-		{"agent.env", map[string]string{"devcontainer.json": `{"image":"alpine:3.20"}`, "agent-devcontainer/agent.env": "GH_TOKEN=x"}, contracts.ErrConfigValidation},
+		{"profile.json", map[string]string{"devcontainer.json": `{"image":"alpine:3.20"}`, "agent-devcontainer/profile.json": `{"version":1}`}, contracts.ErrConfigValidation},
 		{"dot.env", map[string]string{"devcontainer.json": `{"image":"alpine:3.20"}`, ".env": "A=1"}, contracts.ErrConfigValidation},
 		{"foo.env", map[string]string{"devcontainer.json": `{"image":"alpine:3.20"}`, "foo.env": "A=1"}, contracts.ErrConfigValidation},
 		{"pem", map[string]string{"devcontainer.json": `{"image":"alpine:3.20"}`, "cert.pem": "x"}, contracts.ErrConfigValidation},
@@ -2439,7 +2446,7 @@ func TestM3AConfigSourceSelectionDiffersFromRemoteAndWarmSlotReuse(t *testing.T)
 	projectsRoot := t.TempDir()
 	projRoot := setupTestProject(t, projectsRoot, stateDir)
 
-	// Normalize remote .devcontainer/ so we know exact files (including legacy agent.env which must be ignored in remoteSHA).
+	// Normalize remote .devcontainer/ so we know exact files (including local profile.json which must be ignored in remoteSHA).
 	dcDir := filepath.Join(projRoot, ".devcontainer")
 	_ = os.RemoveAll(dcDir)
 	if err := os.MkdirAll(filepath.Join(dcDir, "agent-devcontainer"), 0o755); err != nil {
@@ -2453,7 +2460,7 @@ func TestM3AConfigSourceSelectionDiffersFromRemoteAndWarmSlotReuse(t *testing.T)
 	if err := os.WriteFile(filepath.Join(dcDir, "Dockerfile"), []byte(remoteDockerfile), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dcDir, "agent-devcontainer", "agent.env"), []byte("GIT_USER_NAME=Dev\nGIT_USER_EMAIL=dev@example.com\nFORGE_AUTH=token\nFORGE_SECRET_SOURCE=file\nGH_TOKEN=ghp_SecretProjectTok123\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dcDir, "agent-devcontainer", "profile.json"), []byte(`{"version":1,"auth":"app","app_id":"123","git_user_name":"b[bot]","git_user_email":"1+b[bot]@users.noreply.github.com","secret_source":"ram","secret_key":"k"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -2463,10 +2470,10 @@ func TestM3AConfigSourceSelectionDiffersFromRemoteAndWarmSlotReuse(t *testing.T)
 		ProjectMgr:   project.NewManager(projectsRoot, stateDir),
 		Gateway:      &fakeGateway{},
 		Devcontainer: dc,
-		Auth:         auth.New(auth.Config{StateDir: stateDir, DockerExec: func(context.Context, []byte, string, ...string) (string, string, error) { return "", "", nil }}),
+		Auth:         nil,
 	})
 
-	// 1. Auto with identical local files -> differs_from_remote == false (legacy agent.env ignored).
+	// 1. Auto with identical local files -> differs_from_remote == false (profile.json ignored).
 	acqSame, err := mgr.Acquire(ctx, contracts.AcquireRequest{
 		Project: projRoot,
 		Holder:  "h1",
@@ -2603,7 +2610,7 @@ func TestM3ASnapshotBuildSymlinkStripCleanupAndUnbornHEAD(t *testing.T) {
 		ProjectMgr:   project.NewManager(projectsRoot, stateDir),
 		Gateway:      &fakeGateway{},
 		Devcontainer: dc,
-		Auth:         auth.New(auth.Config{StateDir: stateDir, DockerExec: func(context.Context, []byte, string, ...string) (string, string, error) { return "", "", nil }}),
+		Auth:         nil,
 	})
 
 	acq, err := mgr.Acquire(ctx, contracts.AcquireRequest{
@@ -2638,7 +2645,7 @@ func TestM3ASnapshotBuildSymlinkStripCleanupAndUnbornHEAD(t *testing.T) {
 		ProjectMgr:   project.NewManager(projectsRoot, stateDir),
 		Gateway:      &fakeGateway{},
 		Devcontainer: upFailDC,
-		Auth:         auth.New(auth.Config{StateDir: stateDir, DockerExec: func(context.Context, []byte, string, ...string) (string, string, error) { return "", "", nil }}),
+		Auth:         nil,
 	})
 	cctx, cancel := context.WithCancel(ctx)
 	upFailDC.upStartedCh = make(chan struct{}, 1)
@@ -2668,9 +2675,6 @@ func TestM3ASnapshotBuildSymlinkStripCleanupAndUnbornHEAD(t *testing.T) {
 		t.Fatal(err)
 	}
 	runLeaseGit(t, unbornDir, "init", "-b", "main")
-	if err := os.WriteFile(filepath.Join(unbornDir, ".devcontainer", "agent-devcontainer", "agent.env"), []byte("GIT_USER_NAME=Dev\nGIT_USER_EMAIL=dev@example.com\nFORGE_AUTH=token\nFORGE_SECRET_SOURCE=file\nGH_TOKEN=ghp_SecretProjectTok123\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
 	unbornAcq, err := mgr.Acquire(ctx, contracts.AcquireRequest{
 		Project: unbornDir,
 		Holder:  "unborn-holder",
@@ -2752,29 +2756,22 @@ func TestM3AEnsureRepoRAMPreflightGitIdentityAndAuthLockedMapping(t *testing.T) 
 	runLeaseGit(t, projRoot, "init", "-b", "main")
 	runLeaseGit(t, projRoot, "remote", "add", "origin", "https://github.com/acme/profile-app.git")
 
-	// Profile-only identity (no agent.env) with RAM forge + RAM signing keys.
-	profilesJSON := `{
-  "version": 1,
-  "profiles": [
-    {
-      "pattern": "github.com/acme/*",
-      "git_user_name": "Profile Agent",
-      "git_user_email": "profile@example.com",
-      "forge_auth": "token",
-      "forge_secret_source": "ram",
-      "forge_secret_key": "acme-forge",
-      "git_signing_source": "ram",
-      "git_signing_key": "acme-sign"
-    }
-  ]
-}`
-	if err := os.WriteFile(filepath.Join(stateDir, "profiles.json"), []byte(profilesJSON), 0o600); err != nil {
-		t.Fatal(err)
+	fakeGH := newV3FakeGitHub(t)
+	ramProf := &contracts.ProjectProfile{
+		Version:       contracts.ProfileJSONVersion,
+		Auth:          contracts.AuthModeToken,
+		GitUserName:   "Alice Dev",
+		GitUserEmail:  "8002+alice-dev@users.noreply.github.com",
+		SecretSource:  contracts.SecretSourceRAM,
+		SecretKey:     "acme-forge",
+		SigningSource: contracts.SigningSourceRAM,
+		SigningKey:    "acme-sign",
 	}
-
 	authMgr := auth.New(auth.Config{
-		StateDir:   stateDir,
-		DockerExec: func(context.Context, []byte, string, ...string) (string, string, error) { return "", "", nil },
+		StateDir:         stateDir,
+		HTTPClient:       fakeGH.Client(),
+		GitHubAPIBaseURL: "https://api.github.test",
+		DockerExec:       func(context.Context, []byte, string, ...string) (string, string, error) { return "", "", nil },
 	})
 	cloner := &clonerStub{
 		id: &contracts.ProjectIdentity{
@@ -2809,23 +2806,8 @@ func TestM3AEnsureRepoRAMPreflightGitIdentityAndAuthLockedMapping(t *testing.T) 
 		GitOps:       gops,
 	})
 
-	// 1. EnsureRepo ErrAuthLocked mapped to ERR_RAM_LOCKED.
-	cloner.ensureErr = contracts.NewError(contracts.ErrAuthLocked, `RAM forge secret "acme-forge" is locked`).WithLocation("", 0, "acme-forge")
-	_, err := mgr.Acquire(ctx, contracts.AcquireRequest{
-		Project:           "acme/profile-app",
-		ProjectRemoteHint: "https://github.com/acme/profile-app.git",
-		Holder:            "h1",
-	})
-	if !contracts.IsCode(err, contracts.ErrRAMLocked) {
-		t.Fatalf("expected ERR_RAM_LOCKED from EnsureRepo, got %v", err)
-	}
-	if cloner.gotRef != "acme/profile-app" || cloner.gotHint != "https://github.com/acme/profile-app.git" {
-		t.Fatalf("EnsureRepo got (%q, %q)", cloner.gotRef, cloner.gotHint)
-	}
-	cloner.ensureErr = nil
-
-	// 2. Forge RAM key locked -> preflight fails BEFORE gateway/Up.
-	_, err = mgr.Acquire(ctx, contracts.AcquireRequest{Project: "acme/profile-app", Holder: "h1"})
+	// 1. Forge RAM key locked -> preflight fails BEFORE EnsureRepo/gateway/Up.
+	_, err := mgr.Acquire(ctx, contracts.AcquireRequest{Project: "acme/profile-app", Holder: "h1", Profile: ramProf})
 	if !contracts.IsCode(err, contracts.ErrRAMLocked) {
 		t.Fatalf("expected ERR_RAM_LOCKED when forge RAM key locked, got %v", err)
 	}
@@ -2837,11 +2819,11 @@ func TestM3AEnsureRepoRAMPreflightGitIdentityAndAuthLockedMapping(t *testing.T) 
 		t.Fatalf("expected zero gateway/Up calls on locked forge preflight")
 	}
 
-	// 3. Unlock forge, keep signing locked -> preflight fails with signing ERR_RAM_LOCKED BEFORE gateway/Up.
-	if err := authMgr.UnlockRAM(ctx, contracts.SecretKindForge, "acme-forge", "ghp_UnlockedToken123456"); err != nil {
+	// 2. Unlock forge, keep signing locked -> preflight fails with signing ERR_RAM_LOCKED BEFORE gateway/Up.
+	if err := authMgr.UnlockRAM(ctx, contracts.SecretKindForge, "acme-forge", fakeGH.pat); err != nil {
 		t.Fatal(err)
 	}
-	_, err = mgr.Acquire(ctx, contracts.AcquireRequest{Project: "acme/profile-app", Holder: "h1"})
+	_, err = mgr.Acquire(ctx, contracts.AcquireRequest{Project: "acme/profile-app", Holder: "h1", Profile: ramProf})
 	if !contracts.IsCode(err, contracts.ErrRAMLocked) {
 		t.Fatalf("expected ERR_RAM_LOCKED when signing RAM key locked, got %v", err)
 	}
@@ -2853,15 +2835,31 @@ func TestM3AEnsureRepoRAMPreflightGitIdentityAndAuthLockedMapping(t *testing.T) 
 		t.Fatalf("expected zero gateway/Up calls on locked signing preflight")
 	}
 
-	// 4. Unlock signing key -> Acquire succeeds, propagates GitIdentity to SetupSlotRepos, and mintSlotGitToken works.
-	edPriv := generateTestEd25519PEM(t)
-	if err := authMgr.UnlockRAM(ctx, contracts.SecretKindSigning, "acme-sign", edPriv); err != nil {
+	// 3. EnsureRepo ErrAuthLocked mapped to ERR_RAM_LOCKED.
+	if err := authMgr.UnlockRAM(ctx, contracts.SecretKindSigning, "acme-sign", v3EdPrivPEM); err != nil {
 		t.Fatal(err)
 	}
+	cloner.ensureErr = contracts.NewError(contracts.ErrAuthLocked, `RAM forge secret "acme-forge" is locked`).WithLocation("", 0, "acme-forge")
+	_, err = mgr.Acquire(ctx, contracts.AcquireRequest{
+		Project:           "acme/profile-app",
+		ProjectRemoteHint: "https://github.com/acme/profile-app.git",
+		Holder:            "h1",
+		Profile:           ramProf,
+	})
+	if !contracts.IsCode(err, contracts.ErrRAMLocked) {
+		t.Fatalf("expected ERR_RAM_LOCKED from EnsureRepo, got %v", err)
+	}
+	if cloner.gotRef != "acme/profile-app" || cloner.gotHint != "https://github.com/acme/profile-app.git" {
+		t.Fatalf("EnsureRepo got (%q, %q)", cloner.gotRef, cloner.gotHint)
+	}
+	cloner.ensureErr = nil
+
+	// 4. Unlocked keys -> Acquire succeeds, propagates GitIdentity to SetupSlotRepos, and mintSlotGitToken works.
 	acq, err := mgr.Acquire(ctx, contracts.AcquireRequest{
 		Project: "acme/profile-app",
 		Holder:  "h1",
 		SlotID:  "slot-profile-ok",
+		Profile: ramProf,
 	})
 	if err != nil {
 		t.Fatalf("profile Acquire failed: %v", err)
@@ -2869,8 +2867,8 @@ func TestM3AEnsureRepoRAMPreflightGitIdentityAndAuthLockedMapping(t *testing.T) 
 	gops.mu.Lock()
 	gotName, gotEmail := gops.setupGitName, gops.setupGitEmail
 	gops.mu.Unlock()
-	if gotName != "Profile Agent" || gotEmail != "profile@example.com" {
-		t.Fatalf("expected GitIdentityFromContext=(Profile Agent, profile@example.com), got (%q, %q)", gotName, gotEmail)
+	if gotName != "Alice Dev" || gotEmail != "8002+alice-dev@users.noreply.github.com" {
+		t.Fatalf("expected GitIdentityFromContext=(Alice Dev, 8002+alice-dev@users.noreply.github.com), got (%q, %q)", gotName, gotEmail)
 	}
 
 	gw.mu.Lock()
@@ -2880,7 +2878,7 @@ func TestM3AEnsureRepoRAMPreflightGitIdentityAndAuthLockedMapping(t *testing.T) 
 		t.Fatal("expected GitTokenProvider wired on gateway")
 	}
 	tok, err := tokProvider(ctx, acq.SlotID)
-	if err != nil || tok != "ghp_UnlockedToken123456" {
+	if err != nil || tok != fakeGH.pat {
 		t.Fatalf("mintSlotGitToken returned (%q, %v)", tok, err)
 	}
 
@@ -2899,6 +2897,7 @@ func TestM3AEnsureRepoRAMPreflightGitIdentityAndAuthLockedMapping(t *testing.T) 
 		Project: "acme/profile-app",
 		Holder:  "h1",
 		SlotID:  "slot-lock",
+		Profile: ramProf,
 	})
 	if err != nil {
 		t.Fatalf("lockMgr Acquire failed: %v", err)
@@ -2916,8 +2915,8 @@ func TestM3AEnsureRepoRAMPreflightGitIdentityAndAuthLockedMapping(t *testing.T) 
 	}
 	lockedAuth.mintErr = nil
 	lockedAuth.signErr = contracts.NewError(contracts.ErrAuthLocked, `RAM signing key "k-sign" is locked`).WithLocation("", 0, "k-sign")
-	if _, err := lockMgr.Resume(ctx, contracts.ResumeRequest{Target: slotAcq.SlotID, Holder: "h1"}); !contracts.IsCode(err, contracts.ErrRAMLocked) {
-		t.Fatalf("expected ERR_RAM_LOCKED from recreateSlotDevcontainer via Resume, got %v", err)
+	if _, err := lockMgr.Resume(ctx, contracts.ResumeRequest{Target: slotAcq.SlotID, Holder: "h1", Profile: ramProf}); !contracts.IsCode(err, contracts.ErrRAMLocked) {
+		t.Fatalf("expected ERR_RAM_LOCKED from ProvisionSlotSigningKey via Resume, got %v", err)
 	}
 }
 
@@ -2927,33 +2926,18 @@ type lockInjectingAuth struct {
 	signErr error
 }
 
-func (l *lockInjectingAuth) MintGitToken(ctx context.Context, root string, key string) (string, error) {
+func (l *lockInjectingAuth) MintSlotGitToken(ctx context.Context, slotID, repo string, p *contracts.ProjectProfile) (string, time.Time, error) {
 	if l.mintErr != nil {
-		return "", l.mintErr
+		return "", time.Time{}, l.mintErr
 	}
-	return l.spyAuth.MintGitToken(ctx, root, key)
+	return l.spyAuth.MintSlotGitToken(ctx, slotID, repo, p)
 }
 
-func (l *lockInjectingAuth) ProvisionSigningKey(ctx context.Context, root, key, cid, user string) (string, error) {
+func (l *lockInjectingAuth) ProvisionSlotSigningKey(ctx context.Context, slotID, cid, user string) (string, error) {
 	if l.signErr != nil {
 		return "", l.signErr
 	}
-	return l.spyAuth.ProvisionSigningKey(ctx, root, key, cid, user)
-}
-
-func generateTestEd25519PEM(t *testing.T) string {
-	t.Helper()
-	dir := t.TempDir()
-	keyPath := filepath.Join(dir, "id_ed25519")
-	cmd := exec.Command("ssh-keygen", "-t", "ed25519", "-N", "", "-f", keyPath)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("ssh-keygen failed: %v\n%s", err, string(out))
-	}
-	raw, err := os.ReadFile(keyPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return string(raw)
+	return l.spyAuth.ProvisionSlotSigningKey(ctx, slotID, cid, user)
 }
 
 func TestM3AInlineJSONWithProjectGates(t *testing.T) {
@@ -2989,12 +2973,14 @@ func TestM3AInlineJSONWithProjectGates(t *testing.T) {
 		DockerInspect: insp,
 	})
 
+	_, tokProf := v3DemoProfiles()
 	acq, err := mgr.Acquire(ctx, contracts.AcquireRequest{
 		Project:    projRoot,
 		Holder:     "h1",
 		SlotID:     "slot-inl-proj",
 		InlineJSON: `{"image":"alpine:3.20"}`,
 		Ephemeral:  false,
+		Profile:    tokProf,
 	})
 	if err != nil {
 		t.Fatalf("Acquire inline+project failed: %v", err)
@@ -3012,7 +2998,7 @@ func TestM3AInlineJSONWithProjectGates(t *testing.T) {
 	provCount := len(au.provisionedUsers)
 	au.mu.Unlock()
 	if provCount != 1 {
-		t.Fatalf("expected ProvisionSigningKey called once on Acquire, got %d", provCount)
+		t.Fatalf("expected ProvisionSlotSigningKey called once on Acquire, got %d", provCount)
 	}
 
 	// Default Exec cwd wraps with /workspaces/demo because RepoRoot != "".
@@ -3027,15 +3013,15 @@ func TestM3AInlineJSONWithProjectGates(t *testing.T) {
 		t.Fatalf("expected default Exec cwd to target /workspaces/demo, got %v", dc.lastExecCmd)
 	}
 
-	// recreateSlotDevcontainer (via Resume on vanished container) also provisions signing key.
-	if _, err := mgr.Resume(ctx, contracts.ResumeRequest{Target: acq.SlotID, Holder: "h1"}); err != nil {
+	// Resume on vanished container recreates devcontainer and re-provisions signing key.
+	if _, err := mgr.Resume(ctx, contracts.ResumeRequest{Target: acq.SlotID, Holder: "h1", Profile: tokProf}); err != nil {
 		t.Fatalf("Resume failed: %v", err)
 	}
 	au.mu.Lock()
 	provAfter := len(au.provisionedUsers)
 	au.mu.Unlock()
 	if provAfter != 2 {
-		t.Fatalf("expected ProvisionSigningKey called again in recreateSlotDevcontainer, got %d", provAfter)
+		t.Fatalf("expected ProvisionSlotSigningKey called again on Resume, got %d", provAfter)
 	}
 }
 
@@ -3060,7 +3046,7 @@ func TestAcquireRejectsDockerComposeFileEscapeWithAndWithoutRepoRoot(t *testing.
 		ProjectMgr:   project.NewManager(projectsRoot, stateDir),
 		Gateway:      gw,
 		Devcontainer: dc,
-		Auth:         auth.New(auth.Config{StateDir: stateDir, DockerExec: func(context.Context, []byte, string, ...string) (string, string, error) { return "", "", nil }}),
+		Auth:         nil,
 	})
 
 	escapeCases := []struct {
@@ -3172,44 +3158,47 @@ func TestAcquireAgentEnvOverridesLockedProfileForgeSecretKey(t *testing.T) {
 	overrideRoot := initExistingRepo("override-app", "https://github.com/acme/override-app.git")
 	lockedRoot := initExistingRepo("locked-app", "https://github.com/acme/locked-app.git")
 
-	// profiles.json specifies a locked forge_secret_key for github.com/acme/*.
-	profilesJSON := `{
-  "version": 1,
-  "profiles": [
-    {
-      "pattern": "github.com/acme/*",
-      "git_user_name": "Org Agent",
-      "git_user_email": "org-agent@example.com",
-      "forge_auth": "token",
-      "forge_secret_source": "ram",
-      "forge_secret_key": "locked-org-key",
-      "git_signing_source": "auto"
-    }
-  ]
-}`
-	if err := os.WriteFile(filepath.Join(stateDir, "profiles.json"), []byte(profilesJSON), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	// override-app overrides FORGE_SECRET_KEY in agent.env with an unlocked RAM key.
-	agentEnvPath := filepath.Join(overrideRoot, ".devcontainer", "agent-devcontainer", "agent.env")
-	if err := os.WriteFile(agentEnvPath, []byte("FORGE_SECRET_KEY=unlocked-repo-key\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	_ = os.Chmod(agentEnvPath, 0o600)
-
+	fakeGH := newV3FakeGitHub(t)
 	authMgr := auth.New(auth.Config{
-		StateDir:   stateDir,
-		DockerExec: func(context.Context, []byte, string, ...string) (string, string, error) { return "", "", nil },
+		StateDir:         stateDir,
+		HTTPClient:       fakeGH.Client(),
+		GitHubAPIBaseURL: "https://api.github.test",
+		DockerExec:       func(context.Context, []byte, string, ...string) (string, string, error) { return "", "", nil },
 	})
-	const unlockedToken = "ghp_RepoOverrideUnlocked12345"
-	if err := authMgr.UnlockRAM(ctx, contracts.SecretKindForge, "unlocked-repo-key", unlockedToken); err != nil {
+	if err := authMgr.UnlockRAM(ctx, contracts.SecretKindForge, "unlocked-repo-key", fakeGH.pat); err != nil {
 		t.Fatal(err)
+	}
+	if err := authMgr.UnlockRAM(ctx, contracts.SecretKindSigning, "acme-sign", v3EdPrivPEM); err != nil {
+		t.Fatal(err)
+	}
+	makeProf := func(secretKey string) *contracts.ProjectProfile {
+		return &contracts.ProjectProfile{
+			Version:       contracts.ProfileJSONVersion,
+			Auth:          contracts.AuthModeToken,
+			GitUserName:   "Alice Dev",
+			GitUserEmail:  "8002+alice-dev@users.noreply.github.com",
+			SecretSource:  contracts.SecretSourceRAM,
+			SecretKey:     secretKey,
+			SigningSource: contracts.SigningSourceRAM,
+			SigningKey:    "acme-sign",
+		}
 	}
 
 	projMgr := project.NewManager(projectsRoot, stateDir)
-	projMgr.SetTokenResolver(authMgr.ResolveForgeTokenForRemote)
-	projMgr.SetRepoTokenResolver(authMgr.ResolveForgeTokenForRepo)
+	projMgr.SetTokenResolver(func(rCtx context.Context, remoteOrSlug string) (string, string, bool, error) {
+		prof, creds := contracts.ProfileAuthFromContext(rCtx)
+		if prof == nil {
+			return "", "", false, nil
+		}
+		tok, _, err := authMgr.MintTokenForProfile(rCtx, prof, creds, remoteOrSlug)
+		if err != nil {
+			if ee, ok := contracts.AsEngineError(err); ok && ee.Code == contracts.ErrRAMLocked {
+				return "", ee.Key, true, nil
+			}
+			return "", "", false, err
+		}
+		return tok, "", false, nil
+	})
 
 	gw := &spyGatewayGitController{}
 	dc := &fakeDevcontainer{}
@@ -3235,14 +3224,15 @@ func TestAcquireAgentEnvOverridesLockedProfileForgeSecretKey(t *testing.T) {
 		GitOps:       gops,
 	})
 
-	// 1. Acquire on override-app succeeds using the unlocked per-repo FORGE_SECRET_KEY.
+	// 1. Acquire on override-app succeeds using the unlocked per-repo secret_key.
 	acq, err := mgr.Acquire(ctx, contracts.AcquireRequest{
 		Project: overrideRoot,
 		Holder:  "override-holder",
 		SlotID:  "slot-override-ok",
+		Profile: makeProf("unlocked-repo-key"),
 	})
 	if err != nil {
-		t.Fatalf("Acquire with agent.env FORGE_SECRET_KEY override failed: %v", err)
+		t.Fatalf("Acquire with unlocked profile secret_key failed: %v", err)
 	}
 
 	gw.mu.Lock()
@@ -3252,15 +3242,16 @@ func TestAcquireAgentEnvOverridesLockedProfileForgeSecretKey(t *testing.T) {
 		t.Fatal("expected GitTokenProvider wired on gateway")
 	}
 	gotTok, err := tokProvider(ctx, acq.SlotID)
-	if err != nil || gotTok != unlockedToken {
-		t.Fatalf("mintSlotGitToken returned (%q, %v), want %q", gotTok, err, unlockedToken)
+	if err != nil || gotTok != fakeGH.pat {
+		t.Fatalf("mintSlotGitToken returned (%q, %v), want %q", gotTok, err, fakeGH.pat)
 	}
 
-	// 2. Acquire on locked-app (no agent.env override) still fails fast with ERR_RAM_LOCKED on locked-org-key.
+	// 2. Acquire on locked-app fails fast with ERR_RAM_LOCKED on locked-org-key.
 	_, err = mgr.Acquire(ctx, contracts.AcquireRequest{
 		Project: lockedRoot,
 		Holder:  "locked-holder",
 		SlotID:  "slot-locked-fail",
+		Profile: makeProf("locked-org-key"),
 	})
 	if !contracts.IsCode(err, contracts.ErrRAMLocked) {
 		t.Fatalf("expected ERR_RAM_LOCKED for locked-app without override, got %v", err)
@@ -3717,6 +3708,9 @@ func TestAuthV3_FailFastPrecedenceBeforeEnsureRepo(t *testing.T) {
 		t.Fatalf("expected ERR_PAUSED before EnsureRepo, got err=%v ref=%q", err, cloner.gotRef)
 	}
 	_ = mgr.SetPaused(ctx, false)
+	if _, err := mgr.Acquire(ctx, contracts.AcquireRequest{Project: "acme/demo-app", Holder: "h1"}); !contracts.IsCode(err, contracts.ErrIdentityMissing) || cloner.gotRef != "" {
+		t.Fatalf("expected ERR_IDENTITY_MISSING on nil Profile before EnsureRepo, got err=%v ref=%q", err, cloner.gotRef)
+	}
 
 	badProf := ramApp
 	badProf.Version = 99

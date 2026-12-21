@@ -100,7 +100,6 @@ type SigningSource string
 const (
 	SigningSourceRAM  SigningSource = "ram"
 	SigningSourceFile SigningSource = "file"
-	SigningSourceAuto SigningSource = "auto"
 )
 
 // SecretKind identifies the category of a RAM-stored secret.
@@ -110,40 +109,6 @@ const (
 	SecretKindForge   SecretKind = "forge"
 	SecretKindSigning SecretKind = "signing"
 )
-
-// ProjectAuthConfig describes resolved per-project Git identity, forge auth, and commit signing settings.
-type ProjectAuthConfig struct {
-	GitUserName   string        `json:"git_user_name"`
-	GitUserEmail  string        `json:"git_user_email"`
-	AuthMode      AuthMode      `json:"auth_mode"`
-	SecretSource  SecretSource  `json:"secret_source"`
-	SecretKey     string        `json:"secret_key,omitempty"`
-	SigningSource SigningSource `json:"signing_source"`
-	SigningKey    string        `json:"signing_key,omitempty"`
-}
-
-// IdentityProfile defines legacy pattern-matched Git identity, forge auth, and signing defaults.
-type IdentityProfile struct {
-	Pattern                string        `json:"pattern"`
-	GitUserName            string        `json:"git_user_name,omitempty"`
-	GitUserEmail           string        `json:"git_user_email,omitempty"`
-	ForgeAuth              AuthMode      `json:"forge_auth,omitempty"`
-	ForgeSecretSource      SecretSource  `json:"forge_secret_source,omitempty"`
-	ForgeSecretKey         string        `json:"forge_secret_key,omitempty"`
-	ForgeAppID             string        `json:"forge_app_id,omitempty"`
-	ForgeAppInstallationID string        `json:"forge_app_installation_id,omitempty"`
-	ForgeAppKeyFile        string        `json:"forge_app_key_file,omitempty"`
-	ForgeAppRepos          string        `json:"forge_app_repos,omitempty"`
-	GitSigningSource       SigningSource `json:"git_signing_source,omitempty"`
-	GitSigningKey          string        `json:"git_signing_key,omitempty"`
-	GitSigningKeyFile      string        `json:"git_signing_key_file,omitempty"`
-}
-
-// IdentityProfilesFile represents the legacy versioned identity profile store.
-type IdentityProfilesFile struct {
-	Version  int               `json:"version"`
-	Profiles []IdentityProfile `json:"profiles"`
-}
 
 // ProfileJSONVersion is the schema version required in .devcontainer/agent-devcontainer/profile.json.
 const ProfileJSONVersion = 1

@@ -6,7 +6,11 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"net/http"
@@ -301,7 +305,7 @@ func TestDockerIntegration_FullLifecycleGatewayMCPAndCleanup(t *testing.T) {
 	}
 
 	// Start HTTP server on port 3000 inside the slot and test proxy allowlist/SSRF + zero leaked forge tokens via exec
-	startSrvScript := `node -e "const cp=require('child_process'); cp.spawn('node',['-e',\"require('http').createServer((q,s)=>s.end('slot-http-ok')).listen(3000,'0.0.0.0')\"],{detached:true,stdio:'ignore'}).unref(); console.log(JSON.stringify({hasGH:!!process.env.GH_TOKEN,hasGitHub:!!process.env.GITHUB_TOKEN,hasForge:!!process.env.FORGE_APP_ID,httpProxy:process.env.HTTP_PROXY||''}))"`
+	startSrvScript := `node -e "const cp=require('child_process'); cp.spawn('node',['-e',\"require('http').createServer((q,s)=>s.end('slot-http-ok')).listen(3000,'0.0.0.0')\"],{detached:true,stdio:'ignore'}).unref(); console.log(JSON.stringify({hasGH:!!process.env.GH_TOKEN,hasGitHub:!!process.env.GITHUB_TOKEN,hasAppKey:!!process.env.GITHUB_PRIVATE_KEY,httpProxy:process.env.HTTP_PROXY||''}))"`
 	txt, isErr = rwMCP.callTool(t, 4, "exec", map[string]any{
 		"slot_id": createdSlotID,
 		"command": []string{"sh", "-c", startSrvScript},
@@ -311,7 +315,7 @@ func TestDockerIntegration_FullLifecycleGatewayMCPAndCleanup(t *testing.T) {
 	}
 	var execRes contracts.ExecResponse
 	_ = json.Unmarshal([]byte(txt), &execRes)
-	if execRes.ExitCode != 0 || !strings.Contains(execRes.Stdout, `"hasGH":false`) || !strings.Contains(execRes.Stdout, `"hasGitHub":false`) || !strings.Contains(execRes.Stdout, `"hasForge":false`) {
+	if execRes.ExitCode != 0 || !strings.Contains(execRes.Stdout, `"hasGH":false`) || !strings.Contains(execRes.Stdout, `"hasGitHub":false`) || !strings.Contains(execRes.Stdout, `"hasAppKey":false`) {
 		t.Fatalf("unexpected slot_exec env check output: %+v", execRes)
 	}
 
@@ -544,7 +548,7 @@ func TestDockerIntegration_MainMountMismatchAndSingleRepoExecCwd(t *testing.T) {
 	}
 	projectsRoot := filepath.Join(baseDir, "host-projects")
 	stateDir := filepath.Join(baseDir, "host-state")
-	repoDir := filepath.Join(projectsRoot, "pin-vault")
+	repoDir := filepath.Join(projectsRoot, "demo-vault")
 	devcDir := filepath.Join(repoDir, ".devcontainer", "agent-devcontainer")
 	if err := os.MkdirAll(devcDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -557,23 +561,22 @@ func TestDockerIntegration_MainMountMismatchAndSingleRepoExecCwd(t *testing.T) {
 		{"-C", repoDir, "init", "-b", "main"},
 		{"-C", repoDir, "config", "user.name", "Tester"},
 		{"-C", repoDir, "config", "user.email", "tester@example.com"},
-		{"-C", repoDir, "remote", "add", "origin", "https://github.com/hanzhad/pin-vault.git"},
+		{"-C", repoDir, "remote", "add", "origin", "https://github.com/hanzhad/demo-vault.git"},
 	} {
 		if _, errOut, err := runCmd(t, "git", gitArgs...); err != nil {
 			t.Fatalf("git %v: %v (%s)", gitArgs, err, errOut)
 		}
 	}
-	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("# Pin Vault\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("# Demo Vault\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(devcDir, "devcontainer.json"), []byte(`{"name":"pin-vault","image":"devcontainer-orchestrator:local","remoteUser":"root"}`), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(devcDir, "devcontainer.json"), []byte(`{"name":"demo-vault","image":"devcontainer-orchestrator:local","remoteUser":"root"}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	agentEnvPath := filepath.Join(devcDir, "agent.env")
-	if err := os.WriteFile(agentEnvPath, []byte("GIT_USER_NAME=Tester\nGIT_USER_EMAIL=tester@example.com\nFORGE_AUTH=token\nFORGE_SECRET_SOURCE=file\nGH_TOKEN=tok_test\n"), 0o600); err != nil {
+	profJSON := `{"version":1,"auth":"app","app_id":"123456","git_user_name":"demo-bot[bot]","git_user_email":"42+demo-bot[bot]@users.noreply.github.com","secret_source":"ram","secret_key":"it-app-key"}`
+	if err := os.WriteFile(filepath.Join(devcDir, "profile.json"), []byte(profJSON), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	_ = os.Chmod(agentEnvPath, 0o600)
 	_, _, _ = runCmd(t, "git", "-C", repoDir, "add", "README.md", ".devcontainer/agent-devcontainer/devcontainer.json")
 	_, _, _ = runCmd(t, "git", "-C", repoDir, "commit", "-m", "init")
 
@@ -607,6 +610,7 @@ func TestDockerIntegration_MainMountMismatchAndSingleRepoExecCwd(t *testing.T) {
 		"-e", "STATE_DIR=/state",
 		"-e", "DEVCONTAINER_ORCHESTRATOR_IMAGE=devcontainer-orchestrator:local",
 		"-e", "DEVCONTAINER_ORCHESTRATOR_SOCKET=/run/devcontainer-orchestrator/orchestrator.sock",
+		"-e", "ADO_GITHUB_API_BASE=http://127.0.0.1:18080",
 		"devcontainer-orchestrator:local", "daemon",
 	); err != nil {
 		t.Fatalf("start devcontainer-orchestrator container: %v (%s)", err, errOut)
@@ -625,26 +629,39 @@ func TestDockerIntegration_MainMountMismatchAndSingleRepoExecCwd(t *testing.T) {
 		t.Fatalf("daemon did not become ready; logs:\n%s", logs)
 	}
 
-	rwMCP := startDockerExecMCP(t, engName, "--rw")
+	fakeGHNode := `require('http').createServer((req,res)=>{res.setHeader('Content-Type','application/json');if(req.url==='/app')res.end('{"id":123456,"slug":"demo-bot"}');else if(req.url.endsWith('/installation'))res.end('{"id":7}');else if(req.url.endsWith('/access_tokens')){res.statusCode=201;res.end('{"token":"ghs_liveit","expires_at":"2099-01-01T00:00:00Z"}');}else if(req.url.startsWith('/users/'))res.end('{"id":42,"login":"demo-bot[bot]"}');else{res.statusCode=404;res.end('{}');}}).listen(18080,'127.0.0.1')`
+	_, _, _ = runCmd(t, "docker", "exec", "-d", engName, "node", "-e", fakeGHNode)
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rsaPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(rsaKey)})
+	unlockCmd := exec.Command("docker", "exec", "-i", engName, "devcontainer-orchestrator", "auth-unlock", "--key", "it-app-key", "--json")
+	unlockCmd.Stdin = bytes.NewReader(rsaPEM)
+	if uOut, uErr := unlockCmd.CombinedOutput(); uErr != nil {
+		t.Fatalf("auth-unlock it-app-key failed: %v (%s)", uErr, string(uOut))
+	}
+
+	rwMCP := startDockerExecMCP(t, engName, "--rw", "--workspace-root", "/projects")
 	_ = rwMCP.rpc(t, 1, "initialize", map[string]any{})
 
 	// 1. @main read with owner/repo slug across mismatched host/container bind mount.
 	txt, isErr := rwMCP.callTool(t, 2, "read", map[string]any{
 		"slot_id": "@main",
-		"project": "hanzhad/pin-vault",
+		"project": "hanzhad/demo-vault",
 		"path":    "README.md",
 	})
 	if isErr {
 		t.Fatalf("@main read with mismatched bind mount failed: %s", txt)
 	}
 	var mainRead contracts.SlotFSResponse
-	if err := json.Unmarshal([]byte(txt), &mainRead); err != nil || mainRead.Content != "# Pin Vault\n" {
+	if err := json.Unmarshal([]byte(txt), &mainRead); err != nil || mainRead.Content != "# Demo Vault\n" {
 		t.Fatalf("unexpected @main read response: %s (err=%v)", txt, err)
 	}
 
-	// 2. Acquire single-repo slot and verify default exec cwd (/workspaces/pin-vault) and relative cwd.
+	// 2. Acquire single-repo slot and verify default exec cwd (/workspaces/demo-vault) and relative cwd.
 	txt, isErr = rwMCP.callTool(t, 3, "acquire", map[string]any{
-		"project": "hanzhad/pin-vault",
+		"project": "hanzhad/demo-vault",
 		"holder":  "it-mm",
 	})
 	if isErr {
@@ -665,21 +682,21 @@ func TestDockerIntegration_MainMountMismatchAndSingleRepoExecCwd(t *testing.T) {
 	}
 	var execRes contracts.ExecResponse
 	_ = json.Unmarshal([]byte(txt), &execRes)
-	if strings.TrimSpace(execRes.Stdout) != "/workspaces/pin-vault" {
-		t.Fatalf("expected default cwd /workspaces/pin-vault, got %q", execRes.Stdout)
+	if strings.TrimSpace(execRes.Stdout) != "/workspaces/demo-vault" {
+		t.Fatalf("expected default cwd /workspaces/demo-vault, got %q", execRes.Stdout)
 	}
 
 	txt, isErr = rwMCP.callTool(t, 5, "exec", map[string]any{
 		"slot_id": createdSlotID,
-		"cwd":     "pin-vault/.devcontainer",
+		"cwd":     "demo-vault/.devcontainer",
 		"command": []string{"pwd"},
 	})
 	if isErr {
 		t.Fatalf("single-repo exec relative cwd failed: %s", txt)
 	}
 	_ = json.Unmarshal([]byte(txt), &execRes)
-	if strings.TrimSpace(execRes.Stdout) != "/workspaces/pin-vault/.devcontainer" {
-		t.Fatalf("expected relative cwd -> /workspaces/pin-vault/.devcontainer, got %q", execRes.Stdout)
+	if strings.TrimSpace(execRes.Stdout) != "/workspaces/demo-vault/.devcontainer" {
+		t.Fatalf("expected relative cwd -> /workspaces/demo-vault/.devcontainer, got %q", execRes.Stdout)
 	}
 
 	txt, isErr = rwMCP.callTool(t, 6, "release", map[string]any{

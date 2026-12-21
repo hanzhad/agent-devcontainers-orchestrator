@@ -420,7 +420,7 @@ func TestFakeGitHubREST_ConformanceContract(t *testing.T) {
 }
 
 func TestValidateProfile_V3SchemaAndAutoRejection(t *testing.T) {
-	var v3 contracts.AuthProviderV3 = New(Config{StateDir: t.TempDir()})
+	var v3 contracts.AuthProvider = New(Config{StateDir: t.TempDir()})
 
 	if err := v3.ValidateProfile(nil); !contracts.IsCode(err, contracts.ErrIdentityMissing) {
 		t.Fatalf("expected ERR_IDENTITY_MISSING on nil profile, got %v", err)

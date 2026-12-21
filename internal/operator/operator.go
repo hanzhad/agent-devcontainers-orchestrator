@@ -168,7 +168,6 @@ func (s *Service) PoolStatus(ctx context.Context, projectFilter string) (*contra
 
 	reqProfile, _ := contracts.ProfileAuthFromContext(ctx)
 	projMap := s.loadRegisteredProjects()
-	projRemotes := make(map[string]string)
 	projLeaseProfiles := make(map[string]contracts.LeaseRecord)
 	slots := make([]contracts.SlotTelemetryV1, 0, len(leases))
 
@@ -198,14 +197,6 @@ func (s *Service) PoolStatus(ctx context.Context, projectFilter string) (*contra
 			if l.Profile != nil {
 				if prev, exists := projLeaseProfiles[l.ProjectKey]; !exists || preferLeaseProfile(prev, l) {
 					projLeaseProfiles[l.ProjectKey] = l
-				}
-			}
-			if projRemotes[l.ProjectKey] == "" {
-				for _, r := range l.Repos {
-					if r.RemoteURL != "" {
-						projRemotes[l.ProjectKey] = r.RemoteURL
-						break
-					}
 				}
 			}
 		}
@@ -288,31 +279,6 @@ func (s *Service) PoolStatus(ctx context.Context, projectFilter string) (*contra
 		}
 		if prof != nil {
 			populateAuthTelemetryFromProfile(&p, prof, s.deps.Auth)
-		} else if s.deps.Auth != nil {
-			var cfg *contracts.ProjectAuthConfig
-			if legacy, ok := s.deps.Auth.(interface {
-				ResolveAuthConfig(context.Context, string, string) (*contracts.ProjectAuthConfig, error)
-			}); ok && p.RepoRoot != "" {
-				if resolved, err := legacy.ResolveAuthConfig(ctx, p.RepoRoot, p.ProjectKey); err == nil {
-					cfg = resolved
-				}
-			} else if remote := projRemotes[p.ProjectKey]; remote != "" {
-				if pa, ok := s.deps.Auth.(contracts.ProfileAuthProvider); ok {
-					if resolved, err := pa.ResolveAuthForRemote(ctx, remote, p.ProjectKey); err == nil {
-						cfg = resolved
-					}
-				}
-			}
-			if cfg != nil {
-				p.AuthMode, p.SecretSource, p.SecretKey = cfg.AuthMode, cfg.SecretSource, cfg.SecretKey
-				p.SigningSource, p.SigningKey = cfg.SigningSource, cfg.SigningKey
-				if p.SecretSource == contracts.SecretSourceRAM && p.SecretKey != "" {
-					p.RAMUnlocked = s.deps.Auth.IsRAMUnlocked(contracts.SecretKindForge, p.SecretKey)
-				}
-				if p.SigningSource == contracts.SigningSourceRAM && p.SigningKey != "" {
-					p.SigningUnlocked = s.deps.Auth.IsRAMUnlocked(contracts.SecretKindSigning, p.SigningKey)
-				}
-			}
 		}
 		projects = append(projects, p)
 	}

@@ -422,9 +422,11 @@ func (m *Manager) Acquire(ctx context.Context, req contracts.AcquireRequest) (*c
 		discovered         *contracts.DiscoveredConfig
 		preVerifiedRepos   []string
 	)
-	authV3, hasV3 := m.deps.Auth.(contracts.AuthProviderV3)
-
 	if hasProject {
+		if m.deps.Auth != nil && req.Profile == nil {
+			return nil, contracts.NewError(contracts.ErrIdentityMissing, "project identity profile is required").
+				WithHint("Configure .devcontainer/agent-devcontainer/profile.json with 'profile init'.")
+		}
 		ensureCtx := ctx
 		if req.Profile != nil {
 			preVerifiedRepos = m.collectPreEnsureTargetRepos(ctx, req.Project, req.ProjectRemoteHint, req.InlineJSON, sanitizedFiles)
@@ -610,32 +612,6 @@ func (m *Manager) Acquire(ctx context.Context, req contracts.AcquireRequest) (*c
 			}
 		}
 		ctx = contracts.WithProfileAuth(contracts.WithGitIdentity(ctx, req.Profile.GitUserName, req.Profile.GitUserEmail), req.Profile, nil)
-	} else if repoRoot != "" && m.deps.Auth != nil {
-		authCfg, authErr := m.deps.Auth.ResolveAuthConfig(ctx, repoRoot, projectKey)
-		if authErr != nil {
-			return nil, mapAuthLockedError(authErr, contracts.SecretKindForge)
-		}
-		if authCfg != nil {
-			ctx = contracts.WithGitIdentity(ctx, authCfg.GitUserName, authCfg.GitUserEmail)
-			if authCfg.SecretSource == contracts.SecretSourceRAM {
-				forgeKey := strings.TrimSpace(authCfg.SecretKey)
-				if forgeKey == "" {
-					forgeKey = projectKey
-				}
-				if !m.deps.Auth.IsRAMUnlocked(contracts.SecretKindForge, forgeKey) {
-					return nil, contracts.NewRAMLockedError(forgeKey, contracts.SecretKindForge, "")
-				}
-			}
-			if authCfg.SigningSource == contracts.SigningSourceRAM {
-				signingKey := strings.TrimSpace(authCfg.SigningKey)
-				if signingKey == "" {
-					signingKey = projectKey
-				}
-				if !m.deps.Auth.IsRAMUnlocked(contracts.SecretKindSigning, signingKey) {
-					return nil, contracts.NewRAMLockedError(signingKey, contracts.SecretKindSigning, "")
-				}
-			}
-		}
 	}
 
 	allowedHosts := mergeUniqueStrings(baseDomains, req.AllowHosts)
@@ -693,8 +669,8 @@ func (m *Manager) Acquire(ctx context.Context, req contracts.AcquireRequest) (*c
 		return nil, cause
 	}
 
-	if req.Profile != nil && hasProject && hasV3 {
-		if err := authV3.BindSlotCredentials(ctx, slotID, firstGitHubSlug(repoSources(repoRoot, req.ProjectRemoteHint, req.Project, additionalRepos)...), req.Profile, req.Credentials); err != nil {
+	if req.Profile != nil && hasProject && m.deps.Auth != nil {
+		if err := m.deps.Auth.BindSlotCredentials(ctx, slotID, firstGitHubSlug(repoSources(repoRoot, req.ProjectRemoteHint, req.Project, additionalRepos)...), req.Profile, req.Credentials); err != nil {
 			return abortCreating(mapAuthLockedError(err, contracts.SecretKindForge))
 		}
 	}
@@ -925,27 +901,15 @@ func (m *Manager) Acquire(ctx context.Context, req contracts.AcquireRequest) (*c
 	if m.deps.GitOps != nil && repoRoot != "" {
 		var gitToken string
 		gitCtx := contracts.WithRemoteUser(ctx, remoteUser)
-		if req.Profile != nil && hasV3 {
+		if req.Profile != nil && m.deps.Auth != nil {
 			if primary := firstGitHubSlug(repoSources(repoRoot, req.ProjectRemoteHint, req.Project, additionalRepos)...); req.Profile.Auth == contracts.AuthModeToken || primary != "" {
-				if tok, _, tokErr := authV3.MintSlotGitToken(ctx, slotID, primary, req.Profile); tokErr == nil {
+				if tok, _, tokErr := m.deps.Auth.MintSlotGitToken(ctx, slotID, primary, req.Profile); tokErr == nil {
 					gitToken = tok
 				} else if contracts.IsCode(tokErr, contracts.ErrAuthLocked) || contracts.IsCode(tokErr, contracts.ErrRAMLocked) || len(additionalRepos) != 0 {
 					return abortCreating(mapAuthLockedError(tokErr, contracts.SecretKindForge))
 				}
 			}
 			gitCtx = m.withSlotRepoMinter(gitCtx, slotID, req.Profile)
-		} else if m.deps.Auth != nil {
-			tok, tokErr := m.deps.Auth.MintGitToken(ctx, repoRoot, projectKey)
-			if tokErr != nil {
-				if contracts.IsCode(tokErr, contracts.ErrAuthLocked) || contracts.IsCode(tokErr, contracts.ErrRAMLocked) {
-					return abortCreating(mapAuthLockedError(tokErr, contracts.SecretKindForge))
-				}
-				if len(additionalRepos) != 0 {
-					return abortCreating(tokErr)
-				}
-			} else {
-				gitToken = tok
-			}
 		}
 		repos, err := m.deps.GitOps.SetupSlotRepos(gitCtx, slotID, repoRoot, additionalRepos, gitToken)
 		if err != nil {
@@ -955,14 +919,8 @@ func (m *Manager) Acquire(ctx context.Context, req contracts.AcquireRequest) (*c
 		m.syncGatewayGitPolicy(ctx, slotID, req.Profile, repos)
 	}
 
-	if repoRoot != "" && m.deps.Auth != nil && ctrID != "" {
-		var signErr error
-		if req.Profile != nil && req.Profile.Auth == contracts.AuthModeToken && hasV3 {
-			_, signErr = authV3.ProvisionSlotSigningKey(ctx, slotID, ctrID, remoteUser)
-		} else if req.Profile == nil {
-			_, signErr = m.deps.Auth.ProvisionSigningKey(ctx, repoRoot, projectKey, ctrID, remoteUser)
-		}
-		if signErr != nil {
+	if repoRoot != "" && m.deps.Auth != nil && ctrID != "" && req.Profile != nil && req.Profile.Auth == contracts.AuthModeToken {
+		if _, signErr := m.deps.Auth.ProvisionSlotSigningKey(ctx, slotID, ctrID, remoteUser); signErr != nil {
 			return abortCreating(mapAuthLockedError(signErr, contracts.SecretKindSigning))
 		}
 	}
@@ -1016,7 +974,7 @@ func (m *Manager) tryReuseWarmSlotOnce(ctx context.Context, projectKey, holder s
 	m.mu.Lock()
 	var candidate *contracts.LeaseRecord
 	for _, s := range m.slots {
-		if tried[s.SlotID] || s.State != contracts.SlotStateParked || s.ProjectKey != projectKey || (s.Profile != nil && req.Profile == nil) {
+		if tried[s.SlotID] || s.State != contracts.SlotStateParked || s.ProjectKey != projectKey || ((s.Profile != nil || ((len(s.Repos) != 0 || strings.TrimSpace(s.RepoRoot) != "") && m.deps.Auth != nil)) && req.Profile == nil) {
 			continue
 		}
 		if req.SlotID != "" && s.SlotID != req.SlotID {
@@ -1079,7 +1037,7 @@ func (m *Manager) tryReuseWarmSlotOnce(ctx context.Context, projectKey, holder s
 	// Parked slots have stopped containers; start gateway first and ensure devcontainer is running.
 	candidateForStart := *candidate
 	candidateForStart.State = contracts.SlotStateParked
-	if _, err := m.ensureSlotRunning(ctx, &candidateForStart, allowedHosts, req.Profile != nil || candidate.Profile != nil); err != nil {
+	if _, err := m.ensureSlotRunning(ctx, &candidateForStart, allowedHosts); err != nil {
 		revertParked()
 		return nil, false, false, err
 	}
@@ -1535,7 +1493,7 @@ func (m *Manager) Resume(ctx context.Context, req contracts.ResumeRequest) (*con
 		}
 
 		isRepoBacked, wasParked := strings.TrimSpace(snap.RepoRoot) != "" || len(snap.Repos) != 0, snap.State == contracts.SlotStateParked
-		if isRepoBacked && snap.Profile != nil && req.Profile == nil {
+		if isRepoBacked && (snap.Profile != nil || m.deps.Auth != nil) && req.Profile == nil {
 			releaseActive()
 			return nil, contracts.NewError(contracts.ErrIdentityMissing, "project profile is required to resume repository-backed slot")
 		}
@@ -1545,7 +1503,7 @@ func (m *Manager) Resume(ctx context.Context, req contracts.ResumeRequest) (*con
 				return nil, err
 			}
 		}
-		recreated, ensureErr := m.ensureSlotRunning(ctx, &snap, req.AllowHosts, req.Profile != nil || snap.Profile != nil)
+		recreated, ensureErr := m.ensureSlotRunning(ctx, &snap, req.AllowHosts)
 		if ensureErr != nil {
 			releaseActive()
 			return nil, ensureErr
@@ -1648,7 +1606,7 @@ func (m *Manager) Resume(ctx context.Context, req contracts.ResumeRequest) (*con
 			if proj == "" {
 				proj = insp.Metadata.RepoRoot
 			}
-			if insp.Metadata.Profile != nil && req.Profile == nil {
+			if (insp.Metadata.Profile != nil || ((strings.TrimSpace(proj) != "" || len(insp.Metadata.Repos) != 0) && m.deps.Auth != nil)) && req.Profile == nil {
 				return nil, contracts.NewError(contracts.ErrIdentityMissing, "project profile is required to restore repository-backed rescue archive")
 			}
 			acq, err := m.Acquire(ctx, contracts.AcquireRequest{
@@ -2159,28 +2117,11 @@ func (m *Manager) ListProjects(ctx context.Context) ([]contracts.ProjectTelemetr
 	out := make([]contracts.ProjectTelemetryV1, 0, len(byProj))
 	for _, pt := range byProj {
 		if m.deps.Auth != nil {
-			if pt.AuthMode == "" && pt.RepoRoot != "" {
-				if cfg, err := m.deps.Auth.ResolveAuthConfig(ctx, pt.RepoRoot, pt.ProjectKey); err == nil && cfg != nil {
-					pt.AuthMode = cfg.AuthMode
-					pt.SecretSource = cfg.SecretSource
-					pt.SecretKey = cfg.SecretKey
-					pt.SigningSource = cfg.SigningSource
-					pt.SigningKey = cfg.SigningKey
-				}
+			if pt.SecretSource == contracts.SecretSourceRAM && pt.SecretKey != "" {
+				pt.RAMUnlocked = m.deps.Auth.IsRAMUnlocked(contracts.SecretKindForge, pt.SecretKey)
 			}
-			forgeKey := pt.SecretKey
-			if forgeKey == "" {
-				forgeKey = pt.ProjectKey
-			}
-			if pt.SecretSource == "" || pt.SecretSource == contracts.SecretSourceRAM {
-				pt.RAMUnlocked = m.deps.Auth.IsRAMUnlocked(contracts.SecretKindForge, forgeKey)
-			}
-			signingKey := pt.SigningKey
-			if signingKey == "" {
-				signingKey = pt.ProjectKey
-			}
-			if pt.SigningSource == contracts.SigningSourceRAM {
-				pt.SigningUnlocked = m.deps.Auth.IsRAMUnlocked(contracts.SecretKindSigning, signingKey)
+			if pt.SigningSource == contracts.SigningSourceRAM && pt.SigningKey != "" {
+				pt.SigningUnlocked = m.deps.Auth.IsRAMUnlocked(contracts.SecretKindSigning, pt.SigningKey)
 			}
 		}
 		out = append(out, *pt)
@@ -2274,8 +2215,8 @@ func (m *Manager) StopCleaners() {
 // Shutdown stops background cleaners and zero-wipes all active RAM slot credentials.
 func (m *Manager) Shutdown() {
 	m.StopCleaners()
-	if authV3, ok := m.deps.Auth.(contracts.AuthProviderV3); ok {
-		authV3.ClearAllSlotCredentials()
+	if m.deps.Auth != nil {
+		m.deps.Auth.ClearAllSlotCredentials()
 	}
 }
 
@@ -2597,7 +2538,7 @@ func (m *Manager) stopSlotContainers(ctx context.Context, rec *contracts.LeaseRe
 	return firstErr
 }
 
-func (m *Manager) ensureSlotRunning(ctx context.Context, snap *contracts.LeaseRecord, extraAllowHosts []string, skipLegacySigning bool) (bool, error) {
+func (m *Manager) ensureSlotRunning(ctx context.Context, snap *contracts.LeaseRecord, extraAllowHosts []string) (bool, error) {
 	if snap == nil {
 		return false, nil
 	}
@@ -2682,7 +2623,7 @@ func (m *Manager) ensureSlotRunning(ctx context.Context, snap *contracts.LeaseRe
 	}
 
 	if m.deps.Devcontainer != nil && (inspectedOK || gwRecreated || sidecarStartFailed || snap.State == contracts.SlotStateParked || snap.PrimaryContainerID == "") {
-		newCID, err := m.recreateSlotDevcontainer(ctx, snap, skipLegacySigning)
+		newCID, err := m.recreateSlotDevcontainer(ctx, snap)
 		if err != nil {
 			return false, err
 		}
@@ -2693,7 +2634,7 @@ func (m *Manager) ensureSlotRunning(ctx context.Context, snap *contracts.LeaseRe
 	return false, nil
 }
 
-func (m *Manager) recreateSlotDevcontainer(ctx context.Context, snap *contracts.LeaseRecord, skipLegacySigning bool) (string, error) {
+func (m *Manager) recreateSlotDevcontainer(ctx context.Context, snap *contracts.LeaseRecord) (string, error) {
 	wsFolder := ""
 	cfgPath := ""
 	remoteUser := strings.TrimSpace(snap.RemoteUser)
@@ -2763,13 +2704,6 @@ func (m *Manager) recreateSlotDevcontainer(ctx context.Context, snap *contracts.
 	}
 	remoteUser = m.resolveEffectiveRemoteUser(ctx, snap.SlotID, remoteUser)
 	snap.RemoteUser = remoteUser
-	if !skipLegacySigning && snap.RepoRoot != "" && m.deps.Auth != nil && newCID != "" && snap.ProjectKey != "" {
-		if _, signErr := m.deps.Auth.ProvisionSigningKey(ctx, snap.RepoRoot, snap.ProjectKey, newCID, remoteUser); signErr != nil {
-			if contracts.IsCode(signErr, contracts.ErrAuthLocked) || contracts.IsCode(signErr, contracts.ErrRAMLocked) {
-				return "", mapAuthLockedError(signErr, contracts.SecretKindSigning)
-			}
-		}
-	}
 	if ghInst, ok := m.deps.GitOps.(slotGHInstaller); ok {
 		_ = ghInst.InstallSlotGH(ctx, snap.SlotID)
 	}
@@ -2810,12 +2744,12 @@ func (m *Manager) mintSlotGitTokenForRepo(ctx context.Context, slotID, targetRep
 	}
 	m.mu.Lock()
 	rec, ok := m.slots[slotID]
-	var repoRoot, projectKey, primaryRepo string
+	var primaryRepo string
 	var state contracts.SlotState
 	var waking bool
 	var profile *contracts.ProjectProfile
 	if ok && rec != nil {
-		repoRoot, projectKey, state, profile = rec.RepoRoot, rec.ProjectKey, rec.State, copyProjectProfile(rec.Profile)
+		state, profile = rec.State, copyProjectProfile(rec.Profile)
 		if wp, hasWP := m.wakingProfiles[slotID]; hasWP && m.activeExecs[slotID] > 0 {
 			waking, profile = true, copyProjectProfile(wp)
 		}
@@ -2825,14 +2759,10 @@ func (m *Manager) mintSlotGitTokenForRepo(ctx context.Context, slotID, targetRep
 	if !ok || (state != contracts.SlotStateActive && state != contracts.SlotStateCreating && !waking) {
 		return "", contracts.NewError(contracts.ErrSlotNotFound, fmt.Sprintf("slot %q is not active", slotID))
 	}
-	if authV3, hasV3 := m.deps.Auth.(contracts.AuthProviderV3); hasV3 && profile != nil {
-		tok, _, err := authV3.MintSlotGitToken(ctx, slotID, cmp.Or(strings.TrimSpace(targetRepo), primaryRepo), profile)
-		return tok, mapAuthLockedError(err, contracts.SecretKindForge)
+	if profile == nil {
+		return "", contracts.NewError(contracts.ErrIdentityMissing, fmt.Sprintf("slot %q has no bound project profile", slotID))
 	}
-	if strings.TrimSpace(repoRoot) == "" {
-		return "", contracts.NewError(contracts.ErrInvalidState, fmt.Sprintf("slot %q has no repository root", slotID))
-	}
-	tok, err := m.deps.Auth.MintGitToken(ctx, repoRoot, projectKey)
+	tok, _, err := m.deps.Auth.MintSlotGitToken(ctx, slotID, cmp.Or(strings.TrimSpace(targetRepo), primaryRepo), profile)
 	return tok, mapAuthLockedError(err, contracts.SecretKindForge)
 }
 
@@ -2858,8 +2788,8 @@ func (m *Manager) syncGatewayGitPolicy(ctx context.Context, slotID string, profi
 }
 
 func (m *Manager) clearSlotCredentials(slotID string) {
-	if authV3, ok := m.deps.Auth.(contracts.AuthProviderV3); ok && strings.TrimSpace(slotID) != "" {
-		authV3.ClearSlotCredentials(slotID)
+	if m.deps.Auth != nil && strings.TrimSpace(slotID) != "" {
+		m.deps.Auth.ClearSlotCredentials(slotID)
 	}
 }
 
@@ -3868,21 +3798,21 @@ func wipeEphemeralCredentials(c *contracts.EphemeralCredentials) {
 }
 
 func (m *Manager) verifyProfileV3(ctx context.Context, p *contracts.ProjectProfile, c *contracts.EphemeralCredentials, repos []string) error {
-	if authV3, ok := m.deps.Auth.(contracts.AuthProviderV3); ok {
-		if err := authV3.ValidateProfile(p); err != nil {
+	if m.deps.Auth != nil {
+		if err := m.deps.Auth.ValidateProfile(p); err != nil {
 			return err
 		}
-		_, err := authV3.VerifyProfile(ctx, p, c, repos, false)
+		_, err := m.deps.Auth.VerifyProfile(ctx, p, c, repos, false)
 		return mapAuthLockedError(err, contracts.SecretKindForge)
 	}
 	return contracts.ValidateProjectProfile(p)
 }
 
 func (m *Manager) withSlotRepoMinter(ctx context.Context, slotID string, p *contracts.ProjectProfile) context.Context {
-	if authV3, ok := m.deps.Auth.(contracts.AuthProviderV3); ok && p != nil {
+	if m.deps.Auth != nil && p != nil {
 		cp := copyProjectProfile(p)
 		return gitops.WithRepoTokenMinter(ctx, func(mctx context.Context, targetRepo string) (string, error) {
-			tok, _, err := authV3.MintSlotGitToken(mctx, slotID, targetRepo, cp)
+			tok, _, err := m.deps.Auth.MintSlotGitToken(mctx, slotID, targetRepo, cp)
 			return tok, err
 		})
 	}
@@ -3903,16 +3833,15 @@ func (m *Manager) reconcileSlotV3(ctx context.Context, snap *contracts.LeaseReco
 			return false, err
 		}
 	}
-	authV3, hasV3 := m.deps.Auth.(contracts.AuthProviderV3)
-	if hasV3 && (strings.TrimSpace(snap.RepoRoot) != "" || len(snap.Repos) != 0) {
+	if m.deps.Auth != nil && (strings.TrimSpace(snap.RepoRoot) != "" || len(snap.Repos) != 0) {
 		bound = true
-		if err := authV3.BindSlotCredentials(ctx, snap.SlotID, firstGitHubSlug(statusSources(snap.Repos, snap.RepoRoot, remoteHint, projRef)...), profile, creds); err != nil {
+		if err := m.deps.Auth.BindSlotCredentials(ctx, snap.SlotID, firstGitHubSlug(statusSources(snap.Repos, snap.RepoRoot, remoteHint, projRef)...), profile, creds); err != nil {
 			return true, mapAuthLockedError(err, contracts.SecretKindForge)
 		}
 	}
 	m.setWakingProfile(snap.SlotID, profile)
-	if profile.Auth == contracts.AuthModeToken && hasV3 && snap.PrimaryContainerID != "" {
-		if _, err := authV3.ProvisionSlotSigningKey(ctx, snap.SlotID, snap.PrimaryContainerID, snap.RemoteUser); err != nil {
+	if profile.Auth == contracts.AuthModeToken && m.deps.Auth != nil && snap.PrimaryContainerID != "" {
+		if _, err := m.deps.Auth.ProvisionSlotSigningKey(ctx, snap.SlotID, snap.PrimaryContainerID, snap.RemoteUser); err != nil {
 			return bound, mapAuthLockedError(err, contracts.SecretKindSigning)
 		}
 	}
@@ -3952,18 +3881,19 @@ func (m *Manager) verifyRestoredArchiveV3(ctx context.Context, acq *contracts.Ac
 }
 
 func (m *Manager) resolveReleaseToken(ctx, verifyCtx context.Context, cp *contracts.LeaseRecord) (string, context.Context, error) {
-	authV3, hasV3 := m.deps.Auth.(contracts.AuthProviderV3)
-	if !hasV3 || cp.Profile == nil {
-		tok, err := m.deps.Auth.MintGitToken(ctx, cp.RepoRoot, cp.ProjectKey)
-		return tok, verifyCtx, mapAuthLockedError(err, contracts.SecretKindForge)
+	if m.deps.Auth == nil {
+		return "", verifyCtx, nil
+	}
+	if cp.Profile == nil {
+		return "", verifyCtx, contracts.NewError(contracts.ErrIdentityMissing, "project profile is required to verify slot delivery")
 	}
 	if primary := firstGitHubSlug(statusSources(cp.Repos, cp.RepoRoot)...); cp.Profile.Auth == contracts.AuthModeToken || primary != "" {
 		if cp.State == contracts.SlotStateActive {
-			tok, _, err := authV3.MintSlotGitToken(ctx, cp.SlotID, primary, cp.Profile)
+			tok, _, err := m.deps.Auth.MintSlotGitToken(ctx, cp.SlotID, primary, cp.Profile)
 			return tok, m.withSlotRepoMinter(verifyCtx, cp.SlotID, cp.Profile), mapAuthLockedError(err, contracts.SecretKindForge)
 		}
 		if cp.State == contracts.SlotStateParked && cp.Profile.SecretSource == contracts.SecretSourceRAM {
-			tok, _, err := authV3.MintTokenForProfile(ctx, cp.Profile, nil, primary)
+			tok, _, err := m.deps.Auth.MintTokenForProfile(ctx, cp.Profile, nil, primary)
 			return tok, verifyCtx, mapAuthLockedError(err, contracts.SecretKindForge)
 		}
 	}

@@ -532,7 +532,7 @@ func TestAcceptance_OperatorTTYBarrierAndZeroLeaks(t *testing.T) {
 		assertCLIErrorCode(t, tc.label, out, errOut, code, contracts.ErrHolderForbidden)
 	}
 
-	// 1b. Without owner TTY (non-interactive pipe, e.g. pin-vault / docker exec -i): auth-unlock with piped stdin succeeds.
+	// 1b. Without owner TTY (non-interactive pipe, e.g. docker exec -i): auth-unlock with piped stdin succeeds.
 	noTTYOut, noTTYErr, noTTYCode := runCLIWithEnv(t, orchestratorBin, sockEnv, "secret-token\n",
 		"auth-unlock", "--socket", sockPath, "--key", "k1", "--json",
 	)

@@ -170,16 +170,8 @@ func (m *Manager) Execute(ctx context.Context, req contracts.SlotFSRequest) (*co
 					id, err = cloner.EnsureRepo(ctx, req.Project, "")
 				}
 			} else if contracts.IsCode(err, contracts.ErrProjectNotFound) {
-				if legacy, ok := m.cfg.ProjectResolver.(interface {
-					HasTransitionalRemoteAuth(context.Context, string) bool
-				}); ok && legacy.HasTransitionalRemoteAuth(ctx, req.Project) {
-					if cloner, cOK := m.cfg.ProjectResolver.(contracts.ProjectCloner); cOK {
-						id, err = cloner.EnsureRepo(ctx, req.Project, "")
-					}
-				} else {
-					err = contracts.NewError(contracts.ErrIdentityMissing, "identity profile is required to clone @main repository").
-						WithHint("Configure .devcontainer/agent-devcontainer/profile.json with 'profile init'.")
-				}
+				err = contracts.NewError(contracts.ErrIdentityMissing, "identity profile is required to clone @main repository").
+					WithHint("Configure .devcontainer/agent-devcontainer/profile.json with 'profile init'.")
 			}
 		}
 		if err != nil {

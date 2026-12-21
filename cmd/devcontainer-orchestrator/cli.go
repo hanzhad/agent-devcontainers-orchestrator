@@ -549,15 +549,16 @@ func cliAuthUnlock(ctx context.Context, args []string, getClient func(string) co
 	if kind != contracts.SecretKindForge && kind != contracts.SecretKindSigning {
 		return 1, contracts.NewError(contracts.ErrInvalidArgument, fmt.Sprintf("invalid --kind %q (must be forge or signing)", *kindFlag))
 	}
-	fromProfile := false
 	if trimmedProject != "" {
 		pKey, found, err := agentapi.ResolveAuthUnlockKey(trimmedProject, "", kind)
 		if err != nil {
 			return 1, err
 		}
-		if found {
-			trimmedKey, fromProfile = pKey, true
+		if !found {
+			return 1, contracts.NewError(contracts.ErrIdentityMissing, "missing .devcontainer/agent-devcontainer/profile.json").
+				WithHint("Run 'devcontainer-orchestrator profile init' to create .devcontainer/agent-devcontainer/profile.json, or pass --key <name>.")
 		}
+		trimmedKey = pKey
 	}
 	raw, err := io.ReadAll(stdin)
 	if err != nil {
@@ -570,10 +571,6 @@ func cliAuthUnlock(ctx context.Context, args []string, getClient func(string) co
 	c, uReq := getClient(*socket), contracts.AuthUnlockRequest{Key: trimmedKey, Project: trimmedProject, Kind: kind, Token: token}
 	var resp contracts.AuthUnlockResponse
 	err = c.Call(ctx, contracts.MethodAuthUnlock, uReq, &resp)
-	if err != nil && fromProfile && contracts.IsCode(err, contracts.ErrInvalidArgument) && strings.Contains(err.Error(), "not both") {
-		uReq.Project = ""
-		err = c.Call(ctx, contracts.MethodAuthUnlock, uReq, &resp)
-	}
 	if err != nil {
 		return 1, err
 	}
