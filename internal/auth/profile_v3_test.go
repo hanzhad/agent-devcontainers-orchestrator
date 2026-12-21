@@ -1217,6 +1217,76 @@ func TestSlotCredentials_ZeroWipePostRestartAndProvisionSigningKey(t *testing.T)
 		t.Fatalf("expected MintTokenForProfile (app) to mint ghs_ token, got %q err=%v", appOnceTok, err)
 	}
 
+	// Concurrent post-restart MintSlotGitToken race regression (token and app modes):
+	// Every concurrent caller on an unbound post-restart slot must receive the exact non-zero token.
+	for round := 0; round < 24; round++ {
+		slotID := fmt.Sprintf("slot-post-restart-tok-%d", round)
+		start := make(chan struct{})
+		errs := make(chan error, 16)
+		var rwg sync.WaitGroup
+		for g := 0; g < 16; g++ {
+			rwg.Add(1)
+			go func() {
+				defer rwg.Done()
+				<-start
+				tok, _, mintErr := restartedMgr.MintSlotGitToken(ctx, slotID, "acme/demo-app", mixedRAMProf)
+				if mintErr != nil {
+					errs <- fmt.Errorf("unexpected error: %w", mintErr)
+					return
+				}
+				if tok != patRAM || strings.ContainsRune(tok, '\x00') {
+					errs <- fmt.Errorf("corrupted/zeroed token %q (want %q)", tok, patRAM)
+				}
+			}()
+		}
+		close(start)
+		rwg.Wait()
+		close(errs)
+		for e := range errs {
+			t.Fatalf("post-restart concurrent token MintSlotGitToken round %d: %v", round, e)
+		}
+	}
+
+	if err := mgr.UnlockRAM(ctx, contracts.SecretKindForge, "restart-app-key", pkcs1PEM); err != nil {
+		t.Fatalf("UnlockRAM restart-app-key: %v", err)
+	}
+	appRAMProf := &contracts.ProjectProfile{
+		Version:      1,
+		Auth:         contracts.AuthModeApp,
+		AppID:        "123456",
+		GitUserName:  "demo-bot[bot]",
+		GitUserEmail: "98765+demo-bot[bot]@users.noreply.github.com",
+		SecretSource: contracts.SecretSourceRAM,
+		SecretKey:    "restart-app-key",
+	}
+	for round := 0; round < 12; round++ {
+		slotID := fmt.Sprintf("slot-post-restart-app-%d", round)
+		start := make(chan struct{})
+		errs := make(chan error, 8)
+		var rwg sync.WaitGroup
+		for g := 0; g < 8; g++ {
+			rwg.Add(1)
+			go func() {
+				defer rwg.Done()
+				<-start
+				tok, exp, mintErr := restartedMgr.MintSlotGitToken(ctx, slotID, "acme/demo-app", appRAMProf)
+				if mintErr != nil {
+					errs <- fmt.Errorf("unexpected error: %w", mintErr)
+					return
+				}
+				if !strings.HasPrefix(tok, "ghs_") || strings.ContainsRune(tok, '\x00') || !exp.Equal(t0.Add(1*time.Hour)) {
+					errs <- fmt.Errorf("unexpected app token %q exp=%v", tok, exp)
+				}
+			}()
+		}
+		close(start)
+		rwg.Wait()
+		close(errs)
+		for e := range errs {
+			t.Fatalf("post-restart concurrent app MintSlotGitToken round %d: %v", round, e)
+		}
+	}
+
 	// Concurrent -race stress across Bind, Mint, and Clear.
 	var wg sync.WaitGroup
 	for g := 0; g < 12; g++ {
