@@ -151,7 +151,7 @@ const ProfileJSONVersion = 1
 var (
 	profileKeyNameRe      = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
 	profileAppIDRe        = regexp.MustCompile(`^[1-9][0-9]*$`)
-	profileInlineSecretRe = regexp.MustCompile(`(?:(?i:-----BEGIN|\bgh[pousr]_[A-Za-z0-9_]+|\bgithub_pat_[A-Za-z0-9_]+)|(?:^|[^A-Za-z0-9])eyJ[A-Za-z0-9_-]{2,})`)
+	profileInlineSecretRe = regexp.MustCompile(`(?:(?i:-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----)|(?:^|[^A-Za-z0-9])gh[pousr]_[A-Za-z0-9]{36,}|(?:^|[^A-Za-z0-9])github_pat_[A-Za-z0-9_]{50,}|(?:^|[^A-Za-z0-9])eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})`)
 )
 
 // ProjectProfile is the non-secret v3 identity profile stored at
