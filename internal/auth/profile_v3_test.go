@@ -941,6 +941,150 @@ func TestRAMVault_ErrRAMLockedExactAndLockRAM(t *testing.T) {
 	}
 }
 
+func TestLockRAM_EvictsAndZeroWipesBoundSlotCredentials(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 21, 14, 0, 0, 0, time.UTC)
+	clock := newManualClock(t0)
+	fake := newFakeGitHubREST(clock)
+
+	pkcs1PEM, _, pub := generateTestRSAPEMs(t)
+	fake.registerApp("123456", &fakeAppRecord{
+		ID:            123456,
+		Slug:          "demo-bot",
+		BotUserID:     98765,
+		PublicKey:     pub,
+		Installations: map[string]int64{"acme/demo-app": 401},
+	})
+	privSSH, _, err := generateEd25519Keypair("lock-ram-ssh")
+	if err != nil {
+		t.Fatalf("generateEd25519Keypair: %v", err)
+	}
+
+	mgr := New(Config{
+		StateDir:         t.TempDir(),
+		RuntimeDir:       t.TempDir(),
+		HTTPClient:       fake.Client(),
+		GitHubAPIBaseURL: "https://api.github.test",
+		Now:              clock.Now,
+		DockerExec: func(_ context.Context, _ []byte, _ string, _ ...string) (string, string, error) {
+			return "", "", nil
+		},
+	})
+
+	patK := buildDynamicToken("gh"+"p_", 41)
+	patOther := buildDynamicToken("gh"+"p_", 42)
+	if err := mgr.UnlockRAM(ctx, contracts.SecretKindForge, "k", patK); err != nil {
+		t.Fatalf("UnlockRAM forge k: %v", err)
+	}
+	if err := mgr.UnlockRAM(ctx, contracts.SecretKindSigning, "k", string(privSSH)); err != nil {
+		t.Fatalf("UnlockRAM signing k: %v", err)
+	}
+	if err := mgr.UnlockRAM(ctx, contracts.SecretKindForge, "other-k", patOther); err != nil {
+		t.Fatalf("UnlockRAM forge other-k: %v", err)
+	}
+	if err := mgr.UnlockRAM(ctx, contracts.SecretKindSigning, "other-k", string(privSSH)); err != nil {
+		t.Fatalf("UnlockRAM signing other-k: %v", err)
+	}
+	if err := mgr.UnlockRAM(ctx, contracts.SecretKindForge, "app-k", pkcs1PEM); err != nil {
+		t.Fatalf("UnlockRAM forge app-k: %v", err)
+	}
+
+	ramTokProf := &contracts.ProjectProfile{
+		Version:       1,
+		Auth:          contracts.AuthModeToken,
+		GitUserName:   "LockRAM Agent",
+		GitUserEmail:  "900+lockram@users.noreply.github.com",
+		SecretSource:  contracts.SecretSourceRAM,
+		SecretKey:     "k",
+		SigningSource: contracts.SigningSourceRAM,
+		SigningKey:    "k",
+	}
+	otherTokProf := &contracts.ProjectProfile{
+		Version:       1,
+		Auth:          contracts.AuthModeToken,
+		GitUserName:   "Other Agent",
+		GitUserEmail:  "901+other@users.noreply.github.com",
+		SecretSource:  contracts.SecretSourceRAM,
+		SecretKey:     "other-k",
+		SigningSource: contracts.SigningSourceRAM,
+		SigningKey:    "other-k",
+	}
+	ramAppProf := &contracts.ProjectProfile{
+		Version:      1,
+		Auth:         contracts.AuthModeApp,
+		AppID:        "123456",
+		GitUserName:  "demo-bot[bot]",
+		GitUserEmail: "98765+demo-bot[bot]@users.noreply.github.com",
+		SecretSource: contracts.SecretSourceRAM,
+		SecretKey:    "app-k",
+	}
+
+	if err := mgr.BindSlotCredentials(ctx, "slot-lock-tok", "acme/demo-app", ramTokProf, nil); err != nil {
+		t.Fatalf("BindSlotCredentials slot-lock-tok: %v", err)
+	}
+	if err := mgr.BindSlotCredentials(ctx, "slot-other-tok", "acme/demo-app", otherTokProf, nil); err != nil {
+		t.Fatalf("BindSlotCredentials slot-other-tok: %v", err)
+	}
+	if err := mgr.BindSlotCredentials(ctx, "slot-lock-app", "acme/demo-app", ramAppProf, nil); err != nil {
+		t.Fatalf("BindSlotCredentials slot-lock-app: %v", err)
+	}
+	if _, _, err := mgr.MintSlotGitToken(ctx, "slot-lock-app", "acme/demo-app", ramAppProf); err != nil {
+		t.Fatalf("MintSlotGitToken slot-lock-app before LockRAM: %v", err)
+	}
+
+	mgr.slotMu.RLock()
+	tokForgeAlias := mgr.slotBindings["slot-lock-tok"].forgeSecret
+	tokSignAlias := mgr.slotBindings["slot-lock-tok"].signingKey
+	otherForgeAlias := mgr.slotBindings["slot-other-tok"].forgeSecret
+	appForgeAlias := mgr.slotBindings["slot-lock-app"].forgeSecret
+	appMintedAlias := mgr.slotBindings["slot-lock-app"].mintedTokens["acme/demo-app"].val
+	mgr.slotMu.RUnlock()
+
+	if isAllZero(tokForgeAlias) || isAllZero(tokSignAlias) || isAllZero(appForgeAlias) || isAllZero(appMintedAlias) {
+		t.Fatalf("expected bound secret slices to be non-zero before LockRAM")
+	}
+
+	// LockRAM("k") must zero-wipe and evict slot-lock-tok while preserving slot-other-tok and slot-lock-app.
+	if err := mgr.LockRAM(ctx, "k"); err != nil {
+		t.Fatalf("LockRAM(k): %v", err)
+	}
+	if !isAllZero(tokForgeAlias) || !isAllZero(tokSignAlias) {
+		t.Fatalf("expected slot-lock-tok forgeSecret and signingKey zero-wiped by LockRAM(k)")
+	}
+	mgr.slotMu.RLock()
+	_, tokStillBound := mgr.slotBindings["slot-lock-tok"]
+	mgr.slotMu.RUnlock()
+	if tokStillBound {
+		t.Fatalf("expected slot-lock-tok evicted from slotBindings on LockRAM(k)")
+	}
+	if _, _, err := mgr.MintSlotGitToken(ctx, "slot-lock-tok", "acme/demo-app", ramTokProf); !contracts.IsCode(err, contracts.ErrRAMLocked) {
+		t.Fatalf("expected ERR_RAM_LOCKED from MintSlotGitToken(ramTokProf) after LockRAM(k), got %v", err)
+	}
+	if _, _, err := mgr.MintSlotGitToken(ctx, "slot-lock-tok", "acme/demo-app", nil); !contracts.IsCode(err, contracts.ErrRAMLocked) {
+		t.Fatalf("expected ERR_RAM_LOCKED from MintSlotGitToken(nil) after LockRAM(k), got %v", err)
+	}
+	if _, err := mgr.ProvisionSlotSigningKey(ctx, "slot-lock-tok", "ctr-1", "devuser"); !contracts.IsCode(err, contracts.ErrRAMLocked) {
+		t.Fatalf("expected ERR_RAM_LOCKED from ProvisionSlotSigningKey after LockRAM(k), got %v", err)
+	}
+	if isAllZero(otherForgeAlias) {
+		t.Fatalf("expected unrelated slot-other-tok forgeSecret untouched by LockRAM(k)")
+	}
+	if gotOther, _, err := mgr.MintSlotGitToken(ctx, "slot-other-tok", "acme/demo-app", otherTokProf); err != nil || gotOther != patOther {
+		t.Fatalf("expected slot-other-tok MintSlotGitToken to remain intact, got %q err=%v", gotOther, err)
+	}
+
+	// LockRAM("app-k") must zero-wipe both appForgeAlias and cached mintedTokens installation token bytes.
+	if err := mgr.LockRAM(ctx, "app-k"); err != nil {
+		t.Fatalf("LockRAM(app-k): %v", err)
+	}
+	if !isAllZero(appForgeAlias) || !isAllZero(appMintedAlias) {
+		t.Fatalf("expected slot-lock-app forgeSecret and mintedTokens zero-wiped by LockRAM(app-k)")
+	}
+	if _, _, err := mgr.MintSlotGitToken(ctx, "slot-lock-app", "acme/demo-app", ramAppProf); !contracts.IsCode(err, contracts.ErrRAMLocked) {
+		t.Fatalf("expected ERR_RAM_LOCKED from MintSlotGitToken(ramAppProf) after LockRAM(app-k), got %v", err)
+	}
+}
+
 func TestMintSlotGitToken_AppExpiry5mRefreshAndPrimaryRepoDefault(t *testing.T) {
 	ctx := context.Background()
 	t0 := time.Date(2026, 12, 21, 14, 0, 0, 0, time.UTC)
