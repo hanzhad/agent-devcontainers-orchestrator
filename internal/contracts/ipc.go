@@ -22,6 +22,7 @@ const (
 	MethodProjectSync        = "project_sync"
 	MethodSetRemote          = "set_remote"
 	MethodAuthUnlock         = "auth_unlock"
+	MethodProfileInit        = "profile_init"
 	MethodRescueList         = "rescue_list"
 	MethodRescueInspect      = "rescue_inspect"
 	MethodRescueAnnotate     = "rescue_annotate"
@@ -61,21 +62,23 @@ const (
 
 // AcquireRequest requests leasing or creating an isolated slot.
 type AcquireRequest struct {
-	Project           string            `json:"project,omitempty"`
-	Holder            string            `json:"holder"`
-	SessionID         string            `json:"session_id,omitempty"`
-	RootSessionID     string            `json:"root_session_id,omitempty"`
-	SlotID            string            `json:"slot_id,omitempty"`
-	Ephemeral         bool              `json:"ephemeral,omitempty"`
-	Wait              bool              `json:"wait,omitempty"`
-	TimeoutSec        int64             `json:"timeout_sec,omitempty"`
-	FreshDB           bool              `json:"fresh_db,omitempty"`
-	Refresh           bool              `json:"refresh,omitempty"`
-	AllowHosts        []string          `json:"allow_hosts,omitempty"`
-	InlineJSON        string            `json:"inline_json,omitempty"`
-	DevcontainerFiles map[string]string `json:"devcontainer_files,omitempty"`
-	ConfigSource      ConfigSourceMode  `json:"config_source,omitempty"`
-	ProjectRemoteHint string            `json:"project_remote_hint,omitempty"`
+	Project           string                `json:"project,omitempty"`
+	Holder            string                `json:"holder"`
+	SessionID         string                `json:"session_id,omitempty"`
+	RootSessionID     string                `json:"root_session_id,omitempty"`
+	SlotID            string                `json:"slot_id,omitempty"`
+	Ephemeral         bool                  `json:"ephemeral,omitempty"`
+	Wait              bool                  `json:"wait,omitempty"`
+	TimeoutSec        int64                 `json:"timeout_sec,omitempty"`
+	FreshDB           bool                  `json:"fresh_db,omitempty"`
+	Refresh           bool                  `json:"refresh,omitempty"`
+	AllowHosts        []string              `json:"allow_hosts,omitempty"`
+	InlineJSON        string                `json:"inline_json,omitempty"`
+	DevcontainerFiles map[string]string     `json:"devcontainer_files,omitempty"`
+	ConfigSource      ConfigSourceMode      `json:"config_source,omitempty"`
+	ProjectRemoteHint string                `json:"project_remote_hint,omitempty"`
+	Profile           *ProjectProfile       `json:"profile,omitempty"`
+	Credentials       *EphemeralCredentials `json:"credentials,omitempty"`
 }
 
 // AcquireResponse returns the active slot lease details.
@@ -136,15 +139,17 @@ type ParkResponse struct {
 
 // ResumeRequest requests resuming an existing slot, rescue archive, or remote branch.
 type ResumeRequest struct {
-	Target        string   `json:"target,omitempty"`
-	SlotID        string   `json:"slot_id,omitempty"`
-	Project       string   `json:"project,omitempty"`
-	Holder        string   `json:"holder,omitempty"`
-	SessionID     string   `json:"session_id,omitempty"`
-	RootSessionID string   `json:"root_session_id,omitempty"`
-	Takeover      bool     `json:"takeover,omitempty"`
-	AllowHosts    []string `json:"allow_hosts,omitempty"`
-	Operator      bool     `json:"operator,omitempty"`
+	Target        string                `json:"target,omitempty"`
+	SlotID        string                `json:"slot_id,omitempty"`
+	Project       string                `json:"project,omitempty"`
+	Holder        string                `json:"holder,omitempty"`
+	SessionID     string                `json:"session_id,omitempty"`
+	RootSessionID string                `json:"root_session_id,omitempty"`
+	Takeover      bool                  `json:"takeover,omitempty"`
+	AllowHosts    []string              `json:"allow_hosts,omitempty"`
+	Operator      bool                  `json:"operator,omitempty"`
+	Profile       *ProjectProfile       `json:"profile,omitempty"`
+	Credentials   *EphemeralCredentials `json:"credentials,omitempty"`
 }
 
 // ResumeResponse returns the resumed slot lease details.
@@ -204,27 +209,29 @@ type SlotFSEdit struct {
 
 // SlotFSRequest carries parameters for any slotfs operation on a slot or @main.
 type SlotFSRequest struct {
-	Op             FSOperation  `json:"op"`
-	SlotID         string       `json:"slot_id"`
-	Project        string       `json:"project,omitempty"`
-	SessionID      string       `json:"session_id,omitempty"`
-	RootSessionID  string       `json:"root_session_id,omitempty"`
-	Operator       bool         `json:"operator,omitempty"`
-	Path           string       `json:"path,omitempty"`
-	Subdir         string       `json:"subdir,omitempty"`
-	Pattern        string       `json:"pattern,omitempty"`
-	StartLine      int          `json:"start_line,omitempty"`
-	EndLine        int          `json:"end_line,omitempty"`
-	Content        string       `json:"content,omitempty"`
-	EditTarget     string       `json:"target,omitempty"`
-	Replacement    string       `json:"replacement,omitempty"`
-	Edits          []SlotFSEdit `json:"edits,omitempty"`
-	ExpectedSHA256 string       `json:"expected_sha256,omitempty"`
-	DataBase64     string       `json:"data_base64,omitempty"`
-	MaxBytes       int64        `json:"max_bytes,omitempty"`
-	BaseRef        string       `json:"base_ref,omitempty"`
-	BaseOID        string       `json:"base_oid,omitempty"`
-	HeadOID        string       `json:"head_oid,omitempty"`
+	Op             FSOperation           `json:"op"`
+	SlotID         string                `json:"slot_id"`
+	Project        string                `json:"project,omitempty"`
+	SessionID      string                `json:"session_id,omitempty"`
+	RootSessionID  string                `json:"root_session_id,omitempty"`
+	Operator       bool                  `json:"operator,omitempty"`
+	Path           string                `json:"path,omitempty"`
+	Subdir         string                `json:"subdir,omitempty"`
+	Pattern        string                `json:"pattern,omitempty"`
+	StartLine      int                   `json:"start_line,omitempty"`
+	EndLine        int                   `json:"end_line,omitempty"`
+	Content        string                `json:"content,omitempty"`
+	EditTarget     string                `json:"target,omitempty"`
+	Replacement    string                `json:"replacement,omitempty"`
+	Edits          []SlotFSEdit          `json:"edits,omitempty"`
+	ExpectedSHA256 string                `json:"expected_sha256,omitempty"`
+	DataBase64     string                `json:"data_base64,omitempty"`
+	MaxBytes       int64                 `json:"max_bytes,omitempty"`
+	BaseRef        string                `json:"base_ref,omitempty"`
+	BaseOID        string                `json:"base_oid,omitempty"`
+	HeadOID        string                `json:"head_oid,omitempty"`
+	Profile        *ProjectProfile       `json:"profile,omitempty"`
+	Credentials    *EphemeralCredentials `json:"credentials,omitempty"`
 }
 
 // CommitInfo describes a single commit returned by slotfs log.
@@ -269,21 +276,26 @@ type LeaseCheckResponse struct {
 
 // StatusRequest queries pool or project slot status.
 type StatusRequest struct {
-	Project string `json:"project,omitempty"`
+	Project string          `json:"project,omitempty"`
+	Profile *ProjectProfile `json:"profile,omitempty"`
 }
 
 // DoctorRequest invokes engine and project health diagnostics.
 type DoctorRequest struct {
-	Project string `json:"project,omitempty"`
-	Live    bool   `json:"live,omitempty"`
+	Project          string                `json:"project,omitempty"`
+	Live             bool                  `json:"live,omitempty"`
+	Profile          *ProjectProfile       `json:"profile,omitempty"`
+	Credentials      *EphemeralCredentials `json:"credentials,omitempty"`
+	ProfileLoadError *EngineError          `json:"profile_load_error,omitempty"`
 }
 
 // DoctorCheck describes one diagnostic check result.
 type DoctorCheck struct {
-	Name    string `json:"name"`
-	Status  string `json:"status"`
-	Message string `json:"message"`
-	Hint    string `json:"hint,omitempty"`
+	Name    string    `json:"name"`
+	Status  string    `json:"status"`
+	Code    ErrorCode `json:"code,omitempty"`
+	Message string    `json:"message"`
+	Hint    string    `json:"hint,omitempty"`
 }
 
 // DoctorResponse aggregates diagnostic check results.
@@ -294,8 +306,10 @@ type DoctorResponse struct {
 
 // InitRequest initializes .devcontainer/agent-devcontainer/ in an existing repository.
 type InitRequest struct {
-	Project string `json:"project"`
-	Force   bool   `json:"force,omitempty"`
+	Project     string                `json:"project"`
+	Force       bool                  `json:"force,omitempty"`
+	Profile     *ProjectProfile       `json:"profile,omitempty"`
+	Credentials *EphemeralCredentials `json:"credentials,omitempty"`
 }
 
 // InitResponse returns paths generated by init.
@@ -323,7 +337,9 @@ type ProjectCreateResponse struct {
 
 // ProjectCloneRequest requests cloning or updating a repository mirror inside PROJECTS_ROOT.
 type ProjectCloneRequest struct {
-	Repo string `json:"repo"`
+	Repo        string                `json:"repo"`
+	Profile     *ProjectProfile       `json:"profile,omitempty"`
+	Credentials *EphemeralCredentials `json:"credentials,omitempty"`
 }
 
 // ProjectCloneResponse describes the cloned or updated repository mirror.
@@ -382,6 +398,33 @@ type AuthUnlockResponse struct {
 	ProjectKey   string     `json:"project_key,omitempty"`
 	ProjectLabel string     `json:"project_label,omitempty"`
 	UnlockedAt   time.Time  `json:"unlocked_at"`
+}
+
+// ProfileInitRequest requests live GitHub identity verification to generate client profile.json.
+type ProfileInitRequest struct {
+	Project       string                `json:"project,omitempty"`
+	Auth          AuthMode              `json:"auth"`
+	AppID         string                `json:"app_id,omitempty"`
+	SecretSource  SecretSource          `json:"secret_source"`
+	SecretKey     string                `json:"secret_key,omitempty"`
+	SecretFile    string                `json:"secret_file,omitempty"`
+	SigningSource SigningSource         `json:"signing_source,omitempty"`
+	SigningKey    string                `json:"signing_key,omitempty"`
+	SigningFile   string                `json:"signing_file,omitempty"`
+	GitUserName   string                `json:"git_user_name,omitempty"`
+	GitUserEmail  string                `json:"git_user_email,omitempty"`
+	Credentials   *EphemeralCredentials `json:"credentials,omitempty"`
+	TargetRepos   []string              `json:"target_repos,omitempty"`
+}
+
+// ProfileInitResponse returns the verified ProjectProfile and client write metadata.
+type ProfileInitResponse struct {
+	Profile            ProjectProfile `json:"profile"`
+	ProfilePath        string         `json:"profile_path,omitempty"`
+	GitignorePath      string         `json:"gitignore_path,omitempty"`
+	GitignoreUpdated   bool           `json:"gitignore_updated"`
+	VerifiedLogin      string         `json:"verified_login"`
+	VerifiedDatabaseID int64          `json:"verified_database_id"`
 }
 
 // RescueListRequest lists rescue archives, optionally filtered by project.

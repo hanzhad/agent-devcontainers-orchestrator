@@ -2,13 +2,24 @@ package project
 
 import "fmt"
 
-const gitignoreTemplate = `# Remove the "*" line below to commit this directory's configs to Git:
+const gitignoreTemplate = `# Remove the "*" line below to track devcontainer.json, README.md, and AGENTS.md in Git:
 *
 
-# Secrets are ALWAYS ignored:
+# Keep local identity profiles and secret files untracked:
+profile.json
+secrets/
+.env
 *.env
+.env.*
 *.pem
 *.key
+*.token
+*.pat
+*.secret
+id_rsa*
+id_ed25519*
+id_ecdsa*
+container_signing*
 `
 
 func standaloneDevcontainerTemplate(projectLabel string) string {
@@ -52,59 +63,41 @@ Project Label: %s
 
 ## 1. Memory Budget (`+"`hostRequirements.memory`"+`)
 
-Keep the `+"`\"2gb\"`"+` default until a real run needs more memory.
-To calibrate `+"`hostRequirements.memory`"+` without guessing, run the heaviest build or test command in a slot, read `+"`/sys/fs/cgroup/memory.peak`"+`, and set `+"`hostRequirements.memory`"+` to that peak plus 20-25%% headroom.
-If a command hits OOM (`+"`oom_killed: true`"+`), raise `+"`hostRequirements.memory`"+`, re-measure `+"`/sys/fs/cgroup/memory.peak`"+`, and avoid over-allocating unused headroom.
+Keep the `+"`\"2gb\"`"+` default until a measured workload requires more memory.
+Run the heaviest build or test command in a slot and read `+"`/sys/fs/cgroup/memory.peak`"+`.
+Set `+"`hostRequirements.memory`"+` to that measured peak plus 20-25%% headroom.
+If a command triggers OOM (`+"`oom_killed: true`"+`), raise `+"`hostRequirements.memory`"+` and measure `+"`/sys/fs/cgroup/memory.peak`"+` again.
 
-## 2. Git Identity and Auth (`+"`profiles.json`"+` and Optional `+"`agent.env`"+`)
+## 2. Project Identity and GitHub Authentication (`+"`profile.json`"+`)
 
-Configure default Git identity, forge auth, and signing rules by remote pattern in `+"`STATE_DIR/profiles.json`"+` on the daemon host.
-Create `+"`.devcontainer/agent-devcontainer/agent.env`"+` (mode `+"`0600`"+`) only when a repository needs per-project overrides:
+Store project authentication settings in `+"`.devcontainer/agent-devcontainer/profile.json`"+` on the client workspace.
+Warning: Never place private keys or plaintext tokens inside `+"`profile.json`"+` or `+"`devcontainer.json`"+`.
 
-`+"```env"+`
-GIT_USER_NAME=Your Name
-GIT_USER_EMAIL=you@example.com
-FORGE_AUTH=token
-FORGE_SECRET_SOURCE=ram
-# FORGE_SECRET_KEY=shared-pat
-`+"```"+`
+### Mode A: GitHub App (`+"`--auth app`"+`, Recommended)
 
-Supported `+"`FORGE_AUTH`"+` modes:
-- `+"`token`"+`: uses a personal access token.
-- `+"`app`"+`: mints short-lived installation tokens from a GitHub App RSA private key (`+"`FORGE_APP_ID`"+`, `+"`FORGE_APP_INSTALLATION_ID`"+`, optional `+"`FORGE_APP_REPOS`"+`).
+1. Unlock the GitHub App RSA private key in daemon RAM over `+"`stdin`"+`:
+   `+"`devcontainer-orchestrator auth-unlock --key %s-app`"+`
+2. Generate and verify `+"`profile.json`"+` against GitHub API:
+   `+"`devcontainer-orchestrator profile init --auth app --app-id <app-id> --secret-source ram --secret-key %s-app`"+`
 
-Supported `+"`FORGE_SECRET_SOURCE`"+` values (default `+"`ram`"+`):
-- `+"`ram`"+`: reads the token or GitHub App PEM from daemon RAM (`+"`FORGE_SECRET_KEY`"+` defaults to `+"`%s`"+`). Zero secret files stay on disk.
-- `+"`file`"+`: reads `+"`GH_TOKEN`"+` from `+"`agent.env`"+` (for `+"`token`"+`) or `+"`FORGE_APP_KEY_FILE`"+` (`+"`*.pem`"+` / `+"`*.key`"+`, mode `+"`0600`"+`, for `+"`app`"+`).
+For client-local file secrets (`+"`--secret-source file`"+`), store the key at `+"`.devcontainer/agent-devcontainer/secrets/github-app.pem`"+` (`+"`chmod 600`"+`) and pass `+"`--secret-file secrets/github-app.pem`"+`.
+Inside the slot, run standard `+"`git commit`"+`, `+"`git push`"+`, and `+"`gh`"+` commands; `+"`git-remote-ado`"+` creates GitHub-verified commits automatically.
 
-### `+"`pin-vault`"+` Receiver Setup (`+"`FORGE_SECRET_SOURCE=ram`"+`)
+### Mode B: Personal Access Token and SSH Signing (`+"`--auth token`"+`)
 
-Configure a receiver for this project (`+"`%s`"+` or `+"`%s`"+`) or a named key (`+"`--key <name>`"+`):
+1. Register the public SSH key on GitHub as a signing key:
+   `+"`gh ssh-key add <pub-key-file> --type signing`"+`
+2. Unlock both the forge token and the OpenSSH signing key in daemon RAM:
+   `+"`devcontainer-orchestrator auth-unlock --key %s`"+`
+   `+"`devcontainer-orchestrator auth-unlock --key %s --kind signing`"+`
+3. Generate and verify `+"`profile.json`"+`:
+   `+"`devcontainer-orchestrator profile init --auth token --secret-source ram --secret-key %s --signing-source ram --signing-key %s`"+`
 
-- Local Docker:
-  `+"`pin-vault add %s --receiver \"docker exec -i devcontainer-orchestrator devcontainer-orchestrator auth-unlock --project %s\"`"+`
-- Windows WSL:
-  `+"`pin-vault add %s --receiver \"wsl.exe -e docker exec -i devcontainer-orchestrator devcontainer-orchestrator auth-unlock --project %s\"`"+`
-- Remote VPS:
-  `+"`pin-vault add %s --receiver \"ssh -T user@<vps-ip> docker exec -i devcontainer-orchestrator devcontainer-orchestrator auth-unlock --project %s\"`"+`
+Run `+"`devcontainer-orchestrator doctor --live`"+` to verify repository access and commit signing health.
 
-Unlock after host reboot with `+"`pin-vault unlock`"+`.
+## 3. Shared Package Cache Volumes
 
-## 3. Verified Commit Signing
-
-Configure SSH commit signing in `+"`STATE_DIR/profiles.json`"+` or optional `+"`agent.env`"+` with `+"`GIT_SIGNING_SOURCE`"+` (`+"`ram`"+`, `+"`file`"+`, or `+"`auto`"+`):
-- `+"`ram`"+`: reads an OpenSSH private key from daemon RAM (`+"`GIT_SIGNING_KEY`"+` defaults to `+"`%s`"+`). Unlock with `+"`devcontainer-orchestrator auth-unlock --key <name> --kind signing`"+`.
-- `+"`file`"+`: reads `+"`GIT_SIGNING_KEY_FILE`"+` (mode `+"`0600`"+`).
-- `+"`auto`"+` (default when neither `+"`GIT_SIGNING_KEY`"+` nor `+"`GIT_SIGNING_KEY_FILE`"+` is set): generates and reuses an ed25519 key per project.
-
-On slot startup, the engine provisions `+"`~/.ssh/container_signing`"+`, `+"`~/.ssh/allowed_signers`"+`, `+"`gpg.format=ssh`"+`, `+"`commit.gpgsign=true`"+`, and `+"`gpg.ssh.allowedSignersFile`"+`.
-Register the public key on your Git forge as a **Signing Key**:
-
-`+"`gh ssh-key add <pub-key-file> --type signing`"+`
-
-## 4. Shared Package Cache Volumes
-
-Add cross-project cache volumes in `+"`devcontainer.json`"+` using standard `+"`mounts`"+` with `+"`type=volume`"+`:
+Declare cross-project cache volumes in `+"`devcontainer.json`"+` with `+"`type=volume`"+` mounts:
 
 `+"```json"+`
 "mounts": [
@@ -112,11 +105,11 @@ Add cross-project cache volumes in `+"`devcontainer.json`"+` using standard `+"`
 ]
 `+"```"+`
 
-## 5. Committing Configuration to Git
+## 4. Tracking Configuration in Git
 
-Remove the `+"`*`"+` line from `+"`.devcontainer/agent-devcontainer/.gitignore`"+` to track `+"`devcontainer.json`"+`, `+"`README.md`"+`, and `+"`AGENTS.md`"+` in Git.
-The patterns `+"`*.env`"+`, `+"`*.pem`"+`, and `+"`*.key`"+` remain ignored permanently.
-`, projectLabel, projectKey, projectLabel, projectKey, projectLabel, projectKey, projectLabel, projectLabel, projectLabel, projectKey, projectLabel, projectLabel, projectKey)
+Remove the `+"`*`"+` line from `+"`.devcontainer/agent-devcontainer/.gitignore`"+` to commit `+"`devcontainer.json`"+`, `+"`README.md`"+`, and `+"`AGENTS.md`"+`.
+The rules for `+"`profile.json`"+`, `+"`secrets/`"+`, and key or token files keep local credentials untracked.
+`, projectLabel, projectKey, projectLabel, projectLabel, projectLabel, projectLabel, projectLabel, projectLabel, projectLabel)
 }
 
 func agentsTemplate(projectKey, projectLabel string) string {
