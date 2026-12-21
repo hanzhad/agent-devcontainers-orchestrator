@@ -125,6 +125,9 @@ func (m *Manager) Execute(ctx context.Context, req contracts.SlotFSRequest) (*co
 	if !isValidOp(req.Op) {
 		return nil, contracts.NewError(contracts.ErrInvalidArgument, fmt.Sprintf("unsupported slotfs op %q", req.Op))
 	}
+	if err := validateRefInspectionRequest(&req); err != nil {
+		return nil, err
+	}
 
 	mutating := isMutatingOp(req.Op)
 	var mountSrc string
@@ -450,6 +453,9 @@ func RunOpOnRoot(ctx context.Context, rootDir string, req contracts.SlotFSReques
 	if req.SlotID == "@main" && isMutatingOp(req.Op) {
 		return nil, contracts.NewError(contracts.ErrReadOnlyRepo, "cannot modify @main; acquire an isolated slot to edit files")
 	}
+	if err := validateRefInspectionRequest(&req); err != nil {
+		return nil, err
+	}
 
 	absRoot, err := filepath.Abs(rootDir)
 	if err != nil {
@@ -458,6 +464,10 @@ func RunOpOnRoot(ctx context.Context, rootDir string, req contracts.SlotFSReques
 	canonRoot, err := filepath.EvalSymlinks(absRoot)
 	if err != nil {
 		return nil, contracts.WrapError(contracts.ErrInvalidArgument, "canonicalize workspace root", err)
+	}
+
+	if req.Ref != "" {
+		return runRefInspectionOp(ctx, canonRoot, req)
 	}
 
 	switch req.Op {

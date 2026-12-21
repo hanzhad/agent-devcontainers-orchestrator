@@ -36,6 +36,7 @@ const (
 	ErrTimeout             ErrorCode = "ERR_TIMEOUT"
 	ErrCallerCancelled     ErrorCode = "ERR_CALLER_CANCELLED"
 	ErrProjectNotFound     ErrorCode = "ERR_PROJECT_NOT_FOUND"
+	ErrRefNotFound         ErrorCode = "ERR_REF_NOT_FOUND"
 	ErrInvalidArgument     ErrorCode = "ERR_INVALID_ARGUMENT"
 	ErrArchiveInvalid      ErrorCode = "ERR_ARCHIVE_INVALID"
 	ErrEgressDenied        ErrorCode = "ERR_EGRESS_DENIED"
@@ -87,6 +88,8 @@ func DefaultHint(code ErrorCode) string {
 		return "Use the owning session, coordinator root session, or run 'resume --slot <slot_id> --session <session_id> --takeover' to take over an idle slot."
 	case ErrRestarting:
 		return "Wait briefly and retry the request after the daemon completes its restart or quiesce window."
+	case ErrRefNotFound:
+		return "Verify the branch exists on origin or omit base_ref/ref to use the default branch."
 	default:
 		return ""
 	}

@@ -92,3 +92,28 @@ func ProfileAuthFromContext(ctx context.Context) (*ProjectProfile, *EphemeralCre
 	}
 	return nil, nil
 }
+
+type baseRefContextKey struct{}
+
+// WithBaseRef attaches an optional target base branch ref to ctx.
+func WithBaseRef(ctx context.Context, baseRef string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	trimmed := strings.TrimSpace(baseRef)
+	if trimmed == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, baseRefContextKey{}, trimmed)
+}
+
+// BaseRefFromContext returns the optional target base branch ref from ctx, if any.
+func BaseRefFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if v, ok := ctx.Value(baseRefContextKey{}).(string); ok {
+		return strings.TrimSpace(v)
+	}
+	return ""
+}

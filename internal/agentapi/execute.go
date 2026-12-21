@@ -234,6 +234,9 @@ func ExecuteWithOptions(ctx context.Context, client contracts.EngineClient, acti
 			return nil, contracts.NewError(contracts.ErrInvalidArgument, "holder is required")
 		}
 		var err error
+		if req.BaseRef, err = contracts.ValidateGitBranchRef("base_ref", req.BaseRef); err != nil {
+			return nil, err
+		}
 		if req, err = PrepareAcquireRequest(req, opts.WorkspaceRoot); err != nil {
 			return nil, err
 		}
@@ -432,6 +435,21 @@ func executeFS(ctx context.Context, client contracts.EngineClient, op contracts.
 
 	if strings.TrimSpace(req.SlotID) == "" {
 		return nil, contracts.NewError(contracts.ErrInvalidArgument, "slot_id is required")
+	}
+	if strings.TrimSpace(req.Ref) != "" {
+		switch op {
+		case contracts.FSOpRead, contracts.FSOpGlob, contracts.FSOpGrep, contracts.FSOpDiff:
+		default:
+			return nil, contracts.NewError(contracts.ErrInvalidArgument, fmt.Sprintf("ref is not supported for %s", op))
+		}
+		if strings.TrimSpace(req.SlotID) != "@main" {
+			return nil, contracts.NewError(contracts.ErrInvalidArgument, "ref is only supported when slot_id is '@main'")
+		}
+		ref, err := contracts.ValidateGitBranchRef("ref", req.Ref)
+		if err != nil {
+			return nil, err
+		}
+		req.Ref = ref
 	}
 
 	switch op {

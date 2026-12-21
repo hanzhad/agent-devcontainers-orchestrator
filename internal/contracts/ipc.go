@@ -67,6 +67,7 @@ type AcquireRequest struct {
 	SessionID         string                `json:"session_id,omitempty"`
 	RootSessionID     string                `json:"root_session_id,omitempty"`
 	SlotID            string                `json:"slot_id,omitempty"`
+	BaseRef           string                `json:"base_ref,omitempty"`
 	Ephemeral         bool                  `json:"ephemeral,omitempty"`
 	Wait              bool                  `json:"wait,omitempty"`
 	TimeoutSec        int64                 `json:"timeout_sec,omitempty"`
@@ -227,6 +228,7 @@ type SlotFSRequest struct {
 	ExpectedSHA256 string                `json:"expected_sha256,omitempty"`
 	DataBase64     string                `json:"data_base64,omitempty"`
 	MaxBytes       int64                 `json:"max_bytes,omitempty"`
+	Ref            string                `json:"ref,omitempty"`
 	BaseRef        string                `json:"base_ref,omitempty"`
 	BaseOID        string                `json:"base_oid,omitempty"`
 	HeadOID        string                `json:"head_oid,omitempty"`
