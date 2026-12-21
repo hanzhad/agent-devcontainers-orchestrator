@@ -14,7 +14,7 @@ import (
 	"strings"
 )
 
-var gatewayInsteadOfRe = regexp.MustCompile(`(?i)^url\.(http://gateway-[^/\s]+:3129)/github/\.insteadof=`)
+var gatewayInsteadOfRe = regexp.MustCompile(`(?i)^url\.(?:ado::)?(http://gateway-[^/\s]+:3129)/github/\.insteadof=`)
 
 func (c *CLI) resolveAPIBaseURL() (string, error) {
 	if raw := strings.TrimRight(strings.TrimSpace(c.getenv("ADO_GITHUB_API_URL")), "/"); raw != "" {
@@ -33,21 +33,24 @@ func (c *CLI) resolveAPIBaseURL() (string, error) {
 	return "", fmt.Errorf("ADO_GITHUB_API_URL is not set and no gateway git config was found")
 }
 
-func (c *CLI) runGit(args ...string) (string, error) {
+func (c *CLI) runGitBytes(args ...string) ([]byte, error) {
 	if c.GitRunner != nil {
-		return c.GitRunner(args...)
+		s, err := c.GitRunner(args...)
+		return []byte(s), err
 	}
 	cmd := exec.Command("git", args...)
-	if c.WorkDir != "" {
-		cmd.Dir = c.WorkDir
-	}
+	cmd.Dir = c.WorkDir
 	var out, errBuf bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &errBuf
+	cmd.Stdout, cmd.Stderr = &out, &errBuf
 	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("git %s: %w (%s)", strings.Join(args, " "), err, strings.TrimSpace(errBuf.String()))
+		return nil, fmt.Errorf("git %s: %w (%s)", strings.Join(args, " "), err, strings.TrimSpace(errBuf.String()))
 	}
-	return strings.TrimSpace(out.String()), nil
+	return out.Bytes(), nil
+}
+
+func (c *CLI) runGit(args ...string) (string, error) {
+	b, err := c.runGitBytes(args...)
+	return strings.TrimSpace(string(b)), err
 }
 
 func (c *CLI) resolveOwnerRepo(repoFlag string) (string, string, error) {
@@ -63,6 +66,9 @@ func (c *CLI) resolveOwnerRepo(repoFlag string) (string, string, error) {
 
 func parseOwnerRepoSlug(raw string) (string, string, error) {
 	s := strings.TrimSpace(raw)
+	if len(s) >= 5 && strings.EqualFold(s[:5], "ado::") {
+		s = strings.TrimSpace(s[5:])
+	}
 	if s == "" {
 		return "", "", fmt.Errorf("empty repository reference")
 	}
@@ -95,14 +101,17 @@ func parseOwnerRepoSlug(raw string) (string, string, error) {
 }
 
 func (c *CLI) doAPIRequest(method, endpoint string, body any, extraHeaders map[string]string) (int, []byte, error) {
-	base, err := c.resolveAPIBaseURL()
-	if err != nil {
-		return 0, nil, err
+	targetURL := endpoint
+	if !strings.HasPrefix(endpoint, "http://") && !strings.HasPrefix(endpoint, "https://") {
+		base, err := c.resolveAPIBaseURL()
+		if err != nil {
+			return 0, nil, err
+		}
+		if !strings.HasPrefix(endpoint, "/") {
+			endpoint = "/" + endpoint
+		}
+		targetURL = base + endpoint
 	}
-	if !strings.HasPrefix(endpoint, "/") {
-		endpoint = "/" + endpoint
-	}
-	targetURL := base + endpoint
 
 	var bodyReader io.Reader
 	if body != nil {
