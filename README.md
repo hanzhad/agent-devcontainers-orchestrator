@@ -24,7 +24,7 @@ Stock `@devcontainers/cli` starts one container per local folder and trusts the 
 - **Shared package caches:** Mounts named `type=volume` caches across projects and prunes stale files asynchronously via helper-container LRU.
 - **Zero-trust network sandbox:** Locks every slot into an `internal: true` network behind an SSRF-safe allowlist gateway and `127.0.0.1` ephemeral port proxy.
 - **Pre-CLI security validator:** Blocks host bind mounts, `initializeCommand`, `privileged: true`, host namespaces, and plaintext secrets before `@devcontainers/cli` runs.
-- **Pattern-matched identity profiles and scoped auth:** Resolves Git identity, forge credentials (`FORGE_AUTH=token|app`, `FORGE_SECRET_SOURCE=ram|file`), and SSH signing keys (`GIT_SIGNING_SOURCE=ram|file|auto`) from `STATE_DIR/profiles.json` with optional `agent.env` (`0600`) overrides.
+- **Client-local `profile.json` and Verified pushes:** Verifies `.devcontainer/agent-devcontainer/profile.json` against GitHub API, holds active secrets strictly in daemon RAM, and signs GitHub App pushes via `git-remote-ado`.
 - **Thin host MCP `stdio` client:** Runs `agent-devcontainers-orchestrator-mcp` on the host (`--transport unix|docker|wsl|ssh`) to scan local `.devcontainer/` edits (`config_source`: `auto|local|remote`), hold `lease_token` in session memory, and bridge IPC over `devcontainer-orchestrator ipc` with zero open TCP ports.
 - **Portable project references:** Accepts `owner/repo` slugs, remote URLs, client host paths, sticky labels, or 8-hex project keys across CLI and `agent-devcontainers-orchestrator-mcp`.
 - **Neutral `v1` Operator JSON API:** Exposes `devcontainer-orchestrator operator` commands (`status`, `fs`, `acquire`, `resume`, `park`, `release`, `exec`, `pool`, `logs`, `pause`, `quota`, `cache`, `rescue`) for external workspace adapters and dashboards.
@@ -37,10 +37,10 @@ Stock `@devcontainers/cli` starts one container per local folder and trusts the 
 
 ## Five Start Scenarios
 
-1. **One-call remote repo (`acquire(project="owner/repo", holder="...")`):** Auto-clones the repository into the `ado-projects` volume, applies `STATE_DIR/profiles.json`, transfers any local `.devcontainer/` edits, and starts a slot.
+1. **One-call remote repo (`acquire(project="owner/repo", holder="...")`):** Verifies local `profile.json`, auto-clones the repository into `ado-projects`, transfers local `.devcontainer/` edits, and starts a slot.
 2. **Existing repository (`init`):** Generates `.devcontainer/agent-devcontainer/` templates without modifying team files in `.devcontainer/`.
-3. **Empty project (`project_create`) or pre-warm (`project_clone`):** Creates a new `git init -b main` repository or refreshes an existing mirror in the daemon project root.
-4. **Skeleton import (`project_sync`):** Imports a local file map or archive, strips `.env`, `*.env`, `.env.*`, `*.pem`, `*.key`, and `.git/`, and initializes the repository.
+3. **Empty project (`project_create`) or pre-warm (`project_clone`):** Creates a new `git init -b main` repository or clones a mirror using `profile.json` or explicit profile flags.
+4. **Skeleton import (`project_sync`):** Imports a local file map or archive, strips `.devcontainer` profiles, `secrets/`, key/token files, and `.git/`, and initializes the repository.
 5. **Inline sandbox (`acquire` with `inline_json`):** Starts an ephemeral `internal: true` slot from raw `devcontainer.json` text alone or combined with `project`.
 
 ## Quick Start (3 Steps)
@@ -62,32 +62,22 @@ printf 'STATE_DIR=%s/.local/state/devcontainer-orchestrator\nPOOL_RAM_LIMIT=12gb
 ./devcontainer-orchestrator.sh up
 ```
 
-### Step 2 — Configure Git/Forge Identity and Unlock RAM Keys
+### Step 2 — Initialize Project `profile.json` and Unlock RAM Keys
 
-Create `$HOME/.local/state/devcontainer-orchestrator/profiles.json` on the daemon host (inside WSL2 on Windows) without plaintext tokens:
-
-```json
-{
-  "version": 1,
-  "profiles": [
-    {
-      "pattern": "github.com/your-org/*",
-      "git_user_name": "Your Name",
-      "git_user_email": "you@example.com",
-      "forge_auth": "token",
-      "forge_secret_source": "ram",
-      "forge_secret_key": "your-org-agent",
-      "git_signing_source": "auto"
-    }
-  ]
-}
-```
-
-Unlock your GitHub token in daemon RAM via stdin (repeat after container or host restarts):
+Unlock your GitHub App RSA private key in daemon RAM via `stdin` (repeat after daemon or host restarts):
 
 ```bash
-printf '%s' "$GH_TOKEN" | docker exec -i devcontainer-orchestrator devcontainer-orchestrator auth-unlock --key your-org-agent
+cat /path/to/github-app.pem | docker exec -i devcontainer-orchestrator devcontainer-orchestrator auth-unlock --key demo-app
 ```
+
+Run `profile init` inside your project checkout to verify the GitHub App and write `.devcontainer/agent-devcontainer/profile.json`:
+
+```bash
+./devcontainer-orchestrator.sh profile init --project /path/to/repo --auth app --app-id 123456 --secret-source ram --secret-key demo-app
+```
+
+Pass `--secret-source file --secret-file secrets/github-app.pem` (`chmod 600`) to keep the private key on the client without `auth-unlock`.
+Pass `--auth token` with `--signing-source ram|file` to use a personal access token and registered OpenSSH signing key.
 
 ### Step 3 — Install the MCP Client
 
@@ -137,7 +127,7 @@ By default, `install-mcp.ps1` and `install-mcp.sh` invoke `agent-devcontainers-o
 | Windows + WSL2 Docker | `wsl.exe -e docker exec -i devcontainer-orchestrator agent-devcontainers-orchestrator-mcp` |
 | Remote VPS over SSH | `ssh -T user@<vps-ip> docker exec -i devcontainer-orchestrator agent-devcontainers-orchestrator-mcp` |
 
-Use `--ro` for read-only inspection (`6` tools), `--rw` (default, `28` tools), or `--holder-prefix <name>` to restrict slot ownership per client.
+Use `--ro` for read-only inspection (`8` tools), `--rw` (default, `23` tools), or `--holder-prefix <name>` to restrict slot ownership per client.
 
 ### Optional Host Thin-Client Mode (Build from Source)
 
@@ -154,5 +144,5 @@ Append `--workspace-root <dir>` when running the host thin client to resolve `ow
 
 ## Documentation and Contracts
 
-See [docs/HOW_TO_USE.md](docs/HOW_TO_USE.md) for step-by-step setup, `profiles.json`, `config_source`, pool sizing, and MCP usage.
+See [docs/HOW_TO_USE.md](docs/HOW_TO_USE.md) for step-by-step setup, `profile.json`, `profile init`, `config_source`, pool sizing, and MCP usage.
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for module boundaries, concurrency design, security invariants, and the `v1` JSON API.

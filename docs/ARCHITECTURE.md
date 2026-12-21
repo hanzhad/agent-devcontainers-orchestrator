@@ -2,7 +2,7 @@
 
 ## 1. System Overview and Package Boundaries
 
-`agent-devcontainers-orchestrator` compiles into two static Go binaries packaged inside the `devcontainer-orchestrator` container image alongside pinned `@devcontainers/cli` and Docker/Compose CLI.
+`agent-devcontainers-orchestrator` compiles into three static Go binaries (`devcontainer-orchestrator`, `agent-devcontainers-orchestrator-mcp`, and `ado-gh` / `git-remote-ado`) inside the `devcontainer-orchestrator` image.
 The control plane never trusts project configurations or slot workloads with host access, `docker.sock`, `PROJECTS_ROOT`, or `STATE_DIR`.
 
 ### 1.1 Module Layout
@@ -10,18 +10,20 @@ The control plane never trusts project configurations or slot workloads with hos
 | Package / Entrypoint | Responsibility |
 | :--- | :--- |
 | `cmd/devcontainer-orchestrator` | PID 1 daemon on `/run/devcontainer-orchestrator/orchestrator.sock`, CLI client, `ipc` stdin/stdout bridge, and `gateway` sidecar |
-| `cmd/agent-devcontainers-orchestrator-mcp` | Thin host JSON-RPC 2.0 MCP `stdio` client (`--ro`, `--rw`, `--holder-prefix`, `--transport`, `--workspace-root`) |
-| `internal/contracts` | Shared DTOs, `SlotState` enum, error codes, `v1` telemetry structs, and interfaces |
+| `cmd/agent-devcontainers-orchestrator-mcp` | Thin host JSON-RPC 2.0 MCP `stdio` client (`--ro` `8` tools, `--rw` `23` tools, `--holder-prefix`, `--transport`, `--workspace-root`) |
+| `cmd/ado-gh` | In-slot `gh` wrapper and `git-remote-ado` helper translating App-mode `git push` into GitHub-verified Git Data API commits |
+| `internal/agentapi` | Unified `23`-action CLI/MCP catalog, client `profile.json` and `0600` secret-file loader, and local `.devcontainer/` scanner |
+| `internal/contracts` | Shared DTOs, `ProjectProfile`, `EphemeralCredentials`, `SlotState` enum, error codes, `v1` telemetry structs, and interfaces |
 | `internal/config` | JSONC parser, config discovery, `devcontainer_files` sanitization, SHA-256 hashing, build-path escape checks, deep merge, sanitized Compose writer |
 | `internal/validator` | Pre-CLI static security validator (including non-JSON `.devcontainer/` files) and post-`read-configuration` validator |
 | `internal/project` | Canonical `project_key`, `O_EXCL` sticky labels, `init`, `project_create`, `project_clone`, `EnsureRepo`, `project_sync`, `set_remote` |
 | `internal/scheduler` | Three-layer RAM scheduler, Admission Queue, and Linux cgroups v2 adapter |
 | `internal/cache` | Shared cache volume discovery and helper-container LRU + BuildKit pruner |
-| `internal/gateway` | `internal: true` networks, SSRF-safe HTTP/CONNECT proxy, `127.0.0.1:0` port mapper |
+| `internal/gateway` | `internal: true` networks, SSRF-safe HTTP/CONNECT proxy, stateless `/token?repo=` broker, App-mode `403` git guards, `127.0.0.1:0` port mapper |
 | `internal/devcontainer` | Process-group isolated `@devcontainers/cli` and Docker CLI runner |
-| `internal/lease` | State persistence, state machine, `config_source` + `snapshot/` builds, `holder` quotas, `--wait` queue, Caller Lifeline |
-| `internal/gitops` | Multi-repo clone/status, `ro`/`rw` enforcement, Squash and Merge delivery detection |
-| `internal/auth` | `STATE_DIR/profiles.json`, optional `agent.env` (`0600`) overrides, RAM `pin-vault`, App JWT, 1-exec token scoping, SSH signing |
+| `internal/lease` | State persistence, state machine, fail-fast profile verification, `FR-9` drift guard, RAM wipe hooks, quotas, Caller Lifeline |
+| `internal/gitops` | Multi-repo clone/status, `ado-gh` + `git-remote-ado` setup, `.git/config` reconciliation, unpushed author drift detection, Squash and Merge checks |
+| `internal/auth` | `profile.json` schema validator, GitHub API verifier with 15m TTL cache, `tmpfs` RAM vault, zero-persistence per-slot credential bindings |
 | `internal/rescue` | Fast/Slow cleaners, bundle/patch/tar archiving, sanitized resume, inspect/annotate/purge |
 | `internal/slotfs` | Helper-container `O_NOFOLLOW` file operations, `@main` auto-fetch/reads, and `git diff` |
 | `internal/operator` | Versioned `v1` JSON telemetry, administrative control API, and `StdioProxyClient` (`unix`/`docker`/`wsl`/`ssh`) |
@@ -91,7 +93,7 @@ When `devcontainer-orchestrator daemon` starts, it scans `STATE_DIR/leases/*.jso
 ### 4.2 Pre-CLI and Post-Read Security Validation
 
 `validator.Validator` executes `ValidateStatic` on raw JSONC, YAML, and non-JSON `.devcontainer/` files (such as `Dockerfile` and scripts) **before** `@devcontainers/cli read-configuration` runs, and executes `ValidatePostRead` on the resolved config afterward.
-Both the host MCP client and daemon validate `devcontainer_files` (`<= 256` files, `<= 1 MiB` total keys+values, zero symlinks, zero `.env`/`*.env`/`.env.*`/`*.pem`/`*.key`/`.git/` entries, zero `..`/absolute paths, zero duplicate/case-colliding paths).
+Both the host MCP client and daemon validate `devcontainer_files` (`<= 256` files, `<= 1 MiB` total, zero symlinks, zero `profile.json`/`secrets/`/key/token/`.env*`/`.git/` entries via `IsForbiddenDevcontainerSecretPath`, zero `..`/absolute or colliding paths).
 `ValidateStatic` returns `ERR_CONFIG_VALIDATION` with file path, line number, key path, and remediation hint for:
 - Any `initializeCommand` (would run on the `devcontainer-orchestrator` host).
 - `devcontainer.json` escapes: `privileged: true`, `capAdd`, `securityOpt`, `runArgs` (`--privileged`, host namespaces, `-v`, `--volume`, `--mount`, `--cap-add`, `--security-opt`, `--device`), or `mounts` / `workspaceMount` using `type=bind`, host paths, or `docker.sock`.
@@ -154,16 +156,22 @@ Both CLI commands and `agent-devcontainers-orchestrator-mcp` resolve `--project`
 - `owner/repo` slugs matched origin-first against `PROJECTS_ROOT/<owner>/<repo>`, registered `.git/config` `origin` remotes, or a non-conflicting `PROJECTS_ROOT/<repo>`.
 - Client host paths (Windows drive paths, UNC shares, macOS `/Users/...`, Linux `/opt/...`) mapped by workspace marker tail or unique repository basename after rejecting `..` traversal.
 
-`project.Manager` also powers `init`, `project_create` (`git init -b main` + initial commit), `project_sync` (`files` or `archive_base64`, stripping `.env`, `*.env`, `*.pem`, `*.key`, and `.git/`), and `set_remote`.
+`project.Manager` also powers `init`, `project_create`, `project_sync`, and `set_remote`.
+`project_sync` strips `.devcontainer` `IsForbiddenDevcontainerSecretPath` paths, `.git/`, `.env*`, `*.pem`, `*.key`, `*.token`, `*.pat`, `*.secret`, and exact SSH key basenames while preserving `src/profile.json`.
 
-### 8.2 Identity Profiles (`STATE_DIR/profiles.json`), Optional `agent.env`, and Token Scoping
+### 8.2 Client `profile.json`, Zero-Secret Engine Disk, `git-remote-ado`, and Drift Guards
 
-- **`STATE_DIR/profiles.json` (primary):** Maps case-insensitive `path.Match` remote patterns (such as `github.com/org/*` or shorthand `org/*`) to `git_user_name`, `git_user_email`, `forge_auth` (`token|app`), `forge_secret_source` (`ram|file`), `forge_secret_key`, `git_signing_source` (`ram|file|auto`), and `git_signing_key`. Plaintext tokens (`ghp_*`, `github_pat_*`), `gh_token` fields, and PEM headers are strictly rejected on load.
-- **`.devcontainer/agent-devcontainer/agent.env` (optional per-repo override, mode `0600`):** Non-empty keys in `agent.env` override matched profile fields per key, or act standalone when no profile matches. Missing Git identity blocks container start and commits (`ERR_IDENTITY_MISSING`).
-- **`FORGE_SECRET_SOURCE=ram` (default):** `devcontainer-orchestrator auth-unlock (--key <name> | --project <id>) [--kind forge|signing]` reads secrets from stdin and stores them only in daemon RAM and `tmpfs` (`/run/devcontainer-orchestrator/ram-tokens/<secret_key>` or `ram-signing/<signing_key>`, mode `0600`). Both PATs (`FORGE_AUTH=token`) and GitHub App RSA PEMs (`FORGE_AUTH=app`) work with zero secret files on disk.
-- **`FORGE_SECRET_SOURCE=file`:** Reads `GH_TOKEN` from `agent.env` (`0600`) for `FORGE_AUTH=token`, or `FORGE_APP_KEY_FILE` (`*.pem`/`*.key`, mode `0600`) for `FORGE_AUTH=app`.
-- Forge tokens are injected strictly into explicit engine-mediated Git/forge operations for a single command and redacted from all logs. Tokens never enter untrusted `slot_exec` environments.
-- Per-project SSH commit signing (`ram`, `file`, or `auto` in `STATE_DIR/signing/<key>/container_signing`) derives the public key, streams `container_signing` (`0600`), `container_signing.pub` (`0644`), and `allowed_signers` (`<GIT_USER_EMAIL> <pubkey>`) via `docker exec -i`, and sets `gpg.format=ssh`, `commit.gpgsign=true`, and `gpg.ssh.allowedSignersFile`.
+- **Client-local `profile.json`:** Each checkout defines `.devcontainer/agent-devcontainer/profile.json` (`version: 1`, `auth: "app" | "token"`, `secret_source: "ram" | "file"`, and `signing_source: "ram" | "file"` for `token`). `LeaseRecord` and `RescueMetadata` persist only non-secret `ProjectProfile` fields; Engine persistent disk (`STATE_DIR` and `ado-projects`) holds zero secrets.
+- **Fail-fast GitHub verification:** Before `EnsureRepo` or container start, `auth.Manager` verifies App JWTs (`/app`, per-repo `/repos/{owner}/{repo}/installation`, `/users/{slug}[bot]`) or PATs (`/user`, `/user/emails`, `/users/{login}/ssh_signing_keys`).
+  Results cache in RAM for 15 minutes by SHA-256 fingerprint; `doctor --live` and `profile_init` bypass cache, and mismatches return `ERR_IDENTITY_MISMATCH`.
+- **Secret sources and RAM zero-wipe:** `ram` secrets live in `/run/devcontainer-orchestrator/` (`tmpfs`, `0600`, unlocked via `auth-unlock --key`).
+  `file` secrets (`0600` non-symlink files) cross IPC in `EphemeralCredentials` into slot RAM and are zero-wiped on `park`, `release`, eviction, reconciliation, and shutdown.
+- **App-mode `Verified` push:** Slots in `app` mode receive zero signing keys (`commit.gpgsign=false`) and rewrite GitHub URLs to `ado::http://gateway-<slot>:3129/github/`.
+  `git-remote-ado` posts blobs, trees, and author-less `/git/commits` payloads for server-signed `<slug>[bot]` commits.
+  The `gateway` sidecar queries `/token?repo=owner/repo` statelessly and blocks `git-receive-pack` and depth-1 `author`, `committer`, or `signature` commit keys (`403`).
+- **Token-mode SSH signing and `FR-9` drift protection:** Slots in `token` mode stream `container_signing` (`0600`) and `allowed_signers` from RAM.
+  On `resume` or warm reuse, `lease.Manager` inspects unpushed commits across all local branches and blocks previous-author commits with `ERR_IDENTITY_DRIFT`.
+  Clean slots rewrite `.git/config` and delete `~/.ssh/container_signing*` when switching to `app`.
 
 ---
 
@@ -173,7 +181,8 @@ Both CLI commands and `agent-devcontainers-orchestrator-mcp` resolve `--project`
 
 - `slotfs` runs all file operations (`read`, `grep`, `glob`, `write`, `edit` with `expected_sha256` CAS, `put`, `get`) and safe `git diff` inside a short-lived `--rm --network none` helper container running the `devcontainer-orchestrator` image, requiring zero scripting runtimes inside user slot images. On `@main`, `slotfs` invokes `EnsureRepo` so remote commits are fetched before reading.
 - `O_NOFOLLOW` path checks block symlink escapes outside `/workspaces/`. Writes are blocked on `@main`, `.git/` internals, and `ro` sub-repositories, while `.devcontainer/` and local `.env` remain editable inside the slot volume.
-- `agent-devcontainers-orchestrator-mcp` embeds `instructions.md` (`<= 15` lines) in `initialize`, exposes `6` `--ro` and `28` `--rw` tools (including `project_clone`) over JSON-RPC 2.0 `stdio`, runs as a thin host client (`--transport unix|docker|wsl|ssh`) that scans local `.devcontainer/` (stripping secrets and rejecting symlinks via `os.Lstat`) and extracts sanitized `ProjectRemoteHint`, and enforces `--holder-prefix <name>` ownership on `acquire`, `release`, `park`, `resume`, and `slot_exec`.
+- `agent-devcontainers-orchestrator-mcp` embeds `instructions.md` (`<= 15` lines) in `initialize` and exposes `8` `--ro` and `23` `--rw` tools over JSON-RPC 2.0 `stdio`.
+  It loads local `profile.json` and `0600` secret files, strips `.devcontainer/` secrets via `os.Lstat`, and enforces `--holder-prefix <name>` ownership.
 - `agent-devcontainers-orchestrator-mcp` stores `lease_token` strictly inside its `stdio` session memory, injects it automatically on `slot_exec`, and omits `lease_token` from LLM tool schemas and tool responses.
 
 ### 9.2 Quotas, Activity Leases, Delivery, and `rescue`
@@ -183,7 +192,7 @@ Both CLI commands and `agent-devcontainers-orchestrator-mcp` resolve `--project`
 - Leases expire only on inactivity (`idle_limit` default `2h`, reset by `exec`, `fs`, or container `CPU > 5%`). `--ephemeral` sets `idle_limit` to `15m` and skips `rescue` archiving.
 - `release` verifies clean working trees and commit delivery across main and `rw` sub-repositories, detecting GitHub Squash and Merge via `git merge-tree --write-tree` and merged PR `headRefOid`.
 - *Fast clean* archives idle non-ephemeral slots into `commits.bundle`, `changes.patch`, `new-files.tar`, and `meta.json`.
-- *Slow clean* runs hourly using strictly the archive project's own credentials (skipping locked `pin-vault` projects without deletion).
+- *Slow clean* runs hourly using each archive's non-secret RAM `ProjectProfile`, skipping `file`-mode and locked `ram` archives without deletion.
 - `resume` validates tar headers in Go (rejecting `..`, absolute paths, symlinks, hardlinks, device nodes, and `.git/` writes) before restoring with atomic rollback.
 - `rescue inspect`, `rescue annotate`, and `rescue purge` expose archive data to external LLMs without calling any LLM inside `devcontainer-orchestrator`.
 
