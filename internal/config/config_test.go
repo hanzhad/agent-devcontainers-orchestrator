@@ -1,14 +1,17 @@
 package config
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"gopkg.in/yaml.v3"
 
@@ -473,17 +476,36 @@ func TestDiscoverReturnsDevcontainerMissing(t *testing.T) {
 
 func TestIsForbiddenDevcontainerSecretPathAndHasDevcontainerJSON(t *testing.T) {
 	forbidden := []string{
+		"profile.json",
+		"agent-devcontainer/profile.json",
+		"PROFILE.JSON.",
+		"secrets/app.pem",
+		"secrets/raw-key",
+		"agent-devcontainer/secrets/app.pem",
+		"agent-devcontainer/secrets/nested/github-token",
+		`agent-devcontainer\SECRETS\key`,
+		"foo.token",
+		"foo.token.",
+		"agent-devcontainer/ci.PAT",
+		"agent-devcontainer/db.secret",
+		"id_rsa",
+		"id_rsa.pub",
+		"agent-devcontainer/id_ed25519",
+		"agent-devcontainer/id_ed25519.pub",
+		"id_ecdsa",
+		"container_signing",
+		"container_signing.pub",
 		".env",
-		"agent.env",
-		"agent-devcontainer/agent.env",
+		"local.env",
+		"agent-devcontainer/local.env",
 		"sub/foo.ENV",
 		".env.local",
 		"sub/.env.production",
 		"certs/id.pem",
 		"keys/priv.key",
 		`agent-devcontainer\app.KEY`,
-		"agent.env.",
-		"agent.env. ",
+		"local.env.",
+		"local.env. ",
 		".env.",
 		".env.local.",
 		"cert.pem.",
@@ -497,10 +519,13 @@ func TestIsForbiddenDevcontainerSecretPathAndHasDevcontainerJSON(t *testing.T) {
 
 	allowed := []string{
 		"devcontainer.json",
+		"agent-devcontainer/devcontainer.json",
 		"Dockerfile",
 		".envrc",
 		"env.txt",
 		"scripts/setup.sh",
+		"id_mapping.sh",
+		"notes.txt",
 	}
 	for _, p := range allowed {
 		if IsForbiddenDevcontainerSecretPath(p) {
@@ -578,10 +603,37 @@ func TestValidateAndSanitizeDevcontainerFiles(t *testing.T) {
 		}
 	}
 
-	// Secret filename rejections -> ERR_CONFIG_VALIDATION.
-	for _, sec := range []string{".env", "agent.env", "agent.env.", ".env.local", "sub/foo.ENV", "id.pem", "cert.pem.", "priv.key", "priv.key."} {
-		if _, err := ValidateAndSanitizeDevcontainerFiles(map[string]string{sec: "SECRET=1"}); !contracts.IsCode(err, contracts.ErrConfigValidation) {
+	// Secret and profile filename rejections -> ERR_CONFIG_VALIDATION with Auth v3 hint.
+	for _, sec := range []string{
+		"profile.json",
+		"agent-devcontainer/profile.json",
+		"secrets/app.pem",
+		"agent-devcontainer/secrets/raw",
+		"foo.token",
+		"ci.pat",
+		"api.secret",
+		"id_rsa",
+		"id_ed25519",
+		"id_ecdsa",
+		"container_signing",
+		".env",
+		"local.env",
+		"local.env.",
+		".env.local",
+		"sub/foo.ENV",
+		"id.pem",
+		"cert.pem.",
+		"priv.key",
+		"priv.key.",
+	} {
+		_, err := ValidateAndSanitizeDevcontainerFiles(map[string]string{sec: "SECRET=1"})
+		ee, ok := contracts.AsEngineError(err)
+		if !ok || ee.Code != contracts.ErrConfigValidation {
 			t.Fatalf("secret %q: expected ERR_CONFIG_VALIDATION, got %v", sec, err)
+		}
+		const wantSecretHint = "Remove profile.json, secrets/, .env*, and key or token files from devcontainer_files; configure identity in .devcontainer/agent-devcontainer/profile.json."
+		if ee.Hint != wantSecretHint {
+			t.Fatalf("secret %q: hint = %q, want %q", sec, ee.Hint, wantSecretHint)
 		}
 	}
 
@@ -633,7 +685,7 @@ func TestComputeDevcontainerSHA256AndReadFilteredDevcontainerDir(t *testing.T) {
 		t.Fatal("expected distinct SHA-256 digests for ab/c vs a/bc")
 	}
 
-	// ReadFilteredDevcontainerDir strips agent.env, .env.*, *.pem, *.key, .git/ so remoteSHA matches clean local map.
+	// ReadFilteredDevcontainerDir strips profile.json, secrets/**, key/token files, .env*, and .git/ so remoteSHA matches clean local map.
 	repo := t.TempDir()
 	missing, err := ReadFilteredDevcontainerDir(repo)
 	if err != nil || len(missing) != 0 {
@@ -641,8 +693,9 @@ func TestComputeDevcontainerSHA256AndReadFilteredDevcontainerDir(t *testing.T) {
 	}
 
 	agentDir := filepath.Join(repo, ".devcontainer", "agent-devcontainer")
+	secretsDir := filepath.Join(agentDir, "secrets")
 	gitSub := filepath.Join(repo, ".devcontainer", ".git")
-	if err := os.MkdirAll(agentDir, 0o755); err != nil {
+	if err := os.MkdirAll(secretsDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.MkdirAll(gitSub, 0o755); err != nil {
@@ -654,17 +707,23 @@ func TestComputeDevcontainerSHA256AndReadFilteredDevcontainerDir(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(repo, ".devcontainer", "Dockerfile"), []byte("FROM alpine\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(agentDir, "agent.env"), []byte("FORGE_AUTH=token\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(agentDir, ".env.local"), []byte("X=1\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(agentDir, "app.pem"), []byte("PEM"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(agentDir, "sign.key"), []byte("KEY"), 0o600); err != nil {
-		t.Fatal(err)
+	for rel, body := range map[string]string{
+		"profile.json":         `{"version":1}`,
+		"secrets/app.pem":      "PEM",
+		"secrets/raw-material": "RAW",
+		"local.env":            "X=1\n",
+		".env.local":           "X=1\n",
+		"app.pem":              "PEM",
+		"sign.key":             "KEY",
+		"bot.token":            "TOK",
+		"ci.pat":               "PAT",
+		"api.secret":           "SEC",
+		"id_ed25519":           "SSH",
+		"container_signing":    "SIGN",
+	} {
+		if err := os.WriteFile(filepath.Join(agentDir, filepath.FromSlash(rel)), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := os.WriteFile(filepath.Join(gitSub, "config"), []byte("git"), 0o644); err != nil {
 		t.Fatal(err)
@@ -694,7 +753,7 @@ func TestComputeDevcontainerSHA256AndReadFilteredDevcontainerDir(t *testing.T) {
 func TestUnpackDevcontainerFiles(t *testing.T) {
 	dest := t.TempDir()
 	files := map[string]string{
-		"devcontainer.json":                  `{"image":"alpine"}`,
+		"devcontainer.json":                    `{"image":"alpine"}`,
 		"agent-devcontainer/devcontainer.json": `{"remoteUser":"vscode"}`,
 	}
 	if err := UnpackDevcontainerFiles(dest, files); err != nil {
@@ -875,5 +934,297 @@ func TestDiscoverRejectsEscapingAndSymlinkComposeFiles(t *testing.T) {
 		}
 	} else if runtime.GOOS != "windows" {
 		t.Fatalf("os.Symlink failed: %v", err)
+	}
+}
+
+func TestProjectProfileJSON_BVAMatrixAndStaticFilterSeam(t *testing.T) {
+	// 1. UTF-8 BOM + CRLF valid "app" profile (string app_id) and lower-bound app_id="1".
+	bomAppJSON := "\xef\xbb\xbf{\r\n" +
+		"  \"version\": 1,\r\n" +
+		"  \"auth\": \"app\",\r\n" +
+		"  \"app_id\": \"123456\",\r\n" +
+		"  \"git_user_name\": \"demo-app[bot]\",\r\n" +
+		"  \"git_user_email\": \"98765432+demo-app[bot]@users.noreply.github.com\",\r\n" +
+		"  \"secret_source\": \"ram\",\r\n" +
+		"  \"secret_key\": \"demo-app_key.v1\"\r\n" +
+		"}\r\n"
+	gotApp, err := contracts.ParseProjectProfileJSON([]byte(bomAppJSON))
+	if err != nil {
+		t.Fatalf("expected UTF-8 BOM + CRLF app profile to pass, got %v", err)
+	}
+	if gotApp.Version != 1 ||
+		gotApp.Auth != "app" ||
+		gotApp.AppID != "123456" ||
+		gotApp.GitUserName != "demo-app[bot]" ||
+		gotApp.GitUserEmail != "98765432+demo-app[bot]@users.noreply.github.com" ||
+		gotApp.SecretSource != "ram" ||
+		gotApp.SecretKey != "demo-app_key.v1" {
+		t.Fatalf("unexpected parsed app profile: %+v", gotApp)
+	}
+
+	minApp, err := contracts.ParseProjectProfileJSON([]byte(`{"version":1,"auth":"app","app_id":"1","git_user_name":"a[bot]","git_user_email":"1+a[bot]@users.noreply.github.com","secret_source":"ram","secret_key":"k"}`))
+	if err != nil || minApp.AppID != "1" {
+		t.Fatalf("expected lower-bound app_id \"1\" to pass, got profile=%+v err=%v", minApp, err)
+	}
+
+	// 2. Valid "token" profiles mixing ram/file sources and non-JWT names/emails ("JoeyJones", "Alice Eyjolfur", "+eyjolfur").
+	validTokJSON := `{"version":1,"auth":"token","git_user_name":"JoeyJones","git_user_email":"7+joey@users.noreply.github.com","secret_source":"ram","secret_key":"pat-1","signing_source":"file","signing_file":"secrets/id_ed25519_agent"}`
+	gotTok, err := contracts.ParseProjectProfileJSON([]byte(validTokJSON))
+	if err != nil {
+		t.Fatalf("expected valid token profile to pass, got %v", err)
+	}
+	if gotTok.Auth != "token" || gotTok.GitUserName != "JoeyJones" || gotTok.SigningSource != "file" || gotTok.SigningFile != "secrets/id_ed25519_agent" {
+		t.Fatalf("unexpected parsed token profile: %+v", gotTok)
+	}
+	eyjNameProf, err := contracts.ParseProjectProfileJSON([]byte(`{"version":1,"auth":"token","git_user_name":"Alice Eyjolfur","git_user_email":"1+eyjolfur@users.noreply.github.com","secret_source":"ram","secret_key":"eyj-key","signing_source":"ram","signing_key":"eyj-sign"}`))
+	if err != nil || eyjNameProf.GitUserName != "Alice Eyjolfur" || eyjNameProf.GitUserEmail != "1+eyjolfur@users.noreply.github.com" {
+		t.Fatalf("expected Eyjolfur/eyjolfur non-JWT name and email to pass, got prof=%+v err=%v", eyjNameProf, err)
+	}
+
+	// 3. Cross-package static filter alignment: every legal secret_file / signing_file is blocked by IsForbiddenDevcontainerSecretPath.
+	validSecretFiles := []string{
+		"secrets/github-app",
+		"secrets/nested/app.pem",
+		"github-app.pem",
+		"signing.key",
+		"forge.token",
+		"ci.pat",
+		"bot.secret",
+		"id_rsa",
+		"id_ed25519",
+		"id_ed25519_bot",
+		"id_ecdsa",
+	}
+	for _, rel := range validSecretFiles {
+		raw := fmt.Sprintf(`{"version":1,"auth":"token","git_user_name":"Bot","git_user_email":"1+bot@users.noreply.github.com","secret_source":"file","secret_file":%q,"signing_source":"file","signing_file":%q}`, rel, rel)
+		prof, err := contracts.ParseProjectProfileJSON([]byte(raw))
+		if err != nil {
+			t.Fatalf("valid secret_file %q rejected: %v", rel, err)
+		}
+		if !IsForbiddenDevcontainerSecretPath(prof.SecretFile) || !IsForbiddenDevcontainerSecretPath("agent-devcontainer/"+prof.SecretFile) {
+			t.Fatalf("static filter mismatch: accepted secret_file %q was not blocked by IsForbiddenDevcontainerSecretPath", prof.SecretFile)
+		}
+	}
+
+	// 4. Nil profile returns ERR_IDENTITY_MISSING.
+	if err := contracts.ValidateProjectProfile(nil); !contracts.IsCode(err, contracts.ErrIdentityMissing) {
+		t.Fatalf("expected ERR_IDENTITY_MISSING on nil profile, got %v", err)
+	}
+
+	// 5. BVA & hostile rejection matrix -> ERR_INVALID_ARGUMENT.
+	rejectCases := []struct {
+		name string
+		raw  string
+	}{
+		{name: "empty_payload", raw: "   "},
+		{name: "version_L_minus_1_zero", raw: `{"version":0,"auth":"app","app_id":"123","git_user_name":"b","git_user_email":"1+b@users.noreply.github.com","secret_source":"ram","secret_key":"k"}`},
+		{name: "version_L_plus_1_two", raw: `{"version":2,"auth":"app","app_id":"123","git_user_name":"b","git_user_email":"1+b@users.noreply.github.com","secret_source":"ram","secret_key":"k"}`},
+		{name: "unknown_field_installation_id", raw: `{"version":1,"auth":"app","app_id":"123","installation_id":"999","git_user_name":"b","git_user_email":"1+b@users.noreply.github.com","secret_source":"ram","secret_key":"k"}`},
+		{name: "trailing_json_token", raw: `{"version":1,"auth":"app","app_id":"123","git_user_name":"b","git_user_email":"1+b@users.noreply.github.com","secret_source":"ram","secret_key":"k"}{}`},
+		{name: "numeric_app_id_type", raw: `{"version":1,"auth":"app","app_id":123456,"git_user_name":"b","git_user_email":"1+b@users.noreply.github.com","secret_source":"ram","secret_key":"k"}`},
+		{name: "app_id_zero", raw: `{"version":1,"auth":"app","app_id":"0","git_user_name":"b","git_user_email":"1+b@users.noreply.github.com","secret_source":"ram","secret_key":"k"}`},
+		{name: "app_id_leading_zero", raw: `{"version":1,"auth":"app","app_id":"0123","git_user_name":"b","git_user_email":"1+b@users.noreply.github.com","secret_source":"ram","secret_key":"k"}`},
+		{name: "app_id_negative", raw: `{"version":1,"auth":"app","app_id":"-5","git_user_name":"b","git_user_email":"1+b@users.noreply.github.com","secret_source":"ram","secret_key":"k"}`},
+		{name: "app_id_non_numeric", raw: `{"version":1,"auth":"app","app_id":"abc","git_user_name":"b","git_user_email":"1+b@users.noreply.github.com","secret_source":"ram","secret_key":"k"}`},
+		{name: "app_id_missing_in_app_mode", raw: `{"version":1,"auth":"app","git_user_name":"b","git_user_email":"1+b@users.noreply.github.com","secret_source":"ram","secret_key":"k"}`},
+		{name: "app_id_forbidden_in_token_mode", raw: `{"version":1,"auth":"token","app_id":"123","git_user_name":"b","git_user_email":"1+b@users.noreply.github.com","secret_source":"ram","secret_key":"k","signing_source":"ram","signing_key":"s"}`},
+		{name: "invalid_auth_mode", raw: `{"version":1,"auth":"oauth","git_user_name":"b","git_user_email":"1+b@users.noreply.github.com","secret_source":"ram","secret_key":"k"}`},
+		{name: "empty_git_user_name", raw: `{"version":1,"auth":"app","app_id":"123","git_user_name":" ","git_user_email":"1+b@users.noreply.github.com","secret_source":"ram","secret_key":"k"}`},
+		{name: "email_missing_at", raw: `{"version":1,"auth":"app","app_id":"123","git_user_name":"b","git_user_email":"invalid-email","secret_source":"ram","secret_key":"k"}`},
+		{name: "email_control_newline", raw: "{\"version\":1,\"auth\":\"app\",\"app_id\":\"123\",\"git_user_name\":\"b\",\"git_user_email\":\"a@b\\nc\",\"secret_source\":\"ram\",\"secret_key\":\"k\"}"},
+		{name: "inline_pem_marker", raw: `{"version":1,"auth":"app","app_id":"123","git_user_name":"-----BEGIN RSA PRIVATE KEY-----","git_user_email":"1+b@users.noreply.github.com","secret_source":"ram","secret_key":"k"}`},
+		{name: "inline_ghp_token", raw: `{"version":1,"auth":"app","app_id":"123","git_user_name":"b","git_user_email":"1+b@users.noreply.github.com","secret_source":"ram","secret_key":"ghp_1234567890abcdefghij"}`},
+		{name: "inline_github_pat", raw: `{"version":1,"auth":"app","app_id":"123","git_user_name":"b","git_user_email":"1+b@users.noreply.github.com","secret_source":"ram","secret_key":"github_pat_1234567890abcdefghij"}`},
+		{name: "inline_jwt_eyJ", raw: `{"version":1,"auth":"app","app_id":"123","git_user_name":"b","git_user_email":"1+b@users.noreply.github.com","secret_source":"ram","secret_key":"eyJhbGciOiJSUzI1NiJ9"}`},
+		{name: "signing_source_auto_rejected", raw: `{"version":1,"auth":"token","git_user_name":"b","git_user_email":"1+b@users.noreply.github.com","secret_source":"ram","secret_key":"k","signing_source":"auto"}`},
+		{name: "secret_source_auto_rejected", raw: `{"version":1,"auth":"app","app_id":"123","git_user_name":"b","git_user_email":"1+b@users.noreply.github.com","secret_source":"auto","secret_key":"k"}`},
+		{name: "signing_forbidden_in_app_mode", raw: `{"version":1,"auth":"app","app_id":"123","git_user_name":"b","git_user_email":"1+b@users.noreply.github.com","secret_source":"ram","secret_key":"k","signing_source":"ram","signing_key":"s"}`},
+		{name: "ram_with_secret_file", raw: `{"version":1,"auth":"app","app_id":"123","git_user_name":"b","git_user_email":"1+b@users.noreply.github.com","secret_source":"ram","secret_key":"k","secret_file":"secrets/a.pem"}`},
+		{name: "ram_bad_secret_key_chars", raw: `{"version":1,"auth":"app","app_id":"123","git_user_name":"b","git_user_email":"1+b@users.noreply.github.com","secret_source":"ram","secret_key":"bad/key"}`},
+		{name: "file_with_secret_key", raw: `{"version":1,"auth":"app","app_id":"123","git_user_name":"b","git_user_email":"1+b@users.noreply.github.com","secret_source":"file","secret_key":"k","secret_file":"secrets/a.pem"}`},
+		{name: "secret_file_notes_txt_rejected", raw: `{"version":1,"auth":"app","app_id":"123","git_user_name":"b","git_user_email":"1+b@users.noreply.github.com","secret_source":"file","secret_file":"notes.txt"}`},
+		{name: "secret_file_profile_json_rejected", raw: `{"version":1,"auth":"app","app_id":"123","git_user_name":"b","git_user_email":"1+b@users.noreply.github.com","secret_source":"file","secret_file":"profile.json"}`},
+		{name: "secret_file_devcontainer_json_rejected", raw: `{"version":1,"auth":"app","app_id":"123","git_user_name":"b","git_user_email":"1+b@users.noreply.github.com","secret_source":"file","secret_file":"devcontainer.json"}`},
+		{name: "secret_file_parent_traversal", raw: `{"version":1,"auth":"app","app_id":"123","git_user_name":"b","git_user_email":"1+b@users.noreply.github.com","secret_source":"file","secret_file":"../secrets/a.pem"}`},
+		{name: "secret_file_nested_traversal", raw: `{"version":1,"auth":"app","app_id":"123","git_user_name":"b","git_user_email":"1+b@users.noreply.github.com","secret_source":"file","secret_file":"secrets/../notes.txt"}`},
+		{name: "secret_file_absolute", raw: `{"version":1,"auth":"app","app_id":"123","git_user_name":"b","git_user_email":"1+b@users.noreply.github.com","secret_source":"file","secret_file":"/etc/a.pem"}`},
+		{name: "secret_file_drive_prefix", raw: `{"version":1,"auth":"app","app_id":"123","git_user_name":"b","git_user_email":"1+b@users.noreply.github.com","secret_source":"file","secret_file":"C:/secrets/a.pem"}`},
+		{name: "secret_file_backslash", raw: `{"version":1,"auth":"app","app_id":"123","git_user_name":"b","git_user_email":"1+b@users.noreply.github.com","secret_source":"file","secret_file":"secrets\\a.pem"}`},
+		{name: "signing_file_notes_txt_rejected", raw: `{"version":1,"auth":"token","git_user_name":"b","git_user_email":"1+b@users.noreply.github.com","secret_source":"ram","secret_key":"k","signing_source":"file","signing_file":"notes.txt"}`},
+	}
+
+	for _, tc := range rejectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			prof, err := contracts.ParseProjectProfileJSON([]byte(tc.raw))
+			if !contracts.IsCode(err, contracts.ErrInvalidArgument) {
+				t.Fatalf("%s: expected ERR_INVALID_ARGUMENT, got prof=%+v err=%v", tc.name, prof, err)
+			}
+		})
+	}
+}
+
+type fakeAuthProviderV3 struct {
+	contracts.AuthProvider
+	clearedSlots []string
+	clearedAll   int
+}
+
+func (f *fakeAuthProviderV3) LockRAM(_ context.Context, _ string) error { return nil }
+func (f *fakeAuthProviderV3) ValidateProfile(p *contracts.ProjectProfile) error {
+	return contracts.ValidateProjectProfile(p)
+}
+func (f *fakeAuthProviderV3) VerifyProfile(_ context.Context, p *contracts.ProjectProfile, _ *contracts.EphemeralCredentials, _ []string, _ bool) (*contracts.VerifiedIdentity, error) {
+	return &contracts.VerifiedIdentity{Login: "demo-app[bot]", DatabaseID: 42, GitName: p.GitUserName, GitEmail: p.GitUserEmail}, nil
+}
+func (f *fakeAuthProviderV3) InitProfile(_ context.Context, req contracts.ProfileInitRequest) (*contracts.ProfileInitResponse, error) {
+	return &contracts.ProfileInitResponse{
+		Profile: contracts.ProjectProfile{
+			Version:      1,
+			Auth:         req.Auth,
+			AppID:        req.AppID,
+			GitUserName:  "demo-app[bot]",
+			GitUserEmail: "42+demo-app[bot]@users.noreply.github.com",
+			SecretSource: req.SecretSource,
+			SecretKey:    req.SecretKey,
+		},
+		VerifiedLogin:      "demo-app[bot]",
+		VerifiedDatabaseID: 42,
+	}, nil
+}
+func (f *fakeAuthProviderV3) BindSlotCredentials(_ context.Context, _ string, _ string, _ *contracts.ProjectProfile, _ *contracts.EphemeralCredentials) error {
+	return nil
+}
+func (f *fakeAuthProviderV3) ClearSlotCredentials(slotID string) {
+	f.clearedSlots = append(f.clearedSlots, slotID)
+}
+func (f *fakeAuthProviderV3) ClearAllSlotCredentials() { f.clearedAll++ }
+func (f *fakeAuthProviderV3) MintSlotGitToken(_ context.Context, _ string, _ string, _ *contracts.ProjectProfile) (string, time.Time, error) {
+	return "ghs_ephemeral", time.Unix(1700000000, 0).UTC(), nil
+}
+func (f *fakeAuthProviderV3) MintTokenForProfile(_ context.Context, _ *contracts.ProjectProfile, _ *contracts.EphemeralCredentials, _ string) (string, time.Time, error) {
+	return "ghs_clone", time.Unix(1700000000, 0).UTC(), nil
+}
+func (f *fakeAuthProviderV3) ProvisionSlotSigningKey(_ context.Context, _, _, _ string) (string, error) {
+	return "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey", nil
+}
+
+func decodeStrictWire[T any](t *testing.T, raw []byte) T {
+	t.Helper()
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	var out T
+	if err := dec.Decode(&out); err != nil {
+		t.Fatalf("strict decode %T failed: %v", out, err)
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		t.Fatalf("unexpected trailing data decoding %T: %v", out, err)
+	}
+	return out
+}
+
+func TestAuthV3Contracts_WireIPCContextAndInterfaceSeam(t *testing.T) {
+	if string(contracts.ErrIdentityMismatch) != "ERR_IDENTITY_MISMATCH" {
+		t.Fatalf("ErrIdentityMismatch = %q, want ERR_IDENTITY_MISMATCH", contracts.ErrIdentityMismatch)
+	}
+	if string(contracts.ErrIdentityDrift) != "ERR_IDENTITY_DRIFT" {
+		t.Fatalf("ErrIdentityDrift = %q, want ERR_IDENTITY_DRIFT", contracts.ErrIdentityDrift)
+	}
+	if contracts.MethodProfileInit != "profile_init" {
+		t.Fatalf("MethodProfileInit = %q, want profile_init", contracts.MethodProfileInit)
+	}
+
+	// Context carrier round-trip and nil safety.
+	if p, c := contracts.ProfileAuthFromContext(nil); p != nil || c != nil {
+		t.Fatalf("expected nil profile auth from nil ctx, got (%+v, %+v)", p, c)
+	}
+	if p, c := contracts.ProfileAuthFromContext(contracts.WithProfileAuth(context.Background(), nil, nil)); p != nil || c != nil {
+		t.Fatalf("expected nil profile auth when attaching nils, got (%+v, %+v)", p, c)
+	}
+	prof := &contracts.ProjectProfile{
+		Version:      1,
+		Auth:         contracts.AuthModeApp,
+		AppID:        "123456",
+		GitUserName:  "demo-app[bot]",
+		GitUserEmail: "42+demo-app[bot]@users.noreply.github.com",
+		SecretSource: contracts.SecretSourceFile,
+		SecretFile:   "secrets/app.pem",
+	}
+	creds := &contracts.EphemeralCredentials{ForgeSecret: "pem-bytes", SigningPrivateKey: "ssh-bytes"}
+	ctx := contracts.WithProfileAuth(nil, prof, creds)
+	gotProf, gotCreds := contracts.ProfileAuthFromContext(ctx)
+	if gotProf == nil || gotProf.AppID != "123456" || gotCreds == nil || gotCreds.ForgeSecret != "pem-bytes" {
+		t.Fatalf("unexpected context carrier result: prof=%+v creds=%+v", gotProf, gotCreds)
+	}
+
+	// Strict wire round-trips for IPC requests, DoctorCheck.Code, LeaseRecord, and RescueMetadata.
+	acq := decodeStrictWire[contracts.AcquireRequest](t, []byte(`{"holder":"h1","project":"acme/demo-app","profile":{"version":1,"auth":"app","app_id":"123456","git_user_name":"demo-app[bot]","git_user_email":"42+demo-app[bot]@users.noreply.github.com","secret_source":"ram","secret_key":"k"},"credentials":{"forge_secret":"s"}}`))
+	if acq.Profile == nil || acq.Profile.AppID != "123456" || acq.Credentials == nil || acq.Credentials.ForgeSecret != "s" {
+		t.Fatalf("unexpected AcquireRequest wire decode: %+v", acq)
+	}
+	res := decodeStrictWire[contracts.ResumeRequest](t, []byte(`{"slot_id":"slot-1","profile":{"version":1,"auth":"app","app_id":"123456","git_user_name":"demo-app[bot]","git_user_email":"42+demo-app[bot]@users.noreply.github.com","secret_source":"ram","secret_key":"k"},"credentials":{"forge_secret":"s"}}`))
+	if res.Profile == nil || res.Credentials == nil {
+		t.Fatalf("unexpected ResumeRequest wire decode: %+v", res)
+	}
+	docReq := decodeStrictWire[contracts.DoctorRequest](t, []byte(`{"project":"acme/demo-app","live":true,"profile":{"version":1,"auth":"app","app_id":"123456","git_user_name":"demo-app[bot]","git_user_email":"42+demo-app[bot]@users.noreply.github.com","secret_source":"ram","secret_key":"k"},"credentials":{"forge_secret":"s"},"profile_load_error":{"code":"ERR_IDENTITY_MISSING","message":"missing profile.json"}}`))
+	if docReq.ProfileLoadError == nil || docReq.ProfileLoadError.Code != contracts.ErrIdentityMissing {
+		t.Fatalf("unexpected DoctorRequest wire decode: %+v", docReq)
+	}
+	docChk := decodeStrictWire[contracts.DoctorCheck](t, []byte(`{"name":"auth_profile","status":"fail","code":"ERR_IDENTITY_MISMATCH","message":"mismatch","hint":"fix email"}`))
+	if docChk.Code != contracts.ErrIdentityMismatch {
+		t.Fatalf("unexpected DoctorCheck.Code: %+v", docChk)
+	}
+	stReq := decodeStrictWire[contracts.StatusRequest](t, []byte(`{"project":"acme/demo-app","profile":{"version":1,"auth":"app","app_id":"123456","git_user_name":"demo-app[bot]","git_user_email":"42+demo-app[bot]@users.noreply.github.com","secret_source":"ram","secret_key":"k"}}`))
+	if stReq.Profile == nil {
+		t.Fatalf("unexpected StatusRequest wire decode: %+v", stReq)
+	}
+	initReq := decodeStrictWire[contracts.InitRequest](t, []byte(`{"project":"acme/demo-app","profile":{"version":1,"auth":"app","app_id":"123456","git_user_name":"demo-app[bot]","git_user_email":"42+demo-app[bot]@users.noreply.github.com","secret_source":"ram","secret_key":"k"},"credentials":{"forge_secret":"s"}}`))
+	if initReq.Profile == nil || initReq.Credentials == nil {
+		t.Fatalf("unexpected InitRequest wire decode: %+v", initReq)
+	}
+	fsReq := decodeStrictWire[contracts.SlotFSRequest](t, []byte(`{"op":"read","slot_id":"@main","project":"acme/demo-app","profile":{"version":1,"auth":"app","app_id":"123456","git_user_name":"demo-app[bot]","git_user_email":"42+demo-app[bot]@users.noreply.github.com","secret_source":"ram","secret_key":"k"},"credentials":{"forge_secret":"s"}}`))
+	if fsReq.Profile == nil || fsReq.Credentials == nil {
+		t.Fatalf("unexpected SlotFSRequest wire decode: %+v", fsReq)
+	}
+	cloneReq := decodeStrictWire[contracts.ProjectCloneRequest](t, []byte(`{"repo":"acme/demo-app","profile":{"version":1,"auth":"app","app_id":"123456","git_user_name":"demo-app[bot]","git_user_email":"42+demo-app[bot]@users.noreply.github.com","secret_source":"ram","secret_key":"k"},"credentials":{"forge_secret":"s"}}`))
+	if cloneReq.Profile == nil || cloneReq.Credentials == nil {
+		t.Fatalf("unexpected ProjectCloneRequest wire decode: %+v", cloneReq)
+	}
+	piReq := decodeStrictWire[contracts.ProfileInitRequest](t, []byte(`{"project":"acme/demo-app","auth":"app","app_id":"123456","secret_source":"ram","secret_key":"k","credentials":{"forge_secret":"s"},"target_repos":["acme/demo-app"]}`))
+	if piReq.Auth != contracts.AuthModeApp || len(piReq.TargetRepos) != 1 {
+		t.Fatalf("unexpected ProfileInitRequest wire decode: %+v", piReq)
+	}
+
+	var provider contracts.AuthProviderV3 = &fakeAuthProviderV3{}
+	piResp, err := provider.InitProfile(ctx, piReq)
+	if err != nil || piResp.VerifiedDatabaseID != 42 {
+		t.Fatalf("AuthProviderV3.InitProfile failed: resp=%+v err=%v", piResp, err)
+	}
+	provider.ClearSlotCredentials("slot-1")
+	provider.ClearAllSlotCredentials()
+
+	// LeaseRecord and RescueMetadata carry non-secret Profile only and reject embedded secret fields.
+	leaseRec := decodeStrictWire[contracts.LeaseRecord](t, []byte(`{"slot_id":"slot-1","project_key":"12345678","project_label":"demo-app","main_repo_name":"demo-app","state":"active","ephemeral":false,"idle_limit_sec":900,"created_at":"2026-12-21T00:00:00Z","last_activity_at":"2026-12-21T00:00:00Z","workspace_volume":"vol-1","network_name":"net-1","ram_peak_bytes":0,"ram_limit_bytes":1024,"profile":{"version":1,"auth":"app","app_id":"123456","git_user_name":"demo-app[bot]","git_user_email":"42+demo-app[bot]@users.noreply.github.com","secret_source":"ram","secret_key":"k"}}`))
+	if leaseRec.Profile == nil || leaseRec.Profile.AppID != "123456" {
+		t.Fatalf("expected LeaseRecord.Profile round-trip, got %+v", leaseRec)
+	}
+	rescueMeta := decodeStrictWire[contracts.RescueMetadata](t, []byte(`{"archive_id":"arc-1","slot_id":"slot-1","project_key":"12345678","project_label":"demo-app","main_repo_name":"demo-app","created_at":"2026-12-21T00:00:00Z","verified_delivered":false,"profile":{"version":1,"auth":"app","app_id":"123456","git_user_name":"demo-app[bot]","git_user_email":"42+demo-app[bot]@users.noreply.github.com","secret_source":"ram","secret_key":"k"}}`))
+	if rescueMeta.Profile == nil || rescueMeta.Profile.AppID != "123456" {
+		t.Fatalf("expected RescueMetadata.Profile round-trip, got %+v", rescueMeta)
+	}
+
+	for _, secretLeakPayload := range []string{
+		`{"slot_id":"slot-1","credentials":{"forge_secret":"leak"}}`,
+		`{"slot_id":"slot-1","forge_secret":"leak"}`,
+	} {
+		decLease := json.NewDecoder(strings.NewReader(secretLeakPayload))
+		decLease.DisallowUnknownFields()
+		if err := decLease.Decode(&contracts.LeaseRecord{}); err == nil {
+			t.Fatalf("LeaseRecord accepted secret field in %s", secretLeakPayload)
+		}
+		decRescue := json.NewDecoder(strings.NewReader(secretLeakPayload))
+		decRescue.DisallowUnknownFields()
+		if err := decRescue.Decode(&contracts.RescueMetadata{}); err == nil {
+			t.Fatalf("RescueMetadata accepted secret field in %s", secretLeakPayload)
+		}
 	}
 }

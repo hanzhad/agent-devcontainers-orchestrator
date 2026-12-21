@@ -355,10 +355,34 @@ func TestValidatorBlocksSecretsInExtraDevcontainerFiles(t *testing.T) {
 			code: contracts.ErrConfigValidation,
 		},
 		{
-			name: "forbidden_agent_env",
+			name: "forbidden_profile_json",
 			files: map[string]string{
-				"devcontainer.json":              `{"image":"alpine:3.20"}`,
-				"agent-devcontainer/agent.env":   "FORGE_AUTH=token\n",
+				"devcontainer.json":               `{"image":"alpine:3.20"}`,
+				"agent-devcontainer/profile.json": `{"version":1}`,
+			},
+			code: contracts.ErrConfigValidation,
+		},
+		{
+			name: "forbidden_secrets_dir",
+			files: map[string]string{
+				"devcontainer.json":                      `{"image":"alpine:3.20"}`,
+				"agent-devcontainer/secrets/app-key.txt": "raw-material\n",
+			},
+			code: contracts.ErrConfigValidation,
+		},
+		{
+			name: "forbidden_token_and_ssh_key",
+			files: map[string]string{
+				"devcontainer.json":             `{"image":"alpine:3.20"}`,
+				"agent-devcontainer/id_ed25519": "OPENSSH_KEY\n",
+			},
+			code: contracts.ErrConfigValidation,
+		},
+		{
+			name: "forbidden_local_env",
+			files: map[string]string{
+				"devcontainer.json":            `{"image":"alpine:3.20"}`,
+				"agent-devcontainer/local.env": "LOCAL_VAR=1\n",
 			},
 			code: contracts.ErrConfigValidation,
 		},
@@ -381,16 +405,20 @@ func TestValidatorBlocksSecretsInExtraDevcontainerFiles(t *testing.T) {
 		})
 	}
 
-	// 2. ValidateStatic scans unpacked non-JSON/YAML files in .devcontainer/ while ignoring daemon-side agent.env.
+	// 2. ValidateStatic scans unpacked non-JSON/YAML files in .devcontainer/ while stripping profile.json and secrets/.
 	root := t.TempDir()
 	agentDir := filepath.Join(root, ".devcontainer", "agent-devcontainer")
-	if err := os.MkdirAll(agentDir, 0o755); err != nil {
+	secretsDir := filepath.Join(agentDir, "secrets")
+	if err := os.MkdirAll(secretsDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(root, ".devcontainer", "devcontainer.json"), []byte(`{"build":{"dockerfile":"Dockerfile","context":".."}}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(agentDir, "agent.env"), []byte("GH_TOKEN=ghp_1234567890abcdefghij\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(agentDir, "profile.json"), []byte(`{"version":1,"auth":"app","app_id":"123456","git_user_name":"demo-app[bot]","git_user_email":"1+demo-app[bot]@users.noreply.github.com","secret_source":"file","secret_file":"secrets/app.pem"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(secretsDir, "app.pem"), []byte("GH_TOKEN=ghp_1234567890abcdefghij\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	dockerfilePath := filepath.Join(root, ".devcontainer", "Dockerfile")
@@ -404,7 +432,7 @@ func TestValidatorBlocksSecretsInExtraDevcontainerFiles(t *testing.T) {
 		t.Fatalf("Discover failed: %v", err)
 	}
 	if rep, err := v.ValidateStatic(context.Background(), disc); err != nil || !rep.Valid {
-		t.Fatalf("expected clean Dockerfile + stripped agent.env to pass ValidateStatic, got err=%v issues=%+v", err, rep.Issues)
+		t.Fatalf("expected clean Dockerfile + stripped profile.json and secrets/ to pass ValidateStatic, got err=%v issues=%+v", err, rep.Issues)
 	}
 
 	// Add token to Dockerfile -> ValidateStatic must fail with ERR_CONFIG_VALIDATION and line 2.
@@ -454,5 +482,80 @@ func TestValidatorBlocksBuildPathEscapesInValidateStatic(t *testing.T) {
 	rep, err := v.ValidateStatic(context.Background(), disc)
 	if !contracts.IsCode(err, contracts.ErrPathEscape) || rep.Valid {
 		t.Fatalf("expected ERR_PATH_ESCAPE for build.context '../..', got err=%v rep=%+v", err, rep)
+	}
+}
+
+func TestValidatorSecretHintsReferenceProfileJSONWithoutLegacyNames(t *testing.T) {
+	v := NewValidator()
+	loader := config.NewLoader()
+
+	inlineCases := []struct {
+		name     string
+		json     string
+		wantHint string
+	}{
+		{
+			name:     "json_pem_header",
+			json:     `{"image":"alpine:3.20","containerEnv":{"KEY":"-----BEGIN RSA PRIVATE KEY-----\nabc"}}`,
+			wantHint: "Unlock private keys in daemon RAM with auth-unlock or reference a 0600 file in .devcontainer/agent-devcontainer/profile.json.",
+		},
+		{
+			name:     "json_token_prefix",
+			json:     `{"image":"alpine:3.20","containerEnv":{"GH":"ghp_1234567890abcdefghij"}}`,
+			wantHint: "Unlock tokens in daemon RAM with auth-unlock or reference a 0600 file in .devcontainer/agent-devcontainer/profile.json.",
+		},
+		{
+			name:     "json_sensitive_key_literal",
+			json:     `{"image":"alpine:3.20","containerEnv":{"MY_API_SECRET":"plain_secret_value_1234567890"}}`,
+			wantHint: "Reference an environment variable (${VAR}) or configure credentials via .devcontainer/agent-devcontainer/profile.json.",
+		},
+	}
+
+	for _, tc := range inlineCases {
+		t.Run(tc.name, func(t *testing.T) {
+			disc, err := loader.Discover(context.Background(), "", tc.json)
+			if err != nil {
+				t.Fatalf("Discover failed: %v", err)
+			}
+			rep, err := v.ValidateStatic(context.Background(), disc)
+			if !contracts.IsCode(err, contracts.ErrConfigValidation) || rep == nil || len(rep.Issues) == 0 {
+				t.Fatalf("expected ERR_CONFIG_VALIDATION issue, got err=%v rep=%+v", err, rep)
+			}
+			if rep.Issues[0].Hint != tc.wantHint {
+				t.Fatalf("hint = %q, want %q", rep.Issues[0].Hint, tc.wantHint)
+			}
+		})
+	}
+
+	rawCases := []struct {
+		name     string
+		content  string
+		wantHint string
+	}{
+		{
+			name:     "raw_file_pem",
+			content:  "#!/bin/sh\n# -----BEGIN OPENSSH PRIVATE KEY-----\n",
+			wantHint: "Remove private keys from .devcontainer files; configure credentials via auth-unlock and .devcontainer/agent-devcontainer/profile.json.",
+		},
+		{
+			name:     "raw_file_token",
+			content:  "FROM alpine:3.20\nENV TOK=github_pat_1234567890abcdefghij\n",
+			wantHint: "Remove plaintext tokens from .devcontainer files; configure credentials via auth-unlock and .devcontainer/agent-devcontainer/profile.json.",
+		},
+	}
+	for _, tc := range rawCases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := v.ValidateDevcontainerFiles(map[string]string{
+				"devcontainer.json": `{"image":"alpine:3.20"}`,
+				"Dockerfile":        tc.content,
+			})
+			ee, ok := contracts.AsEngineError(err)
+			if !ok || ee.Code != contracts.ErrConfigValidation {
+				t.Fatalf("expected ERR_CONFIG_VALIDATION EngineError, got %v", err)
+			}
+			if ee.Hint != tc.wantHint {
+				t.Fatalf("hint = %q, want %q", ee.Hint, tc.wantHint)
+			}
+		})
 	}
 }
