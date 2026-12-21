@@ -1108,20 +1108,23 @@ func TestProjectProfileJSON_BVAMatrixAndStaticFilterSeam(t *testing.T) {
 	}
 }
 
-type fakeAuthProviderV3 struct {
-	contracts.AuthProvider
+type fakeAuthProvider struct {
 	clearedSlots []string
 	clearedAll   int
 }
 
-func (f *fakeAuthProviderV3) LockRAM(_ context.Context, _ string) error { return nil }
-func (f *fakeAuthProviderV3) ValidateProfile(p *contracts.ProjectProfile) error {
+func (f *fakeAuthProvider) UnlockRAM(_ context.Context, _ contracts.SecretKind, _, _ string) error {
+	return nil
+}
+func (f *fakeAuthProvider) LockRAM(_ context.Context, _ string) error           { return nil }
+func (f *fakeAuthProvider) IsRAMUnlocked(_ contracts.SecretKind, _ string) bool { return true }
+func (f *fakeAuthProvider) ValidateProfile(p *contracts.ProjectProfile) error {
 	return contracts.ValidateProjectProfile(p)
 }
-func (f *fakeAuthProviderV3) VerifyProfile(_ context.Context, p *contracts.ProjectProfile, _ *contracts.EphemeralCredentials, _ []string, _ bool) (*contracts.VerifiedIdentity, error) {
+func (f *fakeAuthProvider) VerifyProfile(_ context.Context, p *contracts.ProjectProfile, _ *contracts.EphemeralCredentials, _ []string, _ bool) (*contracts.VerifiedIdentity, error) {
 	return &contracts.VerifiedIdentity{Login: "demo-app[bot]", DatabaseID: 42, GitName: p.GitUserName, GitEmail: p.GitUserEmail}, nil
 }
-func (f *fakeAuthProviderV3) InitProfile(_ context.Context, req contracts.ProfileInitRequest) (*contracts.ProfileInitResponse, error) {
+func (f *fakeAuthProvider) InitProfile(_ context.Context, req contracts.ProfileInitRequest) (*contracts.ProfileInitResponse, error) {
 	return &contracts.ProfileInitResponse{
 		Profile: contracts.ProjectProfile{
 			Version:      1,
@@ -1136,20 +1139,20 @@ func (f *fakeAuthProviderV3) InitProfile(_ context.Context, req contracts.Profil
 		VerifiedDatabaseID: 42,
 	}, nil
 }
-func (f *fakeAuthProviderV3) BindSlotCredentials(_ context.Context, _ string, _ string, _ *contracts.ProjectProfile, _ *contracts.EphemeralCredentials) error {
+func (f *fakeAuthProvider) BindSlotCredentials(_ context.Context, _ string, _ string, _ *contracts.ProjectProfile, _ *contracts.EphemeralCredentials) error {
 	return nil
 }
-func (f *fakeAuthProviderV3) ClearSlotCredentials(slotID string) {
+func (f *fakeAuthProvider) ClearSlotCredentials(slotID string) {
 	f.clearedSlots = append(f.clearedSlots, slotID)
 }
-func (f *fakeAuthProviderV3) ClearAllSlotCredentials() { f.clearedAll++ }
-func (f *fakeAuthProviderV3) MintSlotGitToken(_ context.Context, _ string, _ string, _ *contracts.ProjectProfile) (string, time.Time, error) {
+func (f *fakeAuthProvider) ClearAllSlotCredentials() { f.clearedAll++ }
+func (f *fakeAuthProvider) MintSlotGitToken(_ context.Context, _ string, _ string, _ *contracts.ProjectProfile) (string, time.Time, error) {
 	return "ghs_ephemeral", time.Unix(1700000000, 0).UTC(), nil
 }
-func (f *fakeAuthProviderV3) MintTokenForProfile(_ context.Context, _ *contracts.ProjectProfile, _ *contracts.EphemeralCredentials, _ string) (string, time.Time, error) {
+func (f *fakeAuthProvider) MintTokenForProfile(_ context.Context, _ *contracts.ProjectProfile, _ *contracts.EphemeralCredentials, _ string) (string, time.Time, error) {
 	return "ghs_clone", time.Unix(1700000000, 0).UTC(), nil
 }
-func (f *fakeAuthProviderV3) ProvisionSlotSigningKey(_ context.Context, _, _, _ string) (string, error) {
+func (f *fakeAuthProvider) ProvisionSlotSigningKey(_ context.Context, _, _, _ string) (string, error) {
 	return "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey", nil
 }
 
@@ -1239,10 +1242,10 @@ func TestAuthV3Contracts_WireIPCContextAndInterfaceSeam(t *testing.T) {
 		t.Fatalf("unexpected ProfileInitRequest wire decode: %+v", piReq)
 	}
 
-	var provider contracts.AuthProviderV3 = &fakeAuthProviderV3{}
+	var provider contracts.AuthProvider = &fakeAuthProvider{}
 	piResp, err := provider.InitProfile(ctx, piReq)
 	if err != nil || piResp.VerifiedDatabaseID != 42 {
-		t.Fatalf("AuthProviderV3.InitProfile failed: resp=%+v err=%v", piResp, err)
+		t.Fatalf("AuthProvider.InitProfile failed: resp=%+v err=%v", piResp, err)
 	}
 	provider.ClearSlotCredentials("slot-1")
 	provider.ClearAllSlotCredentials()

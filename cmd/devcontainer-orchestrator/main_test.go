@@ -166,36 +166,38 @@ type fakeAuth struct {
 	unlockedToken string
 }
 
-func (f *fakeAuth) ValidateIdentity(context.Context, string) (string, string, contracts.AuthMode, error) {
-	return "Bot", "bot@example.com", contracts.AuthModeToken, nil
-}
-func (f *fakeAuth) ResolveAuthConfig(_ context.Context, _ string, projectKey string) (*contracts.ProjectAuthConfig, error) {
-	return &contracts.ProjectAuthConfig{
-		GitUserName:   "Bot",
-		GitUserEmail:  "bot@example.com",
-		AuthMode:      contracts.AuthModeToken,
-		SecretSource:  contracts.SecretSourceRAM,
-		SecretKey:     projectKey,
-		SigningSource: contracts.SigningSourceRAM,
-	}, nil
-}
 func (f *fakeAuth) UnlockRAM(_ context.Context, kind contracts.SecretKind, key string, tok string) error {
 	f.unlockedKind = kind
 	f.unlockedKey = key
 	f.unlockedToken = tok
 	return nil
 }
+func (f *fakeAuth) LockRAM(context.Context, string) error { return nil }
 func (f *fakeAuth) IsRAMUnlocked(kind contracts.SecretKind, key string) bool {
 	return f.unlockedToken != "" && f.unlockedKind == kind && (key == "" || f.unlockedKey == key)
 }
-func (f *fakeAuth) MintGitToken(context.Context, string, string) (string, error) {
-	return "tok", nil
+func (f *fakeAuth) ValidateProfile(p *contracts.ProjectProfile) error {
+	return contracts.ValidateProjectProfile(p)
 }
-func (f *fakeAuth) ProvisionSigningKey(context.Context, string, string, string, string) (string, error) {
+func (f *fakeAuth) VerifyProfile(_ context.Context, p *contracts.ProjectProfile, _ *contracts.EphemeralCredentials, _ []string, _ bool) (*contracts.VerifiedIdentity, error) {
+	return &contracts.VerifiedIdentity{Login: "bot", DatabaseID: 1, GitName: p.GitUserName, GitEmail: p.GitUserEmail}, nil
+}
+func (f *fakeAuth) InitProfile(context.Context, contracts.ProfileInitRequest) (*contracts.ProfileInitResponse, error) {
+	return &contracts.ProfileInitResponse{}, nil
+}
+func (f *fakeAuth) BindSlotCredentials(context.Context, string, string, *contracts.ProjectProfile, *contracts.EphemeralCredentials) error {
+	return nil
+}
+func (f *fakeAuth) ClearSlotCredentials(string) {}
+func (f *fakeAuth) ClearAllSlotCredentials()    {}
+func (f *fakeAuth) MintSlotGitToken(context.Context, string, string, *contracts.ProjectProfile) (string, time.Time, error) {
+	return "tok", time.Now().Add(time.Hour), nil
+}
+func (f *fakeAuth) MintTokenForProfile(context.Context, *contracts.ProjectProfile, *contracts.EphemeralCredentials, string) (string, time.Time, error) {
+	return "tok", time.Now().Add(time.Hour), nil
+}
+func (f *fakeAuth) ProvisionSlotSigningKey(context.Context, string, string, string) (string, error) {
 	return "ssh-ed25519 AAAA", nil
-}
-func (f *fakeAuth) DoctorLive(context.Context, string, string) (*contracts.DoctorCheck, error) {
-	return &contracts.DoctorCheck{Name: "forge_live", Status: "ok", Message: "ok"}, nil
 }
 
 type fakeRescue struct{}
@@ -334,12 +336,19 @@ func TestUnixSocketIPC_PermissionsAndCLIRoundTrip(t *testing.T) {
 	hasOwnerTTY = func() bool { return true }
 	defer func() { hasOwnerTTY = origTTY }()
 
-	// auth-unlock reads token from stdin for --project
+	// auth-unlock reads token from stdin for --project via local profile.json
+	projDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(projDir, ".devcontainer", "agent-devcontainer"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(projDir, ".devcontainer", "agent-devcontainer", "profile.json"), []byte(`{"version":1,"auth":"app","app_id":"123","git_user_name":"b[bot]","git_user_email":"1+b[bot]@users.noreply.github.com","secret_source":"ram","secret_key":"demo-forge"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	out.Reset()
 	code, err = runCLIWithClient(ctx, []string{
-		"auth-unlock", "--socket", sockPath, "--project", "demo",
+		"auth-unlock", "--socket", sockPath, "--project", projDir,
 	}, nil, strings.NewReader("ghp_secret123456\n"), &out, &errOut)
-	if err != nil || code != 0 || authMock.unlockedToken != "ghp_secret123456" || authMock.unlockedKind != contracts.SecretKindForge || authMock.unlockedKey != "12345678" {
+	if err != nil || code != 0 || authMock.unlockedToken != "ghp_secret123456" || authMock.unlockedKind != contracts.SecretKindForge || authMock.unlockedKey != "demo-forge" {
 		t.Fatalf("auth-unlock --project failed: code=%d err=%v kind=%q key=%q tok=%q", code, err, authMock.unlockedKind, authMock.unlockedKey, authMock.unlockedToken)
 	}
 
@@ -1044,8 +1053,13 @@ func TestWiring_ProjectTokenResolver(t *testing.T) {
 	if err := os.MkdirAll(localProj, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := handlers.Project.ResolveIdentity(ctx, localProj); err != nil {
+	idLocal, err := handlers.Project.ResolveIdentity(ctx, localProj)
+	if err != nil {
 		t.Fatal(err)
+	}
+	missingKeyPayload, _ := json.Marshal(contracts.AuthUnlockRequest{Project: localProj, Kind: contracts.SecretKindForge, Token: rsaPEM})
+	if _, mErr := dispatchIPC(ctx, ctx, handlers, contracts.IPCRequest{Method: contracts.MethodAuthUnlock, Payload: missingKeyPayload}); !contracts.IsCode(mErr, contracts.ErrIdentityMissing) || handlers.Auth.IsRAMUnlocked(contracts.SecretKindForge, idLocal.ProjectKey) {
+		t.Fatalf("expected MethodAuthUnlock without Key to fail with ERR_IDENTITY_MISSING without unlocking ProjectKey, got %v", mErr)
 	}
 	unlockPayload, _ := json.Marshal(contracts.AuthUnlockRequest{
 		Key:     "acme-ram-key",
@@ -2080,14 +2094,10 @@ func TestCLI_ProfileInitColdCloneAuthUnlockAndOperatorProfile(t *testing.T) {
 		t.Fatalf("expected app-mode signing auth-unlock to fail fast with ErrInvalidArgument, got code=%d err=%v", code, err)
 	}
 
-	// Transitional fallback when local profile.json is absent.
+	// Missing local profile.json rejects auth-unlock --project with ErrIdentityMissing without calling daemon.
 	emptyRepo := t.TempDir()
-	code, err = runCLIWithClient(ctx, []string{"auth-unlock", "--project", emptyRepo, "--json"}, client, strings.NewReader("fallback-secret\n"), &uOut, &uErr)
-	if err != nil || code != 0 {
-		t.Fatalf("transitional auth-unlock fallback failed: code=%d err=%v", code, err)
-	}
-	if uReq := client.lastReq.(contracts.AuthUnlockRequest); uReq.Key != "" || uReq.Project != emptyRepo {
-		t.Fatalf("expected transitional Key==\"\" Project==emptyRepo, got %+v", uReq)
+	if code, err = runCLIWithClient(ctx, []string{"auth-unlock", "--project", emptyRepo, "--json"}, client, strings.NewReader("fallback-secret\n"), &uOut, &uErr); code == 0 || !contracts.IsCode(err, contracts.ErrIdentityMissing) || len(client.calls) != prevCalls {
+		t.Fatalf("expected missing profile.json auth-unlock to fail with ErrIdentityMissing, got code=%d err=%v calls=%d/%d", code, err, len(client.calls), prevCalls)
 	}
 
 	// 4. Operator CLI (operator acquire, operator resume, operator status) loads local profile.json.

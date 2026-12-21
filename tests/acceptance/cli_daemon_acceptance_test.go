@@ -5,10 +5,16 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -341,14 +347,14 @@ func TestCLI_InitProjectCreateSyncSetRemoteAndOperatorV1(t *testing.T) {
 	syncReq := contracts.ProjectSyncRequest{
 		Name: "synced-app",
 		Files: map[string]string{
-			"README.md":          "# Synced\n",
-			"src/main.go":        "package main\n",
-			".env":               "SECRET=drop\n",
-			"config/prod.env":    "SECRET=drop2\n",
-			"certs/tls.pem":      "PEM_DROP\n",
-			"certs/private.key":  "KEY_DROP\n",
-			".git/config":        "GIT_DROP\n",
-			"sub/.git/HEAD":      "GIT_DROP2\n",
+			"README.md":         "# Synced\n",
+			"src/main.go":       "package main\n",
+			".env":              "SECRET=drop\n",
+			"config/prod.env":   "SECRET=drop2\n",
+			"certs/tls.pem":     "PEM_DROP\n",
+			"certs/private.key": "KEY_DROP\n",
+			".git/config":       "GIT_DROP\n",
+			"sub/.git/HEAD":     "GIT_DROP2\n",
 		},
 	}
 	syncReqBytes, _ := json.Marshal(syncReq)
@@ -677,11 +683,13 @@ func TestCLI_PoolCPULimitStartupTelemetryAndAcquireEnforcement(t *testing.T) {
 			}
 		}
 
+		ghSrv, edPriv := startAcceptanceFakeGitHub(t)
 		shimDir := setupShims(t, orchestratorBin, volsDir)
 		startDaemonProcess(t, orchestratorBin, projectsRoot, stateDir, sockPath, []string{
 			"PATH=" + shimDir + ":" + os.Getenv("PATH"),
 			"DOCKER_BIN=" + filepath.Join(shimDir, "docker"),
 			"POOL_CPU_LIMIT=4.5",
+			"ADO_GITHUB_API_BASE=" + ghSrv.URL,
 		})
 
 		sockEnv := []string{"DEVCONTAINER_ORCHESTRATOR_SOCKET=" + sockPath}
@@ -716,9 +724,12 @@ func TestCLI_PoolCPULimitStartupTelemetryAndAcquireEnforcement(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(agentDir, "devcontainer.json"), []byte(`{"image":"node:24.11-alpine3.22","hostRequirements":{"cpus":6}}`), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(agentDir, "agent.env"), []byte("GIT_USER_NAME=Tester\nGIT_USER_EMAIL=tester@example.com\nFORGE_AUTH=token\nFORGE_SECRET_SOURCE=ram\n"), 0o600); err != nil {
+		cpuProf := `{"version":1,"auth":"token","git_user_name":"Hanzhad Agent","git_user_email":"agent@hanzhad.example","secret_source":"ram","secret_key":"cpu-pat","signing_source":"ram","signing_key":"cpu-sign"}`
+		if err := os.WriteFile(filepath.Join(agentDir, "profile.json"), []byte(cpuProf), 0o644); err != nil {
 			t.Fatal(err)
 		}
+		_, _, _ = runOperatorCLIWithPTY(t, orchestratorBin, nil, "tok_cpu_test\n", "auth-unlock", "--socket", sockPath, "--key", "cpu-pat", "--json")
+		_, _, _ = runOperatorCLIWithPTY(t, orchestratorBin, nil, edPriv+"\n", "auth-unlock", "--socket", sockPath, "--key", "cpu-sign", "--kind", "signing", "--json")
 
 		acqOut, acqErr, acqCode := runCLIWithEnv(t, orchestratorBin, sockEnv, "", "acquire", "--project", repoDir, "--holder", "cpu-test", "--json")
 		if acqCode == 0 || (!strings.Contains(acqOut, string(contracts.ErrSlotExceedsPoolCPU)) && !strings.Contains(acqErr, string(contracts.ErrSlotExceedsPoolCPU))) {
@@ -765,10 +776,12 @@ func TestTwoAxisAuthUnlockStatusAndDoctor(t *testing.T) {
 		}
 	}
 
+	ghSrv, edPriv := startAcceptanceFakeGitHub(t)
 	shimDir := setupShims(t, orchestratorBin, volsDir)
 	startDaemonProcess(t, orchestratorBin, projectsRoot, stateDir, sockPath, []string{
 		"PATH=" + shimDir + ":" + os.Getenv("PATH"),
 		"DOCKER_BIN=" + filepath.Join(shimDir, "docker"),
+		"ADO_GITHUB_API_BASE=" + ghSrv.URL,
 	})
 
 	sockEnv := []string{"DEVCONTAINER_ORCHESTRATOR_SOCKET=" + sockPath}
@@ -783,27 +796,25 @@ func TestTwoAxisAuthUnlockStatusAndDoctor(t *testing.T) {
 		t.Fatalf("decode project_create: %v (%s)", err, out)
 	}
 
-	envPath := filepath.Join(created.RepoRoot, ".devcontainer", "agent-devcontainer", "agent.env")
+	profPath := filepath.Join(created.RepoRoot, ".devcontainer", "agent-devcontainer", "profile.json")
 
-	// 1. Legacy FORGE_AUTH=ram fails doctor with actionable hint.
-	if err := os.WriteFile(envPath, []byte("GIT_USER_NAME=Dev\nGIT_USER_EMAIL=dev@example.com\nFORGE_AUTH=ram\n"), 0o600); err != nil {
+	// 1. Invalid profile.json auth mode fails doctor with ERR_INVALID_ARGUMENT.
+	if err := os.WriteFile(profPath, []byte(`{"version":1,"auth":"ram","git_user_name":"Dev","git_user_email":"dev@example.com","secret_source":"ram","secret_key":"k"}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	_ = os.Chmod(envPath, 0o600)
-	docOut, _, _ := runCLIWithEnv(t, orchestratorBin, sockEnv, "", "doctor", "--project", created.ProjectLabel, "--json")
-	if !strings.Contains(docOut, "Use FORGE_AUTH=token with FORGE_SECRET_SOURCE=ram (default)") {
-		t.Fatalf("expected legacy FORGE_AUTH=ram hint in doctor output, got: %s", docOut)
+	docOut, _, _ := runCLIWithEnv(t, orchestratorBin, sockEnv, "", "doctor", "--project", created.RepoRoot, "--json")
+	if !strings.Contains(docOut, string(contracts.ErrInvalidArgument)) {
+		t.Fatalf("expected ERR_INVALID_ARGUMENT in doctor output, got: %s", docOut)
 	}
 
-	// 2. Named RAM forge key + named RAM signing key.
-	agentEnv := "GIT_USER_NAME=Dev\nGIT_USER_EMAIL=dev@example.com\nFORGE_AUTH=token\nFORGE_SECRET_SOURCE=ram\nFORGE_SECRET_KEY=shared-pat\nGIT_SIGNING_SOURCE=ram\nGIT_SIGNING_KEY=shared-sign\n"
-	if err := os.WriteFile(envPath, []byte(agentEnv), 0o600); err != nil {
+	// 2. Named RAM forge key + named RAM signing key in profile.json.
+	validProf := `{"version":1,"auth":"token","git_user_name":"Hanzhad Agent","git_user_email":"agent@hanzhad.example","secret_source":"ram","secret_key":"shared-pat","signing_source":"ram","signing_key":"shared-sign"}`
+	if err := os.WriteFile(profPath, []byte(validProf), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	_ = os.Chmod(envPath, 0o600)
 
 	// Status before unlock reports locked RAM forge and signing keys.
-	statusOut, stderr, code := runCLIWithEnv(t, orchestratorBin, sockEnv, "", "status", "--project", created.ProjectLabel, "--json")
+	statusOut, stderr, code := runCLIWithEnv(t, orchestratorBin, sockEnv, "", "status", "--project", created.RepoRoot, "--json")
 	if code != 0 {
 		t.Fatalf("status failed (code=%d): %s", code, stderr)
 	}
@@ -820,8 +831,8 @@ func TestTwoAxisAuthUnlockStatusAndDoctor(t *testing.T) {
 		t.Fatalf("unexpected locked project telemetry: %+v", p)
 	}
 
-	// Unlock forge secret via --project (must resolve FORGE_SECRET_KEY=shared-pat) using owner TTY + stdin pipe.
-	unlockOut, stderr, code := runOperatorCLIWithPTY(t, orchestratorBin, nil, "ghp_SharedPatToken12345\n", "auth-unlock", "--socket", sockPath, "--project", created.ProjectLabel, "--json")
+	// Unlock forge secret via --project (resolving secret_key=shared-pat from profile.json) using owner TTY + stdin pipe.
+	unlockOut, stderr, code := runOperatorCLIWithPTY(t, orchestratorBin, nil, "ghp_SharedPatToken12345\n", "auth-unlock", "--socket", sockPath, "--project", created.RepoRoot, "--json")
 	if code != 0 {
 		t.Fatalf("auth-unlock --project failed (code=%d): %s", code, stderr)
 	}
@@ -834,7 +845,7 @@ func TestTwoAxisAuthUnlockStatusAndDoctor(t *testing.T) {
 	}
 
 	// Unlock signing secret via --key --kind signing.
-	signUnlockOut, stderr, code := runOperatorCLIWithPTY(t, orchestratorBin, nil, "-----BEGIN OPENSSH PRIVATE KEY-----\ndummy\n-----END OPENSSH PRIVATE KEY-----\n", "auth-unlock", "--socket", sockPath, "--key", "shared-sign", "--kind", "signing", "--json")
+	signUnlockOut, stderr, code := runOperatorCLIWithPTY(t, orchestratorBin, nil, edPriv+"\n", "auth-unlock", "--socket", sockPath, "--key", "shared-sign", "--kind", "signing", "--json")
 	if code != 0 {
 		t.Fatalf("auth-unlock --key --kind signing failed (code=%d): %s", code, stderr)
 	}
@@ -847,7 +858,7 @@ func TestTwoAxisAuthUnlockStatusAndDoctor(t *testing.T) {
 	}
 
 	// Status after unlock reports both unlocked.
-	statusOut, stderr, code = runCLIWithEnv(t, orchestratorBin, sockEnv, "", "status", "--project", created.ProjectLabel, "--json")
+	statusOut, stderr, code = runCLIWithEnv(t, orchestratorBin, sockEnv, "", "status", "--project", created.RepoRoot, "--json")
 	if code != 0 {
 		t.Fatalf("status after unlock failed (code=%d): %s", code, stderr)
 	}
@@ -859,11 +870,70 @@ func TestTwoAxisAuthUnlockStatusAndDoctor(t *testing.T) {
 		t.Fatalf("expected ram_unlocked=true and signing_unlocked=true, got %+v", p)
 	}
 
-	// Doctor reports all 2-axis fields cleanly.
-	docOut, _, _ = runCLIWithEnv(t, orchestratorBin, sockEnv, "", "doctor", "--project", created.ProjectLabel, "--json")
+	// Doctor reports all 2-axis Auth v3 fields cleanly.
+	docOut, _, _ = runCLIWithEnv(t, orchestratorBin, sockEnv, "", "doctor", "--project", created.RepoRoot, "--json")
 	for _, want := range []string{"secret_source=ram", "secret_key=shared-pat", "ram_unlocked=true", "signing_source=ram", "signing_key=shared-sign", "signing_unlocked=true"} {
 		if !strings.Contains(docOut, want) {
 			t.Fatalf("expected %q in doctor output, got: %s", want, docOut)
 		}
 	}
+}
+
+var (
+	accKeyOnce   sync.Once
+	accEdPrivPEM string
+	accEdPubLine string
+)
+
+func startAcceptanceFakeGitHub(t *testing.T) (*httptest.Server, string) {
+	t.Helper()
+	accKeyOnce.Do(func() {
+		pub, priv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			panic(err)
+		}
+		wU32 := func(b *bytes.Buffer, v uint32) { var r [4]byte; binary.BigEndian.PutUint32(r[:], v); b.Write(r[:]) }
+		wStr := func(b *bytes.Buffer, d []byte) { wU32(b, uint32(len(d))); b.Write(d) }
+		var pubBuf, privSec, full bytes.Buffer
+		wStr(&pubBuf, []byte("ssh-ed25519"))
+		wStr(&pubBuf, pub)
+		pubBlob := pubBuf.Bytes()
+		wU32(&privSec, 0x2468ace0)
+		wU32(&privSec, 0x2468ace0)
+		wStr(&privSec, []byte("ssh-ed25519"))
+		wStr(&privSec, pub)
+		wStr(&privSec, priv)
+		wStr(&privSec, []byte("acc-test"))
+		for i, pad := 1, (8-(privSec.Len()%8))%8; i <= pad; i++ {
+			privSec.WriteByte(byte(i))
+		}
+		full.WriteString("openssh-key-v1\x00")
+		wStr(&full, []byte("none"))
+		wStr(&full, []byte("none"))
+		wStr(&full, nil)
+		wU32(&full, 1)
+		wStr(&full, pubBlob)
+		wStr(&full, privSec.Bytes())
+		accEdPrivPEM = string(pem.EncodeToMemory(&pem.Block{Type: "OPENSSH PRIVATE KEY", Bytes: full.Bytes()}))
+		accEdPubLine = "ssh-ed25519 " + base64.StdEncoding.EncodeToString(pubBlob) + " acc-test"
+	})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		authHdr := strings.TrimSpace(r.Header.Get("Authorization"))
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/user":
+			if !strings.HasPrefix(authHdr, "Bearer ") || strings.TrimSpace(strings.TrimPrefix(authHdr, "Bearer ")) == "" {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"message":"Bad credentials"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"id":7001,"login":"hanzhad-agent","name":"Hanzhad Agent","email":"agent@hanzhad.example"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/users/hanzhad-agent/ssh_signing_keys":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{"id": 1, "key": accEdPubLine}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv, accEdPrivPEM
 }
