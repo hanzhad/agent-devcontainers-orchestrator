@@ -308,21 +308,21 @@ func scanJSONForSecretsAndSockets(v any, keyPath, file string, raw []byte, repor
 
 func validateRunArgsSlice(args []string, file string, line int, report *contracts.ValidationReport) {
 	forbiddenExact := map[string]string{
-		"--privileged":    "privileged execution is forbidden",
-		"--volumes-from":  "volumes-from is forbidden in runArgs",
-		"-v":              "bind mounts (-v) are forbidden in runArgs",
-		"--volume":        "bind mounts (--volume) are forbidden in runArgs",
-		"--mount":         "custom mounts (--mount) are forbidden in runArgs",
-		"--cap-add":       "cap-add is forbidden in runArgs",
-		"--security-opt":  "security-opt is forbidden in runArgs",
-		"--device":        "host devices are forbidden in runArgs",
-		"--net":           "network flags are forbidden in runArgs",
-		"--network":       "network flags are forbidden in runArgs",
-		"--pid":           "PID namespace sharing is forbidden in runArgs",
-		"--ipc":           "IPC namespace sharing is forbidden in runArgs",
-		"--uts":           "UTS namespace sharing is forbidden in runArgs",
-		"--userns":        "user namespace sharing is forbidden in runArgs",
-		"--cgroupns":      "cgroup namespace sharing is forbidden in runArgs",
+		"--privileged":   "privileged execution is forbidden",
+		"--volumes-from": "volumes-from is forbidden in runArgs",
+		"-v":             "bind mounts (-v) are forbidden in runArgs",
+		"--volume":       "bind mounts (--volume) are forbidden in runArgs",
+		"--mount":        "custom mounts (--mount) are forbidden in runArgs",
+		"--cap-add":      "cap-add is forbidden in runArgs",
+		"--security-opt": "security-opt is forbidden in runArgs",
+		"--device":       "host devices are forbidden in runArgs",
+		"--net":          "network flags are forbidden in runArgs",
+		"--network":      "network flags are forbidden in runArgs",
+		"--pid":          "PID namespace sharing is forbidden in runArgs",
+		"--ipc":          "IPC namespace sharing is forbidden in runArgs",
+		"--uts":          "UTS namespace sharing is forbidden in runArgs",
+		"--userns":       "user namespace sharing is forbidden in runArgs",
+		"--cgroupns":     "cgroup namespace sharing is forbidden in runArgs",
 	}
 	forbiddenPrefix := []string{
 		"--privileged=",
@@ -843,13 +843,13 @@ func validateSecretKV(key, val, file string, line int, keyPath string, report *c
 	if pemHeaderRe.MatchString(trimmed) {
 		addIssue(report, file, line, keyPath,
 			"plaintext private key material is forbidden in config files",
-			"Store private keys in .devcontainer/agent-devcontainer/*.pem (chmod 0600) or use pin-vault.")
+			"Unlock private keys in daemon RAM with auth-unlock or reference a 0600 file in .devcontainer/agent-devcontainer/profile.json.")
 		return
 	}
 	if tokenPrefixRe.MatchString(trimmed) {
 		addIssue(report, file, line, keyPath,
 			"plaintext token literal is forbidden in config files",
-			"Move tokens into agent.env (chmod 0600) or RAM pin-vault.")
+			"Unlock tokens in daemon RAM with auth-unlock or reference a 0600 file in .devcontainer/agent-devcontainer/profile.json.")
 		return
 	}
 
@@ -865,7 +865,7 @@ func validateSecretKV(key, val, file string, line int, keyPath string, report *c
 	if isSensitiveKey && len(trimmed) >= 20 && !envVarRefRe.MatchString(trimmed) && !strings.Contains(trimmed, "${") {
 		addIssue(report, file, line, keyPath,
 			fmt.Sprintf("plaintext secret value under key %q is forbidden", key),
-			"Reference an environment variable (${VAR}) or move the secret to agent.env / pin-vault.")
+			"Reference an environment variable (${VAR}) or configure credentials via .devcontainer/agent-devcontainer/profile.json.")
 	}
 }
 
@@ -930,12 +930,12 @@ func scanRawTextForTokensAndPEM(content, filePath string, report *contracts.Vali
 		if pemHeaderRe.MatchString(line) {
 			addIssue(report, filePath, idx+1, "",
 				"plaintext private key material is forbidden in devcontainer files",
-				"Remove private keys from .devcontainer files; use RAM pin-vault or agent.env on the daemon.")
+				"Remove private keys from .devcontainer files; configure credentials via auth-unlock and .devcontainer/agent-devcontainer/profile.json.")
 		}
 		if tokenPrefixRe.MatchString(line) {
 			addIssue(report, filePath, idx+1, "",
 				"plaintext token literal is forbidden in devcontainer files",
-				"Remove plaintext tokens from .devcontainer files; use RAM pin-vault or agent.env on the daemon.")
+				"Remove plaintext tokens from .devcontainer files; configure credentials via auth-unlock and .devcontainer/agent-devcontainer/profile.json.")
 		}
 	}
 }
