@@ -338,11 +338,6 @@ func (s *remoteADOSession) pushOneSpec(spec string) (string, error) {
 	isForce, isFastForward := plusPrefix || s.optForce, false
 	localHas := func(oid string) bool { _, e := s.cli.runGitBytes("cat-file", "-e", oid+"^{commit}"); return e == nil }
 	if oldRemoteSHA != "" {
-		if !localHas(oldRemoteSHA) {
-			if _, fErr := s.runGitTransport("fetch", "--no-tags", "--no-write-fetch-head", s.smartHTTPURL, oldRemoteSHA); fErr != nil {
-				_, _ = s.runGitTransport("fetch", "--no-tags", "--no-write-fetch-head", s.smartHTTPURL, dst)
-			}
-		}
 		if localHas(oldRemoteSHA) {
 			_, ancErr := s.cli.runGitBytes("merge-base", "--is-ancestor", oldRemoteSHA, localTipSHA)
 			isFastForward = (ancErr == nil)
