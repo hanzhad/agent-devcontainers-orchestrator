@@ -21,8 +21,8 @@ import (
 )
 
 type fakeLeaseMgr struct {
-	blockAcquire chan struct{}
-	acquireCtxCh chan context.Context
+	blockAcquire   chan struct{}
+	acquireCtxCh   chan context.Context
 	lastAcquire    contracts.AcquireRequest
 	lastRelease    contracts.ReleaseRequest
 	lastExec       contracts.ExecRequest
@@ -162,7 +162,7 @@ func (f *fakeAuth) ResolveAuthConfig(_ context.Context, _ string, projectKey str
 		AuthMode:      contracts.AuthModeToken,
 		SecretSource:  contracts.SecretSourceRAM,
 		SecretKey:     projectKey,
-		SigningSource: contracts.SigningSourceAuto,
+		SigningSource: contracts.SigningSourceRAM,
 	}, nil
 }
 func (f *fakeAuth) UnlockRAM(_ context.Context, kind contracts.SecretKind, key string, tok string) error {
@@ -205,7 +205,7 @@ func (fakeRescue) Annotate(_ context.Context, req contracts.RescueAnnotateReques
 	}, nil
 }
 func (fakeRescue) Purge(context.Context, contracts.RescuePurgeRequest) error { return nil }
-func (fakeRescue) RunSlowClean(context.Context) (int, error)               { return 0, nil }
+func (fakeRescue) RunSlowClean(context.Context) (int, error)                 { return 0, nil }
 
 func startTestIPCServer(t *testing.T, handlers *DaemonHandlers) string {
 	t.Helper()
@@ -504,7 +504,6 @@ func TestOperatorSubcommandsAndOwnerRepoFilter(t *testing.T) {
 	}
 }
 
-
 func TestLeaseCheckResolvesOwnerRepoAndCacheDiscovery(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Unix domain sockets tested in Linux container")
@@ -544,7 +543,6 @@ func TestLeaseCheckResolvesOwnerRepoAndCacheDiscovery(t *testing.T) {
 		t.Fatalf("expected resolved project_key deadbeef in LeaseCheck, got %q", leaseMock.lastLeaseCheck.Project)
 	}
 }
-
 
 type fakeCachePruner struct {
 	discovered []*contracts.DevcontainerConfig
@@ -627,13 +625,25 @@ func TestLoadDaemonRuntimeConfig_PoolCPULimitAndDefaults(t *testing.T) {
 }
 
 type noopEngineClient struct {
+	calls      []string
 	lastMethod string
 	lastReq    any
+	respByMeth map[string]any
 }
 
-func (c *noopEngineClient) Call(_ context.Context, method string, req any, _ any) error {
+func (c *noopEngineClient) Call(_ context.Context, method string, req any, resp any) error {
+	c.calls = append(c.calls, method)
 	c.lastMethod = method
 	c.lastReq = req
+	if c.respByMeth != nil {
+		if v, ok := c.respByMeth[method]; ok && resp != nil {
+			b, err := json.Marshal(v)
+			if err != nil {
+				return err
+			}
+			return json.Unmarshal(b, resp)
+		}
+	}
 	return nil
 }
 
@@ -647,6 +657,8 @@ func TestCLISubcommandHelp(t *testing.T) {
 	cases := [][]string{
 		{"--help"},
 		{"-h"},
+		{"profile", "--help"},
+		{"profile", "init", "--help"},
 		{"auth-unlock", "--help"},
 		{"lease-check", "--help"},
 		{"ipc", "--help"},
@@ -1221,8 +1233,11 @@ func TestDoctorChecks_ProfileBackedRepo(t *testing.T) {
 
 func TestContractParity_ActionSpecAndCLIFlags(t *testing.T) {
 	actions := agentapi.Actions()
-	if len(actions) != 22 {
-		t.Fatalf("expected 22 agent actions, got %d", len(actions))
+	if len(actions) != 23 {
+		t.Fatalf("expected 23 agent actions, got %d", len(actions))
+	}
+	if ro := agentapi.ActionsForMode(true); len(ro) != 8 {
+		t.Fatalf("expected 8 read-only agent actions, got %d", len(ro))
 	}
 
 	forbiddenFlags := []string{"socket", "lease-token", "old-text", "new-text", "operator"}
@@ -1272,6 +1287,9 @@ func TestContractParity_ActionSpecAndCLIFlags(t *testing.T) {
 	for _, req := range []contracts.ErrorCode{
 		contracts.ErrDevcontainerMissing,
 		contracts.ErrRAMLocked,
+		contracts.ErrIdentityMissing,
+		contracts.ErrIdentityMismatch,
+		contracts.ErrIdentityDrift,
 		contracts.ErrForeignSession,
 		contracts.ErrSlotBusy,
 		contracts.ErrCASMismatch,
@@ -1482,7 +1500,7 @@ func TestOwnerTTYGuard(t *testing.T) {
 		}
 	}
 
-	// Without owner TTY: auth-unlock with non-empty piped stdin succeeds (simulating pin-vault / docker exec -i).
+	// Without owner TTY: auth-unlock with non-empty piped stdin succeeds (for example via docker exec -i).
 	var out, errOut bytes.Buffer
 	code, err := runCLIWithClient(ctx, []string{
 		"auth-unlock", "--key", "k1", "--json",
@@ -1514,5 +1532,159 @@ func TestOwnerTTYGuard(t *testing.T) {
 	}, client, strings.NewReader("piped-secret-token\n"), &out, &errOut)
 	if err != nil || code != 0 {
 		t.Fatalf("auth-unlock with TTY and piped stdin failed: code=%d err=%v", code, err)
+	}
+}
+
+func TestCLI_ProfileInitColdCloneAuthUnlockAndOperatorProfile(t *testing.T) {
+	ctx := context.Background()
+	wsDir := t.TempDir()
+
+	client := &noopEngineClient{
+		respByMeth: map[string]any{
+			contracts.MethodProfileInit: contracts.ProfileInitResponse{
+				Profile: contracts.ProjectProfile{
+					Version:      1,
+					Auth:         contracts.AuthModeApp,
+					AppID:        "123456",
+					GitUserName:  "demo-app[bot]",
+					GitUserEmail: "42+demo-app[bot]@users.noreply.github.com",
+					SecretSource: contracts.SecretSourceRAM,
+					SecretKey:    "demo-app-key",
+				},
+				VerifiedLogin:      "demo-app[bot]",
+				VerifiedDatabaseID: 42,
+			},
+		},
+	}
+
+	// 1. Both 'profile init' and 'profile_init' route to MethodProfileInit with --auth (and reject --mode).
+	for _, prefix := range [][]string{{"profile", "init"}, {"profile_init"}} {
+		var out, errOut bytes.Buffer
+		args := append(append([]string(nil), prefix...),
+			"--project", wsDir,
+			"--auth", "app",
+			"--app-id", "123456",
+			"--secret-source", "ram",
+			"--secret-key", "demo-app-key",
+			"--json",
+		)
+		code, err := runCLIWithClient(ctx, args, client, strings.NewReader(""), &out, &errOut)
+		if err != nil || code != 0 {
+			t.Fatalf("%v failed: code=%d err=%v stderr=%s", prefix, code, err, errOut.String())
+		}
+		piReq, ok := client.lastReq.(contracts.ProfileInitRequest)
+		if !ok || piReq.Auth != contracts.AuthModeApp || piReq.AppID != "123456" || piReq.SecretKey != "demo-app-key" {
+			t.Fatalf("%v unexpected ProfileInitRequest: %#v", prefix, client.lastReq)
+		}
+	}
+
+	var badOut, badErr bytes.Buffer
+	if code, err := runCLIWithClient(ctx, []string{"profile", "init", "--mode", "app", "--secret-source", "ram", "--secret-key", "k"}, client, strings.NewReader(""), &badOut, &badErr); code == 0 || !contracts.IsCode(err, contracts.ErrInvalidArgument) {
+		t.Fatalf("expected --mode to fail with ErrInvalidArgument, got code=%d err=%v", code, err)
+	}
+
+	// 2. Cold project_clone CLI flags populate ProjectCloneRequest.Profile.
+	var cloneOut, cloneErr bytes.Buffer
+	code, err := runCLIWithClient(ctx, []string{
+		"project_clone",
+		"--repo", "acme/demo-app",
+		"--auth", "app",
+		"--app-id", "789",
+		"--git-user-name", "cold[bot]",
+		"--git-user-email", "7+cold[bot]@users.noreply.github.com",
+		"--secret-source", "ram",
+		"--secret-key", "cold-ram-key",
+		"--json",
+	}, client, strings.NewReader(""), &cloneOut, &cloneErr)
+	if err != nil || code != 0 {
+		t.Fatalf("cold project_clone CLI failed: code=%d err=%v", code, err)
+	}
+	cloneReq, ok := client.lastReq.(contracts.ProjectCloneRequest)
+	if !ok || cloneReq.Profile == nil || cloneReq.Profile.AppID != "789" || cloneReq.Profile.SecretKey != "cold-ram-key" {
+		t.Fatalf("unexpected ProjectCloneRequest: %#v", client.lastReq)
+	}
+
+	// 3. auth-unlock --project <dir> reads local profile.json keys for forge and signing, rejects file mode, and keeps fallback when absent.
+	tokRepo := t.TempDir()
+	tokAgentDir := filepath.Join(tokRepo, ".devcontainer", "agent-devcontainer")
+	if err := os.MkdirAll(tokAgentDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tokProf := `{"version":1,"auth":"token","git_user_name":"Bot","git_user_email":"1+bot@users.noreply.github.com","secret_source":"ram","secret_key":"forge-ram-k","signing_source":"ram","signing_key":"sign-ram-k"}`
+	if err := os.WriteFile(filepath.Join(tokAgentDir, "profile.json"), []byte(tokProf), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var uOut, uErr bytes.Buffer
+	code, err = runCLIWithClient(ctx, []string{"auth-unlock", "--project", tokRepo, "--json"}, client, strings.NewReader("forge-secret\n"), &uOut, &uErr)
+	if err != nil || code != 0 {
+		t.Fatalf("auth-unlock --project forge failed: code=%d err=%v", code, err)
+	}
+	if uReq := client.lastReq.(contracts.AuthUnlockRequest); uReq.Key != "forge-ram-k" || uReq.Kind != contracts.SecretKindForge || uReq.Project != tokRepo {
+		t.Fatalf("unexpected forge AuthUnlockRequest: %+v", uReq)
+	}
+
+	uOut.Reset()
+	code, err = runCLIWithClient(ctx, []string{"auth-unlock", "--project", tokRepo, "--kind", "signing", "--json"}, client, strings.NewReader("sign-secret\n"), &uOut, &uErr)
+	if err != nil || code != 0 {
+		t.Fatalf("auth-unlock --project signing failed: code=%d err=%v", code, err)
+	}
+	if uReq := client.lastReq.(contracts.AuthUnlockRequest); uReq.Key != "sign-ram-k" || uReq.Kind != contracts.SecretKindSigning || uReq.Project != tokRepo {
+		t.Fatalf("unexpected signing AuthUnlockRequest: %+v", uReq)
+	}
+
+	// File-mode profile.json rejects auth-unlock --project on client without calling daemon.
+	fileRepo := t.TempDir()
+	fileAgentDir := filepath.Join(fileRepo, ".devcontainer", "agent-devcontainer")
+	if err := os.MkdirAll(fileAgentDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(fileAgentDir, "profile.json"), []byte(`{"version":1,"auth":"app","app_id":"123","git_user_name":"b[bot]","git_user_email":"1+b[bot]@users.noreply.github.com","secret_source":"file","secret_file":"secrets/app.pem"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	prevCalls := len(client.calls)
+	if code, err = runCLIWithClient(ctx, []string{"auth-unlock", "--project", fileRepo, "--json"}, client, strings.NewReader("secret\n"), &uOut, &uErr); code == 0 || !contracts.IsCode(err, contracts.ErrInvalidArgument) || len(client.calls) != prevCalls {
+		t.Fatalf("expected file-mode auth-unlock to fail fast with ErrInvalidArgument, got code=%d err=%v calls=%d/%d", code, err, len(client.calls), prevCalls)
+	}
+
+	// App-mode profile.json rejects auth-unlock --kind signing on client.
+	if code, err = runCLIWithClient(ctx, []string{"auth-unlock", "--project", wsDir, "--kind", "signing", "--json"}, client, strings.NewReader("secret\n"), &uOut, &uErr); code == 0 || !contracts.IsCode(err, contracts.ErrInvalidArgument) || len(client.calls) != prevCalls {
+		t.Fatalf("expected app-mode signing auth-unlock to fail fast with ErrInvalidArgument, got code=%d err=%v", code, err)
+	}
+
+	// Transitional fallback when local profile.json is absent.
+	emptyRepo := t.TempDir()
+	code, err = runCLIWithClient(ctx, []string{"auth-unlock", "--project", emptyRepo, "--json"}, client, strings.NewReader("fallback-secret\n"), &uOut, &uErr)
+	if err != nil || code != 0 {
+		t.Fatalf("transitional auth-unlock fallback failed: code=%d err=%v", code, err)
+	}
+	if uReq := client.lastReq.(contracts.AuthUnlockRequest); uReq.Key != "" || uReq.Project != emptyRepo {
+		t.Fatalf("expected transitional Key==\"\" Project==emptyRepo, got %+v", uReq)
+	}
+
+	// 4. Operator CLI (operator acquire, operator resume, operator status) loads local profile.json.
+	origTTY := hasOwnerTTY
+	hasOwnerTTY = func() bool { return true }
+	defer func() { hasOwnerTTY = origTTY }()
+
+	if code, err = runCLIWithClient(ctx, []string{"operator", "acquire", "--project", wsDir, "--holder", "op", "--json"}, client, strings.NewReader(""), &uOut, &uErr); err != nil || code != 0 {
+		t.Fatalf("operator acquire failed: code=%d err=%v", code, err)
+	}
+	if acqReq := client.lastReq.(contracts.AcquireRequest); acqReq.Profile == nil || acqReq.Profile.AppID != "123456" {
+		t.Fatalf("operator acquire missing Profile: %+v", acqReq)
+	}
+
+	if code, err = runCLIWithClient(ctx, []string{"operator", "resume", "slot-1", "--project", wsDir, "--holder", "op", "--json"}, client, strings.NewReader(""), &uOut, &uErr); err != nil || code != 0 {
+		t.Fatalf("operator resume failed: code=%d err=%v", code, err)
+	}
+	if resReq := client.lastReq.(contracts.ResumeRequest); resReq.Profile == nil || resReq.Profile.AppID != "123456" {
+		t.Fatalf("operator resume missing Profile: %+v", resReq)
+	}
+
+	if code, err = runCLIWithClient(ctx, []string{"operator", "status", "--project", wsDir, "--json"}, client, strings.NewReader(""), &uOut, &uErr); err != nil || code != 0 {
+		t.Fatalf("operator status failed: code=%d err=%v", code, err)
+	}
+	if stReq := client.lastReq.(contracts.StatusRequest); stReq.Profile == nil || stReq.Profile.AppID != "123456" {
+		t.Fatalf("operator status missing Profile: %+v", stReq)
 	}
 }

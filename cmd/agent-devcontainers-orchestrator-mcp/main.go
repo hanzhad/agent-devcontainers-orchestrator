@@ -126,7 +126,7 @@ func main() {
 	flag.Var(&sshOptsFlag, "ssh-opt", "additional SSH option argument (repeatable)")
 	remoteSocketFlag := flag.String("remote-socket", "", "daemon Unix socket path inside remote/container host")
 	defaultWSRoot, _ := os.Getwd()
-	wsRootFlag := flag.String("workspace-root", defaultWSRoot, "host workspace root for resolving local .devcontainer/ configurations")
+	wsRootFlag := flag.String("workspace-root", defaultWSRoot, "host workspace root for resolving local .devcontainer/ configurations and profile.json")
 	flag.Parse()
 
 	readOnly := *roFlag

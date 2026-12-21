@@ -1,11 +1,13 @@
 # Container Pool Orchestrator
 
-1. Acquire a slot in one call: `acquire(project="owner/repo", holder="...", session_id="...")`.
-2. `acquire`, `init`, and `@main` reads (`read`, `glob`, `grep`, `diff`, `get`) auto-clone and fetch missing repos.
-3. Call `project_clone(repo="owner/repo")` to pre-warm or refresh a repo mirror.
-4. Set `config_source` on `acquire`: `"auto"` (default: use local `.devcontainer/`, else remote), `"local"`, or `"remote"`.
-5. Pass `config_source="remote"` only to ignore local `.devcontainer/` changes explicitly.
-6. Pass `inline_json` alone for an ephemeral sandbox, or with `project` to mount that repo.
-7. Never expect a fallback image: `ERR_DEVCONTAINER_MISSING` means add `.devcontainer/devcontainer.json`, `init`, `inline_json`, or `devcontainer_files`.
-8. On `ERR_RAM_LOCKED`, instruct the user to run `devcontainer-orchestrator auth-unlock --key <key>`.
-9. Use `read`/`edit`/`write`/`put`/`get` for files, `exec` for commands, and `park`/`release` when done.
+1. Run `profile_init(auth="app"|"token", ...)` to verify GitHub identity and write `.devcontainer/agent-devcontainer/profile.json`.
+2. Acquire a slot in one call: `acquire(project="owner/repo", holder="...", session_id="...")`.
+3. `acquire`, `init`, and `@main` reads (`read`, `glob`, `grep`, `diff`, `get`) auto-clone and fetch missing repos.
+4. Call `project_clone(repo="owner/repo", ...)` to pre-warm or cold-clone a repo mirror with explicit profile arguments.
+5. Set `config_source` on `acquire`: `"auto"` (default: local `.devcontainer/`, else remote), `"local"`, or `"remote"`.
+6. Pass `inline_json` alone for a repo-less sandbox, or combine `inline_json` with `project` to mount that repo.
+7. On `ERR_DEVCONTAINER_MISSING`, add `.devcontainer/devcontainer.json`, run `init`, or pass `inline_json` or `devcontainer_files`.
+8. On `ERR_IDENTITY_MISSING` or `ERR_IDENTITY_MISMATCH`, run `profile_init` or `doctor(live=true)` to fix `profile.json`.
+9. On `ERR_RAM_LOCKED`, ask the user to run `devcontainer-orchestrator auth-unlock --key <key>`.
+10. On `ERR_IDENTITY_DRIFT`, push or discard unpushed commits from the previous author before calling `resume`.
+11. Use `read`/`edit`/`write`/`put`/`get` for files, `exec` for commands, and `park`/`release` when done.

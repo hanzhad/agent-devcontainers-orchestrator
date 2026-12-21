@@ -62,6 +62,18 @@ func PrepareAcquireRequest(req contracts.AcquireRequest, workspaceRoot string) (
 	return req, nil
 }
 
+// ResolveClientProjectDir resolves a client project directory from a local path,
+// owner/repo slug, remote URL, or bare project label under workspaceRoot.
+func ResolveClientProjectDir(projectRef string, workspaceRoot string) string {
+	if dir := resolveHostProjectDir(projectRef, workspaceRoot); dir != "" {
+		return dir
+	}
+	if slug, ok := extractOwnerRepoSlug(projectRef); ok {
+		return resolveHostProjectDir(slug, workspaceRoot)
+	}
+	return ""
+}
+
 func resolveHostProjectDir(projectRef string, workspaceRoot string) string {
 	trimmed := strings.TrimSpace(projectRef)
 	if trimmed == "" {
@@ -193,7 +205,7 @@ func scanLocalDevcontainerDir(hostDir string) (map[string]string, error) {
 			).WithLocation(p, 0, "")
 		}
 		if linfo.IsDir() {
-			if strings.EqualFold(linfo.Name(), ".git") {
+			if strings.EqualFold(linfo.Name(), ".git") || strings.TrimRight(strings.ToLower(linfo.Name()), ".") == "secrets" {
 				return filepath.SkipDir
 			}
 			return nil
