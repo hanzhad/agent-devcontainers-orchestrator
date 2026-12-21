@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -22,6 +23,7 @@ const (
 	defaultGitUpstreamBaseURL    = "https://github.com"
 	defaultGitAPIUpstreamBaseURL = "https://api.github.com"
 	prMergeBlockedMessage        = "PR merges are blocked inside slots; use the host merge gate (gate_merge)"
+	maxGitCommitBodyBytes        = 1 << 20
 )
 
 var gitTokenSanitizeRe = regexp.MustCompile(`(gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,}|Authorization:\s*(?:Basic|Bearer)\s+[A-Za-z0-9+/=._-]+)`)
@@ -29,8 +31,10 @@ var gitTokenSanitizeRe = regexp.MustCompile(`(gh[pousr]_[A-Za-z0-9_]{8,}|github_
 type gitPolicyStore struct {
 	mu          sync.RWMutex
 	filePath    string
+	lastInfo    os.FileInfo
 	lastModTime time.Time
 	lastSize    int64
+	mode        contracts.AuthMode
 	rules       map[string]contracts.RepoMode
 }
 
@@ -65,7 +69,9 @@ func (s *gitPolicyStore) reload() {
 		next[key] = r.Mode
 	}
 	s.mu.Lock()
+	s.mode = normalizeGitAuthMode(payload.AuthMode)
 	s.rules = next
+	s.lastInfo = info
 	s.lastModTime = info.ModTime()
 	s.lastSize = info.Size()
 	s.mu.Unlock()
@@ -80,11 +86,22 @@ func (s *gitPolicyStore) maybeReload() {
 		return
 	}
 	s.mu.RLock()
-	unchanged := info.ModTime().Equal(s.lastModTime) && info.Size() == s.lastSize
+	unchanged := s.lastInfo != nil && os.SameFile(info, s.lastInfo) && info.ModTime().Equal(s.lastModTime) && info.Size() == s.lastSize
 	s.mu.RUnlock()
 	if !unchanged {
 		s.reload()
 	}
+}
+
+func (s *gitPolicyStore) authMode() contracts.AuthMode {
+	if s == nil {
+		return ""
+	}
+	s.maybeReload()
+	s.mu.RLock()
+	mode := s.mode
+	s.mu.RUnlock()
+	return mode
 }
 
 func (s *gitPolicyStore) lookup(owner, repo string) (contracts.RepoMode, bool) {
@@ -100,7 +117,7 @@ type gitReverseProxy struct {
 	policy          *gitPolicyStore
 	upstreamBase    *url.URL
 	apiUpstreamBase *url.URL
-	tokenFetcher    func(ctx context.Context) (string, error)
+	tokenFetcher    func(ctx context.Context, ownerRepo string) (string, error)
 	transport       http.RoundTripper
 	apiTransport    http.RoundTripper
 	lookup          func(ctx context.Context, host string) ([]net.IPAddr, error)
@@ -125,12 +142,15 @@ func newGitReverseProxy(cfg ProxyConfig, policy *gitPolicyStore, lookup func(ctx
 		return nil, contracts.WrapError(contracts.ErrInvalidArgument, fmt.Sprintf("invalid git API upstream base URL %q", rawAPIBase), err)
 	}
 
-	fetcher := cfg.GitTokenFetcher
-	if fetcher == nil {
-		sockPath := strings.TrimSpace(cfg.GitTokenSocket)
-		fetcher = func(ctx context.Context) (string, error) {
-			return fetchTokenFromUnixSocket(ctx, sockPath)
+	var fetcher func(ctx context.Context, ownerRepo string) (string, error)
+	if cfg.GitTokenFetcher != nil {
+		fn := cfg.GitTokenFetcher
+		fetcher = func(ctx context.Context, _ string) (string, error) {
+			return fn(ctx)
 		}
+	} else {
+		brokerClient := newTokenBrokerClient(cfg.GitTokenSocket)
+		fetcher = brokerClient.TokenForRepo
 	}
 
 	if lookup == nil {
@@ -204,12 +224,19 @@ func (p *gitReverseProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if isGitPushRequest(rest, r.URL.Query()) && mode != contracts.RepoModeRW {
-		http.Error(w, fmt.Sprintf("push to read-only repository %s/%s is forbidden", owner, strings.TrimSuffix(repo, ".git")), http.StatusForbidden)
-		return
+	if isGitPushRequest(rest, r.URL.Query()) {
+		if p.policy.authMode() == contracts.AuthModeApp {
+			http.Error(w, "direct git-receive-pack push is forbidden in app mode; use git-remote-ado", http.StatusForbidden)
+			return
+		}
+		if mode != contracts.RepoModeRW {
+			http.Error(w, fmt.Sprintf("push to read-only repository %s/%s is forbidden", owner, strings.TrimSuffix(repo, ".git")), http.StatusForbidden)
+			return
+		}
 	}
 
-	token, err := p.tokenFetcher(r.Context())
+	targetRepo := owner + "/" + strings.TrimSuffix(repo, ".git")
+	token, err := p.tokenFetcher(r.Context(), targetRepo)
 	if err != nil {
 		http.Error(w, "git authentication failed: "+redactSecret(err.Error(), token), http.StatusBadGateway)
 		return
@@ -296,8 +323,14 @@ func parseGitHubProxyPath(decodedPath, rawPath string) (owner, repo, rest string
 }
 
 func isGitPushRequest(rest string, query url.Values) bool {
-	if strings.EqualFold(strings.TrimSpace(query.Get("service")), "git-receive-pack") {
-		return true
+	for k, vals := range query {
+		if strings.EqualFold(strings.TrimSpace(k), "service") {
+			for _, v := range vals {
+				if strings.EqualFold(strings.TrimSpace(v), "git-receive-pack") {
+					return true
+				}
+			}
+		}
 	}
 	cleanRest := strings.Trim(strings.ToLower(rest), "/")
 	if cleanRest == "git-receive-pack" || strings.HasSuffix(cleanRest, "/git-receive-pack") || strings.Contains(cleanRest, "/git-receive-pack/") {
@@ -328,9 +361,14 @@ type githubAPIRoute struct {
 	isRepoScoped bool
 	owner        string
 	repo         string
+	rest         []string
 	upstreamPath string
 	readOnlyOnly bool
 	mergeBlocked bool
+}
+
+func (rt githubAPIRoute) isGitCommitsRoot() bool {
+	return len(rt.rest) == 2 && strings.EqualFold(rt.rest[0], "git") && strings.EqualFold(rt.rest[1], "commits")
 }
 
 func (p *gitReverseProxy) serveGitHubAPI(w http.ResponseWriter, r *http.Request) {
@@ -362,7 +400,37 @@ func (p *gitReverseProxy) serveGitHubAPI(w http.ResponseWriter, r *http.Request)
 		}
 	}
 
-	token, err := p.tokenFetcher(r.Context())
+	if p.policy.authMode() == contracts.AuthModeApp && route.isGitCommitsRoot() && !isReadMethod {
+		if r.Method != http.MethodPost {
+			writeAPIErrorJSON(w, http.StatusForbidden, fmt.Sprintf("HTTP method %s is not allowed for this GitHub API endpoint", r.Method))
+			return
+		}
+		var body []byte
+		if r.Body != nil {
+			var readErr error
+			body, readErr = io.ReadAll(io.LimitReader(r.Body, maxGitCommitBodyBytes+1))
+			if readErr != nil {
+				writeAPIErrorJSON(w, http.StatusBadRequest, "read git commit request body failed")
+				return
+			}
+		}
+		if len(body) > maxGitCommitBodyBytes {
+			writeAPIErrorJSON(w, http.StatusRequestEntityTooLarge, "git commit request body exceeds 1 MiB limit")
+			return
+		}
+		if status, msg := validateAppModeCommitPayload(body); status != 0 {
+			writeAPIErrorJSON(w, status, msg)
+			return
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		r.ContentLength = int64(len(body))
+	}
+
+	targetRepo := ""
+	if route.isRepoScoped {
+		targetRepo = route.owner + "/" + strings.TrimSuffix(route.repo, ".git")
+	}
+	token, err := p.tokenFetcher(r.Context(), targetRepo)
 	if err != nil {
 		writeAPIErrorJSON(w, http.StatusBadGateway, "github API authentication failed: "+redactSecret(err.Error(), token))
 		return
@@ -456,7 +524,7 @@ func parseGitHubAPIPath(decodedPath, rawPath string) (githubAPIRoute, bool) {
 
 	owner := strings.TrimSpace(parts[1])
 	repo := strings.TrimSpace(parts[2])
-	if owner == "" || repo == "" {
+	if owner == "" || repo == "" || strings.TrimSuffix(repo, ".git") == "" {
 		return githubAPIRoute{}, false
 	}
 
@@ -471,10 +539,29 @@ func parseGitHubAPIPath(decodedPath, rawPath string) (githubAPIRoute, bool) {
 		}, true
 	}
 
+	readOnlyOnly := false
 	switch rest[0] {
 	case "pulls":
 		if len(rest) >= 3 && (strings.EqualFold(rest[2], "merge") || strings.EqualFold(rest[2], "auto-merge")) {
 			return githubAPIRoute{mergeBlocked: true}, false
+		}
+	case "merges":
+		return githubAPIRoute{mergeBlocked: true}, false
+	case "git":
+		if len(rest) < 2 {
+			return githubAPIRoute{}, false
+		}
+		switch rest[1] {
+		case "ref":
+			readOnlyOnly = true
+		case "blobs", "trees", "commits":
+			if len(rest) > 2 {
+				readOnlyOnly = true
+			}
+		case "refs":
+			// read and write ref operations allowed according to repository mode
+		default:
+			return githubAPIRoute{}, false
 		}
 	case "issues", "commits", "branches", "check-runs", "statuses", "labels", "milestones", "releases", "compare":
 		// allowed repo sub-resources
@@ -490,8 +577,55 @@ func parseGitHubAPIPath(decodedPath, rawPath string) (githubAPIRoute, bool) {
 		isRepoScoped: true,
 		owner:        owner,
 		repo:         repo,
+		rest:         rest,
 		upstreamPath: "/repos/" + strings.Join(parts[1:], "/"),
+		readOnlyOnly: readOnlyOnly,
 	}, true
+}
+
+func validateAppModeCommitPayload(body []byte) (int, string) {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	tok, err := dec.Token()
+	if err != nil {
+		return http.StatusBadRequest, "invalid JSON payload for git commit"
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return http.StatusBadRequest, "git commit payload must be a JSON object"
+	}
+	for dec.More() {
+		kTok, err := dec.Token()
+		if err != nil {
+			return http.StatusBadRequest, "invalid JSON key in git commit payload"
+		}
+		key, ok := kTok.(string)
+		if !ok {
+			return http.StatusBadRequest, "invalid JSON key in git commit payload"
+		}
+		if isForbiddenAppCommitKey(key) {
+			return http.StatusForbidden, fmt.Sprintf("field %q is forbidden on POST /git/commits in app mode", key)
+		}
+		var rawVal json.RawMessage
+		if err := dec.Decode(&rawVal); err != nil {
+			return http.StatusBadRequest, "invalid JSON value in git commit payload"
+		}
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return http.StatusBadRequest, "unterminated JSON object in git commit payload"
+	}
+	if delim, ok := endTok.(json.Delim); !ok || delim != '}' {
+		return http.StatusBadRequest, "unterminated JSON object in git commit payload"
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return http.StatusBadRequest, "unexpected trailing data in git commit payload"
+	}
+	return 0, ""
+}
+
+func isForbiddenAppCommitKey(key string) bool {
+	return strings.EqualFold(key, "author") ||
+		strings.EqualFold(key, "committer") ||
+		strings.EqualFold(key, "signature")
 }
 
 func writeAPIErrorJSON(w http.ResponseWriter, status int, msg string) {

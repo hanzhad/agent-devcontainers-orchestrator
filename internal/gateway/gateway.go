@@ -44,13 +44,14 @@ func (execRunner) Run(ctx context.Context, name string, args ...string) (string,
 
 // Config configures the per-slot egress and port-forwarding gateway Manager.
 type Config struct {
-	EngineImage      string
-	DockerBin        string
-	ExternalNet      string
-	StateDir         string
-	InstanceID       string
-	Runner           CommandRunner
-	GitTokenProvider GitTokenProvider
+	EngineImage          string
+	DockerBin            string
+	ExternalNet          string
+	StateDir             string
+	InstanceID           string
+	Runner               CommandRunner
+	GitTokenProvider     GitTokenProvider
+	GitRepoTokenProvider GitRepoTokenProvider
 }
 
 type dockerMount struct {
@@ -71,8 +72,9 @@ type Manager struct {
 	cachedMounts []dockerMount
 	mountsLoaded bool
 
-	tokenProviderMu sync.RWMutex
-	tokenProvider   GitTokenProvider
+	tokenProviderMu   sync.RWMutex
+	tokenProvider     GitTokenProvider
+	repoTokenProvider GitRepoTokenProvider
 
 	brokersMu sync.Mutex
 	brokers   map[string]*tokenBroker
@@ -96,10 +98,11 @@ func New(cfg Config) *Manager {
 	}
 	instID := contracts.ResolveInstanceID(cfg.InstanceID, cfg.StateDir)
 	return &Manager{
-		cfg:           cfg,
-		instanceID:    instID,
-		tokenProvider: cfg.GitTokenProvider,
-		brokers:       make(map[string]*tokenBroker),
+		cfg:               cfg,
+		instanceID:        instID,
+		tokenProvider:     cfg.GitTokenProvider,
+		repoTokenProvider: cfg.GitRepoTokenProvider,
+		brokers:           make(map[string]*tokenBroker),
 	}
 }
 
@@ -110,14 +113,25 @@ func (m *Manager) SetGitTokenProvider(fn GitTokenProvider) {
 	m.tokenProviderMu.Unlock()
 }
 
-func (m *Manager) mintSlotGitToken(ctx context.Context, slotID string) (string, error) {
+// SetGitRepoTokenProvider configures the per-repository callback used by Unix socket token brokers.
+func (m *Manager) SetGitRepoTokenProvider(fn GitRepoTokenProvider) {
+	m.tokenProviderMu.Lock()
+	m.repoTokenProvider = fn
+	m.tokenProviderMu.Unlock()
+}
+
+func (m *Manager) mintSlotGitToken(ctx context.Context, slotID, targetRepo string) (string, error) {
 	m.tokenProviderMu.RLock()
+	repoFn := m.repoTokenProvider
 	fn := m.tokenProvider
 	m.tokenProviderMu.RUnlock()
-	if fn == nil {
-		return "", contracts.NewError(contracts.ErrAuthFailed, "git token provider is not configured")
+	if repoFn != nil {
+		return repoFn(ctx, slotID, targetRepo)
 	}
-	return fn(ctx, slotID)
+	if fn != nil {
+		return fn(ctx, slotID)
+	}
+	return "", contracts.NewError(contracts.ErrAuthFailed, "git token provider is not configured")
 }
 
 // EnsureTokenBroker starts the per-slot Unix domain socket token broker if not already running.
@@ -141,7 +155,7 @@ func (m *Manager) EnsureTokenBroker(slotID string) (string, error) {
 	}
 	m.brokersMu.Unlock()
 
-	broker, err := startTokenBroker(sockPath, slotID, m.mintSlotGitToken)
+	broker, err := startRepoTokenBroker(sockPath, slotID, m.mintSlotGitToken)
 	if err != nil {
 		return "", err
 	}
@@ -173,6 +187,11 @@ func (m *Manager) StopTokenBroker(slotID string) {
 
 // UpdateGitRepos atomically writes the slot's GitHub reverse-proxy policy file and signals SIGHUP if running.
 func (m *Manager) UpdateGitRepos(ctx context.Context, slotID string, repos []GitRepoRule) error {
+	return m.UpdateGitPolicy(ctx, slotID, "", repos)
+}
+
+// UpdateGitPolicy atomically writes the slot's GitHub reverse-proxy policy file with auth_mode and signals SIGHUP if running.
+func (m *Manager) UpdateGitPolicy(ctx context.Context, slotID string, authMode contracts.AuthMode, repos []GitRepoRule) error {
 	if strings.TrimSpace(slotID) == "" {
 		return contracts.NewError(contracts.ErrInvalidArgument, "slotID is required")
 	}
@@ -182,7 +201,7 @@ func (m *Manager) UpdateGitRepos(ctx context.Context, slotID string, repos []Git
 			return contracts.WrapError(contracts.ErrInternal, "create gateway state dir", err)
 		}
 		policyPath := filepath.Join(gwDir, gitPolicyFileName)
-		if err := writeGitPolicyFile(policyPath, repos); err != nil {
+		if err := writeGitPolicyFileWithMode(policyPath, authMode, repos); err != nil {
 			return contracts.WrapError(contracts.ErrInternal, "write gateway git policy file", err)
 		}
 	}
