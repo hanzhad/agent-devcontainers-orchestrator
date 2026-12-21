@@ -2,7 +2,9 @@ package gateway
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -11,9 +13,9 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
-	"runtime"
 	"syscall"
 	"testing"
 	"time"
@@ -707,5 +709,87 @@ func TestPauseAndResumeGateway_ReleasesAndRecreatesNetwork(t *testing.T) {
 	if !sawDisconnectDev || !sawCreateNet || !sawConnectGW || !sawConnectDev {
 		t.Fatalf("missing expected docker network calls: disconnectDev=%v createNet=%v connectGW=%v connectDev=%v calls=%+v",
 			sawDisconnectDev, sawCreateNet, sawConnectGW, sawConnectDev, calls)
+	}
+}
+func TestGatewayManager_UpdateGitPolicyAndRepoTokenProvider(t *testing.T) {
+	stateDir := t.TempDir()
+	runner := &mockDockerRunner{}
+
+	mgr := New(Config{
+		EngineImage: "devcontainer-orchestrator:test",
+		StateDir:    stateDir,
+		Runner:      runner,
+		GitRepoTokenProvider: func(_ context.Context, slotID, targetRepo string) (string, error) {
+			return fmt.Sprintf("ghs_cfg_%s_%s", slotID, targetRepo), nil
+		},
+	})
+
+	sockPath, err := mgr.EnsureTokenBroker("slot-v3")
+	if err != nil {
+		t.Fatalf("EnsureTokenBroker: %v", err)
+	}
+	defer mgr.StopTokenBroker("slot-v3")
+
+	client := newTokenBrokerClient(sockPath)
+	tok, err := client.TokenForRepo(context.Background(), "acme/demo-app")
+	if err != nil || tok != "ghs_cfg_slot-v3_acme/demo-app" {
+		t.Fatalf("TokenForRepo(config provider) = (%q, %v), want ghs_cfg_slot-v3_acme/demo-app", tok, err)
+	}
+
+	mgr.SetGitRepoTokenProvider(func(_ context.Context, slotID, targetRepo string) (string, error) {
+		if targetRepo == "" {
+			return "ghs_override_primary_" + slotID, nil
+		}
+		return fmt.Sprintf("ghs_override_%s_%s", slotID, targetRepo), nil
+	})
+
+	tokOverride, err := client.TokenForRepo(context.Background(), "acme/secondary")
+	if err != nil || tokOverride != "ghs_override_slot-v3_acme/secondary" {
+		t.Fatalf("TokenForRepo(override provider) = (%q, %v), want ghs_override_slot-v3_acme/secondary", tokOverride, err)
+	}
+	tokEmpty, err := client.TokenForRepo(context.Background(), "")
+	if err != nil || tokEmpty != "ghs_override_primary_slot-v3" {
+		t.Fatalf("TokenForRepo(empty repo) = (%q, %v), want ghs_override_primary_slot-v3", tokEmpty, err)
+	}
+
+	if err := mgr.UpdateGitPolicy(context.Background(), "slot-v3", contracts.AuthModeApp, []GitRepoRule{
+		{Owner: "acme", Repo: "demo-app.git", Mode: contracts.RepoModeRW},
+		{Owner: "acme", Repo: "secondary", Mode: contracts.RepoModeRO},
+	}); err != nil {
+		t.Fatalf("UpdateGitPolicy: %v", err)
+	}
+
+	policyFile := filepath.Join(stateDir, "gateway", "slot-v3", gitPolicyFileName)
+	rawPolicy, err := os.ReadFile(policyFile)
+	if err != nil {
+		t.Fatalf("read git_policy.json: %v", err)
+	}
+	dec := json.NewDecoder(bytes.NewReader(rawPolicy))
+	dec.DisallowUnknownFields()
+	var parsed gitPolicyFilePayload
+	if err := dec.Decode(&parsed); err != nil {
+		t.Fatalf("strict decode git_policy.json failed: %v (raw=%s)", err, string(rawPolicy))
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		t.Fatalf("unexpected trailing data in git_policy.json: %v", err)
+	}
+	if parsed.AuthMode != contracts.AuthModeApp {
+		t.Fatalf("git_policy.json auth_mode = %q, want %q", parsed.AuthMode, contracts.AuthModeApp)
+	}
+	if len(parsed.Repos) != 2 || parsed.Repos[0].Repo != "demo-app" || parsed.Repos[0].Mode != contracts.RepoModeRW || parsed.Repos[1].Repo != "secondary" || parsed.Repos[1].Mode != contracts.RepoModeRO {
+		t.Fatalf("unexpected git_policy.json repos: %+v", parsed.Repos)
+	}
+
+	runner.mu.Lock()
+	calls := append([]recordedCmd(nil), runner.calls...)
+	runner.mu.Unlock()
+	sawHUP := false
+	for _, c := range calls {
+		if strings.Join(c.args, " ") == "kill -s HUP gateway-slot-v3" {
+			sawHUP = true
+		}
+	}
+	if !sawHUP {
+		t.Fatalf("expected UpdateGitPolicy to signal SIGHUP to gateway-slot-v3, calls=%+v", calls)
 	}
 }
