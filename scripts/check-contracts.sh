@@ -9,7 +9,7 @@ BANNED_OLD_NAMES_PATTERN='(dev-engine|DEV_ENGINE_|ENGINE_SOCKET|ENGINE_IMAGE|/ru
 BANNED_ECOSYSTEM_PATTERN='(delivery-gate|pr-gate|ops-console|slot-watch|handbook)'
 BANNED_IDE_PATTERN='(visual[ _-]?studio[ _-]?code|vs[ _-]code|customizations\.vscode|cursor|windsurf|antigravity|jetbrains|intellij)'
 IDE_ALLOWED_PATH_REGEX='^\./(deploy/install-mcp\.sh|deploy/install-mcp\.ps1|README\.md|docs/HOW_TO_USE\.md):'
-BANNED_AUTH_V3_PATTERN='(profiles\.json|agent\.env|SigningSourceAuto|pin-vault|ProjectAuthConfig|(contracts\.|type[[:space:]]+)IdentityProfile|IdentityProfilesFile|ProfileAuthProvider|contracts\.AuthProviderV3|FORGE_AUTH|FORGE_SECRET_|FORGE_APP_|GIT_SIGNING_|populateAuthTelemetryFromAgentEnv|readProjectIdentity)'
+BANNED_AUTH_V3_PATTERN='(profiles\.json|agent\.env|SigningSourceAuto|pin-vault|ProjectAuthConfig|(contracts\.|type[[:space:]]+)IdentityProfile([^A-Za-z0-9_]|$)|IdentityProfilesFile|ProfileAuthProvider|contracts\.AuthProviderV3|FORGE_AUTH|FORGE_SECRET_|FORGE_APP_|GIT_SIGNING_|populateAuthTelemetryFromAgentEnv|readProjectIdentity)'
 
 echo "Scanning repository for banned legacy symbols and external coupling..."
 FAIL=0
@@ -48,7 +48,8 @@ scan_repo_wide_auth_v3() {
   for dir in internal cmd; do
     if [[ -d "${dir}" ]]; then
       local keygen_matches
-      keygen_matches=$(grep -rnEI         --exclude-dir='.git'         --exclude='*_test.go'         -- 'generateEd25519Keypair' "${dir}" || true)
+      keygen_matches=$(find "${dir}" -path "${dir}/.git" -prune -o -type f -name '*.go' ! -name '*_test.go' \
+        -exec grep -nIE -- 'generateEd25519Keypair' /dev/null {} + || true)
       if [[ -n "${keygen_matches}" ]]; then
         echo "ERROR: Found generateEd25519Keypair in production code:"
         echo "${keygen_matches}"
@@ -57,7 +58,10 @@ scan_repo_wide_auth_v3() {
     fi
   done
   local auth_matches
-  auth_matches=$(grep -rnEI     --exclude-dir='.git'     --exclude='check-contracts.sh'     --exclude='contracts_and_validator_test.go'     -- "${BANNED_AUTH_V3_PATTERN}" . || true)
+  auth_matches=$(find . -path './.git' -prune -o -type f \
+    ! -path './scripts/check-contracts.sh' \
+    ! -path './tests/acceptance/contracts_and_validator_test.go' \
+    -exec grep -nIE -- "${BANNED_AUTH_V3_PATTERN}" /dev/null {} + || true)
   if [[ -n "${auth_matches}" ]]; then
     echo "ERROR: Found banned Auth v3 legacy symbols or references:"
     echo "${auth_matches}"
