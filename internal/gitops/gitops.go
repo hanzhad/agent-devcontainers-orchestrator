@@ -157,6 +157,10 @@ func (m *Manager) SetupSlotRepos(
 	if strings.TrimSpace(repoRoot) == "" {
 		return nil, contracts.NewError(contracts.ErrInvalidArgument, "repoRoot is required")
 	}
+	baseRef, err := contracts.ValidateGitBranchRef("base_ref", contracts.BaseRefFromContext(ctx))
+	if err != nil {
+		return nil, err
+	}
 
 	mainName := filepath.Base(filepath.Clean(repoRoot))
 	if mainName == "" || mainName == "." || mainName == "/" {
@@ -207,8 +211,11 @@ func (m *Manager) SetupSlotRepos(
 		remoteUser = resolveProjectRemoteUser(ctx, repoRoot)
 	}
 	mainSlotPath, mainTok := "/workspaces/"+mainName, resolveTokenForRepo(ctx, originURL, token)
-	setupMainScript := buildMainCloneScript(slotID, mainSlotPath, mainName, mainBranch, originURL, userName, userEmail, authMode, remoteUser)
+	setupMainScript := buildMainCloneScript(slotID, mainSlotPath, mainName, mainBranch, baseRef, originURL, userName, userEmail, authMode, remoteUser)
 	if _, stderr, err := m.execInSlot(ctx, slotID, ephemeralTokenEnv(mainTok), []byte(bundleOut), setupMainScript); err != nil {
+		if baseRef != "" && strings.Contains(stderr, "ADO_ERR_REF_NOT_FOUND:") {
+			return nil, contracts.NewError(contracts.ErrRefNotFound, fmt.Sprintf("remote branch %q not found on origin", baseRef))
+		}
 		return nil, contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("clone main repo into slot (%s)", redactToken(strings.TrimSpace(stderr), mainTok)), err)
 	}
 
@@ -217,7 +224,7 @@ func (m *Manager) SetupSlotRepos(
 		Name:      mainName,
 		Path:      mainSlotPath,
 		Mode:      contracts.RepoModeRW,
-		Branch:    mainBranch,
+		Branch:    cmp.Or(baseRef, mainBranch),
 		HasRemote: originURL != "",
 		RemoteURL: originURL,
 	})
@@ -318,17 +325,45 @@ func (m *Manager) InspectSlotRepos(ctx context.Context, slotID string, repos []c
 	return out, nil
 }
 
-// ResetWarmSlot resets clean warm slot repositories to their default branch before reuse.
+// ResetWarmSlot resets clean warm slot repositories to their default branch (or context base_ref) before reuse.
 func (m *Manager) ResetWarmSlot(ctx context.Context, slotID string, repos []contracts.RepoStatus) error {
 	if strings.TrimSpace(slotID) == "" {
 		return contracts.NewError(contracts.ErrInvalidArgument, "slotID is required")
 	}
+	baseRef, err := contracts.ValidateGitBranchRef("base_ref", contracts.BaseRefFromContext(ctx))
+	if err != nil {
+		return err
+	}
 	remoteUser := sanitizedRemoteUser(contracts.RemoteUserFromContext(ctx))
-	for _, repo := range repos {
+	for i, repo := range repos {
 		if repo.Mode == contracts.RepoModeRO {
 			continue
 		}
-		script := fmt.Sprintf(`set -e
+		var script string
+		if i == 0 && baseRef != "" {
+			script = fmt.Sprintf(`set -e
+p=%s
+git -c safe.directory=* -C "$p" reset --hard HEAD >/dev/null
+git -c safe.directory=* -C "$p" clean -fd >/dev/null
+if ! git -c safe.directory=* -C "$p" remote get-url origin >/dev/null 2>&1; then
+  printf 'ADO_ERR_REF_NOT_FOUND:%%s\n' %s >&2
+  exit 42
+fi
+git -c safe.directory=* -C "$p" fetch origin --prune >/dev/null
+if ! git -c safe.directory=* -C "$p" show-ref --verify --quiet %s; then
+  printf 'ADO_ERR_REF_NOT_FOUND:%%s\n' %s >&2
+  exit 42
+fi
+git -c safe.directory=* -C "$p" checkout -B %s %s >/dev/null`,
+				shellQuote(repo.Path),
+				shellQuote(baseRef),
+				shellQuote("refs/remotes/origin/"+baseRef),
+				shellQuote(baseRef),
+				shellQuote(baseRef),
+				shellQuote("origin/"+baseRef),
+			)
+		} else {
+			script = fmt.Sprintf(`set -e
 p=%s
 git -c safe.directory=* -C "$p" reset --hard HEAD >/dev/null
 git -c safe.directory=* -C "$p" clean -fd >/dev/null
@@ -347,11 +382,15 @@ else
   fi
   git -c safe.directory=* -C "$p" reset --hard HEAD >/dev/null
 fi`, shellQuote(repo.Path))
+		}
 		if ownSnippet := preserveRepoOwnershipSnippet(repo.Path, remoteUser); ownSnippet != "" {
 			script += "\n" + ownSnippet
 		}
 
 		if _, stderr, err := m.execInSlot(ctx, slotID, []string{"GIT_TERMINAL_PROMPT=0"}, nil, script); err != nil {
+			if i == 0 && baseRef != "" && strings.Contains(stderr, "ADO_ERR_REF_NOT_FOUND:") {
+				return contracts.NewError(contracts.ErrRefNotFound, fmt.Sprintf("remote branch %q not found on origin", baseRef))
+			}
 			return contracts.WrapError(
 				contracts.ErrInternal,
 				fmt.Sprintf("reset warm slot repo %s (%s)", repo.Name, strings.TrimSpace(stderr)),
@@ -746,7 +785,7 @@ func resolveProjectRemoteUser(ctx context.Context, repoRoot string) string {
 	return ""
 }
 
-func buildMainCloneScript(slotID, slotPath, repoName, branch, originURL, userName, userEmail string, authMode contracts.AuthMode, remoteUser string) string {
+func buildMainCloneScript(slotID, slotPath, repoName, branch, baseRef, originURL, userName, userEmail string, authMode contracts.AuthMode, remoteUser string) string {
 	var b strings.Builder
 	b.WriteString("set -e\n")
 	b.WriteString("cd /\n")
@@ -754,29 +793,54 @@ func buildMainCloneScript(slotID, slotPath, repoName, branch, originURL, userNam
 	b.WriteString("cat > /tmp/.ado_main.bundle\n")
 	b.WriteString(fmt.Sprintf("rm -rf %s\n", shellQuote(slotPath)))
 	b.WriteString(fmt.Sprintf("git clone /tmp/.ado_main.bundle %s >/dev/null\n", shellQuote(slotPath)))
+	if baseRef != "" {
+		b.WriteString(fmt.Sprintf("git -C %s fetch /tmp/.ado_main.bundle 'refs/remotes/origin/*:refs/remotes/origin/*' >/dev/null 2>&1 || true\n", shellQuote(slotPath)))
+	}
 	b.WriteString("rm -f /tmp/.ado_main.bundle\n")
-	b.WriteString(fmt.Sprintf("git -C %s checkout %s >/dev/null 2>&1 || true\n", shellQuote(slotPath), shellQuote(branch)))
-	if originURL != "" {
-		b.WriteString(fmt.Sprintf("git -C %s remote set-url origin %s\n", shellQuote(slotPath), shellQuote(originURL)))
-		// Best-effort freshness sync from origin without modifying the host checkout.
+	if baseRef != "" {
+		if originURL != "" {
+			b.WriteString(fmt.Sprintf("git -C %s remote set-url origin %s\n", shellQuote(slotPath), shellQuote(originURL)))
+			b.WriteString(fmt.Sprintf("git -c safe.directory=* -C %s fetch origin --prune >/dev/null 2>&1 || true\n", shellQuote(slotPath)))
+		} else {
+			b.WriteString(fmt.Sprintf("git -C %s remote remove origin 2>/dev/null || true\n", shellQuote(slotPath)))
+		}
 		b.WriteString(fmt.Sprintf(
-			"if git -c safe.directory=* -C %s fetch origin --prune >/dev/null 2>&1; then\n"+
-				"  if git -c safe.directory=* -C %s show-ref --verify --quiet %s; then\n"+
-				"    if git -c safe.directory=* -C %s merge-base --is-ancestor HEAD %s 2>/dev/null; then\n"+
-				"      git -c safe.directory=* -C %s merge --ff-only %s >/dev/null 2>&1 || true\n"+
-				"    fi\n"+
-				"  fi\n"+
-				"fi\n",
+			"if ! git -c safe.directory=* -C %s show-ref --verify --quiet %s; then\n"+
+				"  echo %s >&2\n"+
+				"  exit 42\n"+
+				"fi\n"+
+				"git -c safe.directory=* -C %s checkout -B %s %s >/dev/null\n",
 			shellQuote(slotPath),
+			shellQuote("refs/remotes/origin/"+baseRef),
+			shellQuote("ADO_ERR_REF_NOT_FOUND:"+baseRef),
 			shellQuote(slotPath),
-			shellQuote("refs/remotes/origin/"+branch),
-			shellQuote(slotPath),
-			shellQuote("origin/"+branch),
-			shellQuote(slotPath),
-			shellQuote("origin/"+branch),
+			shellQuote(baseRef),
+			shellQuote("origin/"+baseRef),
 		))
 	} else {
-		b.WriteString(fmt.Sprintf("git -C %s remote remove origin 2>/dev/null || true\n", shellQuote(slotPath)))
+		b.WriteString(fmt.Sprintf("git -C %s checkout %s >/dev/null 2>&1 || true\n", shellQuote(slotPath), shellQuote(branch)))
+		if originURL != "" {
+			b.WriteString(fmt.Sprintf("git -C %s remote set-url origin %s\n", shellQuote(slotPath), shellQuote(originURL)))
+			// Best-effort freshness sync from origin without modifying the host checkout.
+			b.WriteString(fmt.Sprintf(
+				"if git -c safe.directory=* -C %s fetch origin --prune >/dev/null 2>&1; then\n"+
+					"  if git -c safe.directory=* -C %s show-ref --verify --quiet %s; then\n"+
+					"    if git -c safe.directory=* -C %s merge-base --is-ancestor HEAD %s 2>/dev/null; then\n"+
+					"      git -c safe.directory=* -C %s merge --ff-only %s >/dev/null 2>&1 || true\n"+
+					"    fi\n"+
+					"  fi\n"+
+					"fi\n",
+				shellQuote(slotPath),
+				shellQuote(slotPath),
+				shellQuote("refs/remotes/origin/"+branch),
+				shellQuote(slotPath),
+				shellQuote("origin/"+branch),
+				shellQuote(slotPath),
+				shellQuote("origin/"+branch),
+			))
+		} else {
+			b.WriteString(fmt.Sprintf("git -C %s remote remove origin 2>/dev/null || true\n", shellQuote(slotPath)))
+		}
 	}
 	if authMode == contracts.AuthModeApp {
 		writeAppSigningCleanup(&b, remoteUser)

@@ -1,8 +1,8 @@
 # Container Pool Orchestrator
 
 1. Run `profile_init(auth="app"|"token", ...)` to verify GitHub identity and write `.devcontainer/agent-devcontainer/profile.json`.
-2. Acquire a slot in one call: `acquire(project="owner/repo", holder="...", session_id="...")`.
-3. `acquire`, `init`, and `@main` reads (`read`, `glob`, `grep`, `diff`, `get`) auto-clone and fetch missing repos.
+2. Acquire a slot in one call: `acquire(project="owner/repo", holder="...", session_id="...")`; pass optional `base_ref` to start from a remote branch instead of the default branch.
+3. `acquire`, `init`, and `@main` reads (`read`, `glob`, `grep`, `diff`, `get`) auto-clone and fetch missing repos; pass optional `ref` on `@main` `read`, `glob`, `grep`, or `diff` to inspect a remote branch read-only.
 4. Call `project_clone(repo="owner/repo", ...)` to pre-warm or cold-clone a repo mirror with explicit profile arguments.
 5. Set `config_source` on `acquire`: `"auto"` (default: local `.devcontainer/`, else remote), `"local"`, or `"remote"`.
 6. Pass `inline_json` alone for a repo-less sandbox, or combine `inline_json` with `project` to mount that repo.

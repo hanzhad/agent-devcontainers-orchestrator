@@ -375,6 +375,11 @@ func (m *Manager) Acquire(ctx context.Context, req contracts.AcquireRequest) (*c
 	if holder == "" {
 		return nil, contracts.NewError(contracts.ErrInvalidArgument, "holder is required")
 	}
+	baseRef, err := contracts.ValidateGitBranchRef("base_ref", req.BaseRef)
+	if err != nil {
+		return nil, err
+	}
+	req.BaseRef = baseRef
 
 	if m.Paused() {
 		return nil, contracts.NewError(contracts.ErrPaused, "orchestrator is paused; new acquire requests are disabled")
@@ -623,6 +628,9 @@ func (m *Manager) Acquire(ctx context.Context, req contracts.AcquireRequest) (*c
 		} else if ok {
 			return reusedResp, nil
 		}
+	}
+	if err := m.checkActiveSlotBaseRefConflict(ctx, req.SlotID, req.BaseRef); err != nil {
+		return nil, err
 	}
 
 	idleLimit := m.idleLimitSec
@@ -900,7 +908,7 @@ func (m *Manager) Acquire(ctx context.Context, req contracts.AcquireRequest) (*c
 
 	if m.deps.GitOps != nil && repoRoot != "" {
 		var gitToken string
-		gitCtx := contracts.WithRemoteUser(ctx, remoteUser)
+		gitCtx := contracts.WithBaseRef(contracts.WithRemoteUser(ctx, remoteUser), req.BaseRef)
 		if req.Profile != nil && m.deps.Auth != nil {
 			if primary := firstGitHubSlug(repoSources(repoRoot, req.ProjectRemoteHint, req.Project, additionalRepos)...); req.Profile.Auth == contracts.AuthModeToken || primary != "" {
 				if tok, _, tokErr := m.deps.Auth.MintSlotGitToken(ctx, slotID, primary, req.Profile); tokErr == nil {
@@ -1054,9 +1062,13 @@ func (m *Manager) tryReuseWarmSlotOnce(ctx context.Context, projectKey, holder s
 			revertParked()
 			return nil, false, strings.TrimSpace(req.SlotID) == "", nil
 		}
-		for _, r := range inspected {
+		for i, r := range inspected {
 			if r.Dirty || r.Untracked != 0 {
 				revertParked()
+				if i == 0 && req.BaseRef != "" && strings.TrimSpace(req.SlotID) != "" && (r.Branch == "" || r.Branch != req.BaseRef) {
+					return nil, false, false, contracts.NewError(contracts.ErrDirtyWorkspace, fmt.Sprintf("slot %q has uncommitted changes; cannot switch base_ref to %q", candidate.SlotID, req.BaseRef)).
+						WithHint("Commit, push, or discard uncommitted changes before switching base_ref.")
+				}
 				return nil, false, strings.TrimSpace(req.SlotID) == "", nil
 			}
 		}
@@ -1081,7 +1093,8 @@ func (m *Manager) tryReuseWarmSlotOnce(ctx context.Context, projectKey, holder s
 		m.setWakingProfile(candidate.SlotID, nil)
 	}
 	if m.deps.GitOps != nil && len(candidate.Repos) != 0 {
-		if err := m.deps.GitOps.ResetWarmSlot(contracts.WithRemoteUser(ctx, candidate.RemoteUser), candidate.SlotID, candidate.Repos); err != nil {
+		resetCtx := contracts.WithBaseRef(contracts.WithRemoteUser(ctx, candidate.RemoteUser), req.BaseRef)
+		if err := m.deps.GitOps.ResetWarmSlot(resetCtx, candidate.SlotID, candidate.Repos); err != nil {
 			revertParked()
 			return nil, false, false, err
 		}
@@ -1137,6 +1150,34 @@ func (m *Manager) tryReuseWarmSlotOnce(ctx context.Context, projectKey, holder s
 	m.mu.Unlock()
 
 	return buildAcquireResponse(&cp, true), true, false, nil
+}
+
+func (m *Manager) checkActiveSlotBaseRefConflict(ctx context.Context, slotID, baseRef string) error {
+	if strings.TrimSpace(slotID) == "" || baseRef == "" || m.deps.GitOps == nil {
+		return nil
+	}
+	m.mu.Lock()
+	existing, ok := m.slots[slotID]
+	if !ok || existing.State != contracts.SlotStateActive || len(existing.Repos) == 0 {
+		m.mu.Unlock()
+		return nil
+	}
+	remoteUser := existing.RemoteUser
+	repos := append([]contracts.RepoStatus(nil), existing.Repos...)
+	m.mu.Unlock()
+
+	inspected, err := m.deps.GitOps.InspectSlotRepos(contracts.WithRemoteUser(ctx, remoteUser), slotID, repos, "")
+	if err != nil {
+		return nil
+	}
+	if len(inspected) != 0 {
+		mainRepo := inspected[0]
+		if (mainRepo.Dirty || mainRepo.Untracked != 0) && (mainRepo.Branch == "" || mainRepo.Branch != baseRef) {
+			return contracts.NewError(contracts.ErrDirtyWorkspace, fmt.Sprintf("slot %q has uncommitted changes; cannot switch base_ref to %q", slotID, baseRef)).
+				WithHint("Commit, push, or discard uncommitted changes before switching base_ref.")
+		}
+	}
+	return nil
 }
 
 func (m *Manager) reserveSlotWithQuotaWait(

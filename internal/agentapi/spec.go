@@ -205,6 +205,7 @@ func StableErrorCodes() []contracts.ErrorCode {
 		contracts.ErrTimeout,
 		contracts.ErrCallerCancelled,
 		contracts.ErrProjectNotFound,
+		contracts.ErrRefNotFound,
 		contracts.ErrInvalidArgument,
 		contracts.ErrArchiveInvalid,
 		contracts.ErrEgressDenied,
@@ -255,6 +256,12 @@ var (
 		CLIFlag:     "project",
 		Type:        ParamString,
 		Description: "Project identifier: owner/repo slug (auto-cloned on @main), client path, sticky label, or 8-hex project_key (required when slot_id is '@main')",
+	}
+	paramRefOpt = ParamSpec{
+		Name:        "ref",
+		CLIFlag:     "ref",
+		Type:        ParamString,
+		Description: "Optional remote branch name (without origin/ prefix) to inspect read-only when slot_id is '@main'",
 	}
 )
 
@@ -357,6 +364,7 @@ var catalog = []ActionSpec{
 			paramSessionID,
 			paramRootSessionID,
 			{Name: "slot_id", CLIFlag: "slot", CLIAliases: []string{"slot-id"}, Type: ParamString, Description: "Optional specific slot ID to acquire or reuse"},
+			{Name: "base_ref", CLIFlag: "base-ref", Type: ParamString, Description: "Optional remote branch name (without origin/ prefix) to check out as the slot base instead of the default branch"},
 			{Name: "ephemeral", CLIFlag: "ephemeral", Type: ParamBool, Description: "Use 15m idle limit and skip rescue archive on release/reap"},
 			{Name: "wait", CLIFlag: "wait", Type: ParamBool, Description: "Wait on holder quota notification channel until timeout_sec"},
 			{Name: "timeout_sec", CLIFlag: "timeout", CLIAliases: []string{"timeout-sec"}, Type: ParamInt, Duration: true, Description: "Maximum seconds to wait when wait=true"},
@@ -439,6 +447,7 @@ var catalog = []ActionSpec{
 			{Name: "start_line", CLIFlag: "start-line", Type: ParamInt, Description: "Optional 1-based start line"},
 			{Name: "end_line", CLIFlag: "end-line", Type: ParamInt, Description: "Optional 1-based inclusive end line"},
 			{Name: "max_bytes", CLIFlag: "max-bytes", Type: ParamInt, Description: "Optional maximum bytes to return"},
+			paramRefOpt,
 		},
 	},
 	{
@@ -453,6 +462,7 @@ var catalog = []ActionSpec{
 			paramRootSessionID,
 			{Name: "pattern", CLIFlag: "pattern", Type: ParamString, Required: true, Description: "Glob pattern such as '**/*.go'"},
 			{Name: "subdir", CLIFlag: "subdir", Type: ParamString, Description: "Optional relative subdirectory"},
+			paramRefOpt,
 		},
 	},
 	{
@@ -468,6 +478,7 @@ var catalog = []ActionSpec{
 			{Name: "pattern", CLIFlag: "pattern", Type: ParamString, Required: true, Description: "Go regular expression pattern"},
 			{Name: "subdir", CLIFlag: "subdir", Type: ParamString, Description: "Optional relative subdirectory to search"},
 			{Name: "path", CLIFlag: "path", Type: ParamString, Description: "Optional relative path filter"},
+			paramRefOpt,
 		},
 	},
 	{
@@ -482,6 +493,7 @@ var catalog = []ActionSpec{
 			paramRootSessionID,
 			{Name: "subdir", CLIFlag: "subdir", Type: ParamString, Description: "Optional relative repository subdirectory"},
 			{Name: "max_bytes", CLIFlag: "max-bytes", Type: ParamInt, Description: "Optional maximum diff output bytes"},
+			paramRefOpt,
 		},
 	},
 	{
