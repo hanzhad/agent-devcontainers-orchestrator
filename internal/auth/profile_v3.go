@@ -12,10 +12,8 @@ import (
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/contracts"
 )
 
-const (
-	verifyCacheTTL           = 15 * time.Minute
-	postRestartFileCredsHint = "daemon restarted; park and resume the slot to reload file credentials"
-)
+const verifyCacheTTL = 15 * time.Minute
+const postRestartFileCredsHint = "daemon restarted; park and resume the slot to reload file credentials"
 
 type (
 	ttlEntry[T any] struct {
@@ -62,16 +60,15 @@ func (m *Manager) LockRAM(_ context.Context, secretKey string) error {
 	delete(m.ramTokens, key)
 	delete(m.ramSigningKeys, key)
 	m.mu.Unlock()
-	if !m.canUseRuntimeDir() {
-		return nil
-	}
-	for _, sub := range []string{"ram-tokens", "ram-signing"} {
-		p := filepath.Join(m.runtimeDir, sub, key)
-		if info, err := os.Lstat(p); err == nil && info.Mode().IsRegular() && info.Size() > 0 {
-			_ = os.WriteFile(p, make([]byte, info.Size()), 0o600)
-		}
-		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
-			return contracts.WrapError(contracts.ErrInternal, "remove RAM secret file during lock", err)
+	if m.canUseRuntimeDir() {
+		for _, sub := range []string{"ram-tokens", "ram-signing"} {
+			p := filepath.Join(m.runtimeDir, sub, key)
+			if info, err := os.Lstat(p); err == nil && info.Mode().IsRegular() && info.Size() > 0 {
+				_ = os.WriteFile(p, make([]byte, info.Size()), 0o600)
+			}
+			if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+				return contracts.WrapError(contracts.ErrInternal, "remove RAM secret file during lock", err)
+			}
 		}
 	}
 	return nil
@@ -138,9 +135,13 @@ func (m *Manager) bindSlot(slotID, primaryRepo string, p *contracts.ProjectProfi
 	}
 	b := &slotCredentialBinding{profile: *p, primaryRepo: normPrimary, forgeSecret: forge, signingKey: sign, mintedTokens: make(map[string]*ttlEntry[[]byte])}
 	m.slotMu.Lock()
+	defer m.slotMu.Unlock()
+	if !strict && m.slotBindings[id] != nil {
+		wipeSlotBinding(b)
+		return m.slotBindings[id], nil
+	}
 	wipeSlotBinding(m.slotBindings[id])
 	m.slotBindings[id] = b
-	m.slotMu.Unlock()
 	return b, nil
 }
 
@@ -178,10 +179,14 @@ func (m *Manager) MintSlotGitToken(ctx context.Context, slotID, targetRepo strin
 		if activeProfile == nil || activeProfile.SecretSource != contracts.SecretSourceRAM {
 			return "", time.Time{}, contracts.NewError(contracts.ErrIdentityMissing, fmt.Sprintf("no active RAM credentials bound for slot %q", id)).WithHint(postRestartFileCredsHint)
 		}
-		if b, err = m.bindSlot(id, targetRepo, activeProfile, nil, false); err != nil {
+		if _, err = m.bindSlot(id, targetRepo, activeProfile, nil, false); err != nil {
 			return "", time.Time{}, err
 		}
 		m.slotMu.RLock()
+		if b = m.slotBindings[id]; b == nil {
+			m.slotMu.RUnlock()
+			return "", time.Time{}, contracts.NewError(contracts.ErrIdentityMissing, fmt.Sprintf("slot %q credentials were cleared during token mint", id))
+		}
 	}
 	if b.profile.Auth == contracts.AuthModeToken {
 		tok = string(b.forgeSecret)
