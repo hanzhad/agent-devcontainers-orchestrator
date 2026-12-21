@@ -76,6 +76,7 @@ type fakeGitHubAppServer struct {
 	projectsDir, bareDir, owner, repo string
 	srv                               *httptest.Server
 	commitSeq                         atomic.Int64
+	afterInfoRefs                     atomic.Pointer[func()]
 }
 
 func newFakeGitHubAppServer(t *testing.T, owner, repo string) *fakeGitHubAppServer {
@@ -132,6 +133,11 @@ func (f *fakeGitHubAppServer) serveHTTP(w http.ResponseWriter, r *http.Request) 
 			Path: gitHTTPBackendPath,
 			Env:  []string{"GIT_PROJECT_ROOT=" + f.projectsDir, "GIT_HTTP_EXPORT_ALL=1"},
 		}).ServeHTTP(w, cloned)
+		if strings.HasSuffix(r.URL.Path, "/info/refs") {
+			if fn := f.afterInfoRefs.Swap(nil); fn != nil {
+				(*fn)()
+			}
+		}
 		return
 	}
 
@@ -1036,26 +1042,46 @@ func TestGitRemoteADO_RealGitPushMatrix(t *testing.T) {
 		}
 	}
 
-	// Case 5: Non-fast-forward rejection & --force-with-lease (option cas) stale refusal vs valid rewrite.
-	mustGitBytes(t, fake.bareDir, nil, "update-ref", "refs/heads/main", remoteOtherSHA, signedMergeSHA)
+	// Case 5: Non-fast-forward rejection (zero mid-push local fetch) & --force-with-lease (option cas) stale refusal vs valid rewrite.
+	mergeTreeSHA := mustGitStr(t, fake.bareDir, "rev-parse", signedMergeSHA+"^{tree}")
+	unseenRemoteSHA := strings.TrimSpace(string(mustGitBytes(t, fake.bareDir, []byte("remote-only advance\n"),
+		"-c", "user.name=remote-peer", "-c", "user.email=peer@example.com",
+		"commit-tree", mergeTreeSHA, "-p", signedMergeSHA)))
+	if _, _, preCatErr := runClientGit(workDir, "cat-file", "-e", unseenRemoteSHA); preCatErr == nil {
+		t.Fatalf("expected %s to be absent from local object store before push", unseenRemoteSHA)
+	}
+	writeWorkFile("ff-race.txt", []byte("concurrent-local\n"), 0o644)
+	mustClientGit(workDir, "add", "ff-race.txt")
+	mustClientGit(workDir, "commit", "-m", "feat: local commit racing unseen remote tip")
+	advanceHook := func() {
+		mustGitBytes(t, fake.bareDir, nil, "update-ref", "refs/heads/main", unseenRemoteSHA, signedMergeSHA)
+	}
+	fake.afterInfoRefs.Store(&advanceHook)
+	if _, ffStderr, ffErr := runClientGit(workDir, "push", "origin", "main"); ffErr == nil || !strings.Contains(ffStderr, "non-fast-forward") {
+		t.Fatalf("expected plain non-fast-forward push failure, err=%v stderr=%s", ffErr, ffStderr)
+	}
+	if _, _, postCatErr := runClientGit(workDir, "cat-file", "-e", unseenRemoteSHA); postCatErr == nil {
+		t.Fatalf("rejected non-fast-forward push fetched unseen remote commit %s into local object store", unseenRemoteSHA)
+	}
+
 	mustClientGit(workDir, "reset", "--hard", signedMain0)
 	writeWorkFile("rewritten.txt", []byte("cas-rewrite\n"), 0o644)
 	mustClientGit(workDir, "add", "rewritten.txt")
 	mustClientGit(workDir, "commit", "-m", "feat: rewritten history via force-with-lease")
 
-	if _, _, ffErr := runClientGit(workDir, "push", "origin", "main"); ffErr == nil {
-		t.Fatal("expected plain non-fast-forward git push to fail")
-	}
 	if _, _, casErr := runClientGit(workDir, "push", "--force-with-lease=refs/heads/main:"+signedMergeSHA, "origin", "main"); casErr == nil {
 		t.Fatal("expected stale --force-with-lease git push to fail")
 	}
-	if cur, _ := fake.branchSHA("main"); cur != remoteOtherSHA {
+	if _, _, casCatErr := runClientGit(workDir, "cat-file", "-e", unseenRemoteSHA); casCatErr == nil {
+		t.Fatalf("rejected stale CAS push fetched unseen remote commit %s into local object store", unseenRemoteSHA)
+	}
+	if cur, _ := fake.branchSHA("main"); cur != unseenRemoteSHA {
 		t.Fatalf("remote main mutated after rejected pushes: %q", cur)
 	}
 
-	mustClientGit(workDir, "push", "--force-with-lease=refs/heads/main:"+remoteOtherSHA, "origin", "main")
+	mustClientGit(workDir, "push", "--force-with-lease=refs/heads/main:"+unseenRemoteSHA, "origin", "main")
 	signedCAS, _ := fake.branchSHA("main")
-	if signedCAS == remoteOtherSHA || mustClientGit(workDir, "rev-parse", "HEAD") != signedCAS {
+	if signedCAS == unseenRemoteSHA || mustClientGit(workDir, "rev-parse", "HEAD") != signedCAS {
 		t.Fatalf("valid --force-with-lease failed to sync: remote=%q", signedCAS)
 	}
 
