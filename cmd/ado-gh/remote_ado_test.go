@@ -58,7 +58,7 @@ func runTestMain(m *testing.M) int {
 		if wErr := os.WriteFile(smokeGitRemoteADO, raw, 0o755); wErr != nil {
 			panic(wErr)
 		}
-	} else if out, bErr := exec.Command("go", "build", "-o", smokeGitRemoteADO, ".").CombinedOutput(); bErr != nil {
+	} else if out, bErr := exec.Command("go", "build", "-buildvcs=false", "-o", smokeGitRemoteADO, ".").CombinedOutput(); bErr != nil {
 		panic(fmt.Sprintf("build git-remote-ado in TestMain: %v\n%s", bErr, string(out)))
 	}
 
