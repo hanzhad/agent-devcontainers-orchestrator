@@ -63,3 +63,55 @@ func TestInstallPS1Contracts(t *testing.T) {
 		t.Errorf("deploy/install.ps1 has %d lines; expected <= 500", lines)
 	}
 }
+
+func extractPSFunction(t *testing.T, src, funcName string) string {
+	t.Helper()
+	marker := "function " + funcName + " {"
+	start := strings.Index(src, marker)
+	if start < 0 {
+		t.Fatalf("deploy/install.ps1 missing %q", marker)
+	}
+	depth := 0
+	for i := start; i < len(src); i++ {
+		switch src[i] {
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return src[start : i+1]
+			}
+		}
+	}
+	t.Fatalf("unterminated function %s in deploy/install.ps1", funcName)
+	return ""
+}
+
+func TestInstallPS1PS51CompatibilityContracts(t *testing.T) {
+	t.Parallel()
+
+	root := repoRootDir(t)
+	installerPath := filepath.Join(root, "deploy", "install.ps1")
+	raw, err := os.ReadFile(installerPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", installerPath, err)
+	}
+	src := string(raw)
+
+	unaryCommaReturn := regexp.MustCompile(`(?m)\breturn\s*,`)
+	for _, fnName := range []string{"Get-DetectedClients", "Normalize-Clients"} {
+		body := extractPSFunction(t, src, fnName)
+		if unaryCommaReturn.MatchString(body) {
+			t.Errorf("%s must not use unary-comma 'return ,' which causes nested arrays in PowerShell 5.1:\n%s", fnName, body)
+		}
+	}
+
+	writeAtomicBody := extractPSFunction(t, src, "Write-FileAtomic")
+	if !strings.Contains(writeAtomicBody, "[System.IO.File]::Replace") {
+		t.Errorf("Write-FileAtomic must use [System.IO.File]::Replace when replacing an existing destination in PowerShell 5.1:\n%s", writeAtomicBody)
+	}
+	if strings.Contains(writeAtomicBody, "Move-Item -LiteralPath $tmp -Destination $DestPath -Force") &&
+		!strings.Contains(writeAtomicBody, "Test-Path") {
+		t.Errorf("Write-FileAtomic must not rely on bare Move-Item -Force to overwrite an existing destination:\n%s", writeAtomicBody)
+	}
+}

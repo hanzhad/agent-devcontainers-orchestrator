@@ -144,7 +144,7 @@ function Get-DetectedClients {
         $s = $specs[$name]
         if ((Test-Path -LiteralPath $s.ProbePath) -or (Test-Path -LiteralPath $s.ConfigPath)) { $found.Add($name) }
     }
-    return , $found.ToArray()
+    return $found.ToArray()
 }
 
 function Invoke-Detect {
@@ -202,7 +202,7 @@ function Normalize-Clients {
             if (-not $result.Contains($name)) { $result.Add($name) }
         }
     }
-    return , $result.ToArray()
+    return $result.ToArray()
 }
 
 function Write-FileAtomic {
@@ -218,7 +218,15 @@ function Write-FileAtomic {
         } else {
             [System.IO.File]::WriteAllText($tmp, $Content, $script:Utf8NoBom)
         }
-        Move-Item -LiteralPath $tmp -Destination $DestPath -Force
+        if (Test-Path -LiteralPath $DestPath) {
+            try {
+                [System.IO.File]::Replace($tmp, $DestPath, $null)
+            } catch {
+                [System.IO.File]::Copy($tmp, $DestPath, $true)
+            }
+        } else {
+            [System.IO.File]::Move($tmp, $DestPath)
+        }
     } finally {
         if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
     }
