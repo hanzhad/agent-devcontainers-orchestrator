@@ -72,7 +72,7 @@ func TestADOAgentActionLoadsWorkspaceRootProfile(t *testing.T) {
 	if err := os.MkdirAll(profileDir, 0o755); err != nil {
 		t.Fatalf("mkdir: %v", err)
 	}
-	profileJSON := `{"version":1,"auth":"token","secret_source":"ram","secret_key":"cli-agent","signing_source":"none"}`
+	profileJSON := `{"version":1,"auth":"token","git_user_name":"CLI Agent","git_user_email":"cli@example.com","secret_source":"ram","secret_key":"cli-agent","signing_source":"ram","signing_key":"cli-agent"}`
 	if err := os.WriteFile(filepath.Join(profileDir, "profile.json"), []byte(profileJSON), 0o600); err != nil {
 		t.Fatalf("write profile.json: %v", err)
 	}
@@ -84,7 +84,7 @@ func TestADOAgentActionLoadsWorkspaceRootProfile(t *testing.T) {
 				if sr, ok := req.(contracts.StatusRequest); ok {
 					gotProfile = sr.Profile
 				}
-				if out, ok := resp.(*contracts.PoolStatusResponse); ok {
+				if out, ok := resp.(*contracts.PoolStatusV1); ok {
 					out.Slots = nil
 				}
 			}

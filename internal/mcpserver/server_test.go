@@ -92,7 +92,7 @@ func TestServeStdioPassesWorkspaceRootProfile(t *testing.T) {
 	if err := os.MkdirAll(profileDir, 0o755); err != nil {
 		t.Fatalf("mkdir profile dir: %v", err)
 	}
-	profileJSON := `{"version":1,"auth":"token","secret_source":"ram","secret_key":"test-agent","signing_source":"none"}`
+	profileJSON := `{"version":1,"auth":"token","git_user_name":"Test Agent","git_user_email":"test@example.com","secret_source":"ram","secret_key":"test-agent","signing_source":"ram","signing_key":"test-agent"}`
 	if err := os.WriteFile(filepath.Join(profileDir, "profile.json"), []byte(profileJSON), 0o600); err != nil {
 		t.Fatalf("write profile.json: %v", err)
 	}
@@ -104,7 +104,7 @@ func TestServeStdioPassesWorkspaceRootProfile(t *testing.T) {
 				if sr, ok := req.(contracts.StatusRequest); ok {
 					capturedProfile = sr.Profile
 				}
-				if out, ok := resp.(*contracts.PoolStatusResponse); ok {
+				if out, ok := resp.(*contracts.PoolStatusV1); ok {
 					out.Slots = nil
 				}
 			}
