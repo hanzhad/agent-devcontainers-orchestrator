@@ -339,6 +339,111 @@ try {
         }
         if ($ok) { Record-Pass }
     }
+
+    # 7. -Detect -Json emits flat detected_clients array for 0, 1, and multiple client dirs
+    $env7 = New-EnvDir 'detect-flat-arrays'
+    $ok7 = $true
+    $r7_0 = Invoke-Installer -EnvDir $env7 -InstallerArgs @('-Detect', '-Json')
+    if (Assert-ExitCode $r7_0 0 'detect-flat-0') {
+        $d7_0 = $r7_0.Stdout | ConvertFrom-Json
+        if (@($d7_0.detected_clients).Count -ne 0) {
+            Record-Fail "detect-flat-0: expected 0 detected clients, got $(@($d7_0.detected_clients).Count)"
+            $ok7 = $false
+        }
+    } else { $ok7 = $false }
+
+    [void][System.IO.Directory]::CreateDirectory([System.IO.Path]::Combine($env7, 'home', '.claude'))
+    $r7_1 = Invoke-Installer -EnvDir $env7 -InstallerArgs @('-Detect', '-Json')
+    if (Assert-ExitCode $r7_1 0 'detect-flat-1') {
+        $d7_1 = $r7_1.Stdout | ConvertFrom-Json
+        $c1 = @($d7_1.detected_clients)
+        if ($c1.Count -ne 1 -or -not ($c1[0] -is [string]) -or $c1[0] -ne 'claude-code') {
+            Record-Fail "detect-flat-1: expected flat ['claude-code'], got stdout=$($r7_1.Stdout)"
+            $ok7 = $false
+        }
+    } else { $ok7 = $false }
+
+    [void][System.IO.Directory]::CreateDirectory([System.IO.Path]::Combine($env7, 'home', '.cursor'))
+    $r7_2 = Invoke-Installer -EnvDir $env7 -InstallerArgs @('-Detect', '-Json')
+    if (Assert-ExitCode $r7_2 0 'detect-flat-multi') {
+        $d7_2 = $r7_2.Stdout | ConvertFrom-Json
+        $c2 = @($d7_2.detected_clients)
+        $allStrings = ($c2.Count -eq 2) -and ($c2[0] -is [string]) -and ($c2[1] -is [string])
+        if (-not $allStrings -or ($c2 -notcontains 'claude-code') -or ($c2 -notcontains 'cursor')) {
+            Record-Fail "detect-flat-multi: expected flat ['claude-code','cursor'], got stdout=$($r7_2.Stdout)"
+            $ok7 = $false
+        }
+    } else { $ok7 = $false }
+    if ($ok7) { Record-Pass }
+
+    # 8. Multi-client install registers both clients and emits flat clients array
+    $env8 = New-EnvDir 'multi-client-flat'
+    $work8 = [System.IO.Path]::Combine($env8, 'work')
+    $bin8 = [System.IO.Path]::Combine($work8, 'bin')
+    $cfg8 = [System.IO.Path]::Combine($work8, 'client.json')
+    $ado8 = [System.IO.Path]::Combine($bin8, 'ado.exe')
+    $res8 = Invoke-Installer -EnvDir $env8 -InstallerArgs @(
+        '-Yes', '-Role', 'client', '-Transport', 'wsl', '-WslDistro', 'Ubuntu',
+        '-Client', 'antigravity,claude-code', '-BinDir', $bin8, '-Config', $cfg8,
+        '-DownloadBaseUrl', $goodFixture.BaseUrl, '-Json'
+    )
+    if (Assert-ExitCode $res8 0 'multi-client-flat') {
+        $ok8 = $true
+        $out8 = $res8.Stdout | ConvertFrom-Json
+        $clients8 = @($out8.clients)
+        if ($clients8.Count -ne 2 -or -not ($clients8[0] -is [string]) -or -not ($clients8[1] -is [string]) -or ($clients8 -notcontains 'antigravity') -or ($clients8 -notcontains 'claude-code')) {
+            Record-Fail "multi-client-flat: expected flat clients ['antigravity','claude-code'], got stdout=$($res8.Stdout)"
+            $ok8 = $false
+        }
+        foreach ($mcpPath in @(
+            [System.IO.Path]::Combine($env8, 'home', '.gemini', 'config', 'mcp_config.json'),
+            [System.IO.Path]::Combine($env8, 'home', '.claude.json')
+        )) {
+            if (-not (Test-Path -LiteralPath $mcpPath)) {
+                Record-Fail "multi-client-flat: expected MCP config at $mcpPath"
+                $ok8 = $false
+            } else {
+                $obj = Get-Content -LiteralPath $mcpPath -Raw | ConvertFrom-Json
+                if (-not (Assert-HasProperty $obj.mcpServers 'agent-devcontainers-orchestrator' 'multi-client-flat')) {
+                    $ok8 = $false
+                } elseif ($obj.mcpServers.'agent-devcontainers-orchestrator'.command -ne $ado8) {
+                    Record-Fail "multi-client-flat: unexpected command in $mcpPath"
+                    $ok8 = $false
+                }
+            }
+        }
+        if ($ok8) { Record-Pass }
+    }
+
+    # 9. Idempotent re-run overwrites existing ado.exe and client.json without error
+    $env9 = New-EnvDir 'idempotent-overwrite'
+    $work9 = [System.IO.Path]::Combine($env9, 'work')
+    $bin9 = [System.IO.Path]::Combine($work9, 'bin')
+    $cfg9 = [System.IO.Path]::Combine($work9, 'client.json')
+    $ado9 = [System.IO.Path]::Combine($bin9, 'ado.exe')
+    [void][System.IO.Directory]::CreateDirectory($bin9)
+    [System.IO.File]::WriteAllText($ado9, 'stale-ado-binary', $script:Utf8NoBom)
+    [System.IO.File]::WriteAllText($cfg9, '{"version":1,"transport":"docker"}', $script:Utf8NoBom)
+    $args9 = @(
+        '-Yes', '-Role', 'client', '-Transport', 'wsl', '-WslDistro', 'Ubuntu', '-Socket', '/run/ado.sock',
+        '-BinDir', $bin9, '-Config', $cfg9, '-DownloadBaseUrl', $goodFixture.BaseUrl
+    )
+    $res9a = Invoke-Installer -EnvDir $env9 -InstallerArgs $args9
+    $res9b = Invoke-Installer -EnvDir $env9 -InstallerArgs $args9
+    if ((Assert-ExitCode $res9a 0 'idempotent-overwrite-1') -and (Assert-ExitCode $res9b 0 'idempotent-overwrite-2')) {
+        $ok9 = $true
+        $hash9 = (Get-FileHash -LiteralPath $ado9 -Algorithm SHA256).Hash.ToLowerInvariant()
+        if (-not ($goodFixture.Sha256ByFile.Values -contains $hash9)) {
+            Record-Fail "idempotent-overwrite: ado.exe was not overwritten with fixture binary"
+            $ok9 = $false
+        }
+        $cfgObj9 = Get-Content -LiteralPath $cfg9 -Raw | ConvertFrom-Json
+        if ($cfgObj9.transport -ne 'wsl' -or $cfgObj9.socket_path -ne '/run/ado.sock') {
+            Record-Fail "idempotent-overwrite: client.json was not overwritten cleanly"
+            $ok9 = $false
+        }
+        if ($ok9) { Record-Pass }
+    }
 } finally {
     if (Test-Path -LiteralPath $script:TestRoot) {
         Remove-Item -LiteralPath $script:TestRoot -Recurse -Force -ErrorAction SilentlyContinue
