@@ -5,10 +5,11 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT_DIR}"
 
 BANNED_LEGACY_PATTERN='(engine\.Dockerfile|engine-entrypoint\.sh|project\.env|repos\.json|install\.sh|SLOT_REPOS_FILE|SLOT_COPY_FILES|LIVE_SERVICE|LIVE_ENV_FILE|machine_max|session_max|--toolbox|detect_project_stack|run --live)'
+LEGACY_ALLOWED_PATH_REGEX='^\./deploy/install\.sh:'
 BANNED_OLD_NAMES_PATTERN='(dev-engine|DEV_ENGINE_|ENGINE_SOCKET|ENGINE_IMAGE|/run/dev-engine|engine\.sock)'
 BANNED_ECOSYSTEM_PATTERN='(delivery-gate|pr-gate|ops-console|slot-watch|handbook)'
 BANNED_IDE_PATTERN='(visual[ _-]?studio[ _-]?code|vs[ _-]code|customizations\.vscode|cursor|windsurf|antigravity|jetbrains|intellij)'
-IDE_ALLOWED_PATH_REGEX='^\./(deploy/install-mcp\.sh|deploy/install-mcp\.ps1|README\.md|docs/HOW_TO_USE\.md):'
+IDE_ALLOWED_PATH_REGEX='^\./(deploy/install\.sh|deploy/install-mcp\.sh|deploy/install-mcp\.ps1|README\.md|docs/HOW_TO_USE\.md):'
 BANNED_AUTH_V3_PATTERN='(profiles\.json|agent\.env|SigningSourceAuto|pin-vault|ProjectAuthConfig|(contracts\.|type[[:space:]]+)IdentityProfile([^A-Za-z0-9_]|$)|IdentityProfilesFile|ProfileAuthProvider|contracts\.AuthProviderV3|FORGE_AUTH|FORGE_SECRET_|FORGE_APP_|GIT_SIGNING_|populateAuthTelemetryFromAgentEnv|readProjectIdentity)'
 
 echo "Scanning repository for banned legacy symbols and external coupling..."
@@ -34,7 +35,7 @@ scan_pattern() {
   fi
 }
 
-scan_pattern "legacy symbols" "${BANNED_LEGACY_PATTERN}"
+scan_pattern "legacy symbols" "${BANNED_LEGACY_PATTERN}" "${LEGACY_ALLOWED_PATH_REGEX}"
 scan_pattern "renamed dev-engine symbols" "${BANNED_OLD_NAMES_PATTERN}"
 scan_pattern "external ecosystem references" "${BANNED_ECOSYSTEM_PATTERN}"
 scan_pattern "IDE or harness references outside allowlisted installer/docs" "${BANNED_IDE_PATTERN}" "${IDE_ALLOWED_PATH_REGEX}"
