@@ -125,3 +125,87 @@ func TestReleaseWorkflowBuildsADOBinaries(t *testing.T) {
 		}
 	}
 }
+
+func TestReleaseWorkflowPublishesUnifiedInstallersAndComposeChecksum(t *testing.T) {
+	t.Parallel()
+
+	workflowPath := filepath.Join("..", "..", ".github", "workflows", "release.yml")
+	raw, err := os.ReadFile(workflowPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", workflowPath, err)
+	}
+
+	rawStr := string(raw)
+	for _, legacy := range []string{
+		"deploy/install-mcp.sh",
+		"deploy/install-mcp.ps1",
+		"deploy/devcontainer-orchestrator.sh",
+	} {
+		if strings.Contains(rawStr, legacy) {
+			t.Errorf("release workflow must not reference legacy artifact %s", legacy)
+		}
+	}
+
+	var wf releaseWorkflowSpec
+	if err := yaml.Unmarshal(raw, &wf); err != nil {
+		t.Fatalf("parse %s: %v", workflowPath, err)
+	}
+
+	job, ok := wf.Jobs["release"]
+	if !ok {
+		t.Fatalf("release workflow must define a release job")
+	}
+
+	var checksumStep *releaseStepSpec
+	var publishStep *releaseStepSpec
+	copiesComposeToDist := false
+
+	for i := range job.Steps {
+		step := &job.Steps[i]
+		if strings.Contains(step.Run, "cp") &&
+			strings.Contains(step.Run, "deploy/docker-compose.yml") &&
+			(strings.Contains(step.Run, "dist/docker-compose.yml") || strings.Contains(step.Run, "dist/")) {
+			copiesComposeToDist = true
+		}
+		if strings.Contains(step.Run, "sha256sum") &&
+			(strings.Contains(step.Run, "dist/SHA256SUMS") ||
+				(strings.Contains(step.Run, "cd dist") && strings.Contains(step.Run, "SHA256SUMS"))) {
+			checksumStep = step
+		}
+		if strings.HasPrefix(step.Uses, "softprops/action-gh-release@") {
+			publishStep = step
+		}
+	}
+
+	if !copiesComposeToDist {
+		t.Errorf("release job must copy deploy/docker-compose.yml into dist/")
+	}
+
+	if checksumStep == nil {
+		t.Errorf("release job must include a step that generates dist/SHA256SUMS via sha256sum")
+	} else if !strings.Contains(checksumStep.Run, "ado-*") || !strings.Contains(checksumStep.Run, "docker-compose.yml") {
+		t.Errorf("checksum step must hash docker-compose.yml alongside ado-* into dist/SHA256SUMS; got:\n%s", checksumStep.Run)
+	}
+
+	if publishStep == nil {
+		t.Fatalf("release job must include a softprops/action-gh-release step")
+	}
+
+	attachedFiles := make(map[string]bool)
+	for _, line := range strings.Split(publishStep.With["files"], "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed != "" {
+			attachedFiles[trimmed] = true
+		}
+	}
+
+	for _, required := range []string{"deploy/install.sh", "deploy/install.ps1"} {
+		if !attachedFiles[required] {
+			t.Errorf("softprops/action-gh-release with.files must include %s; got %q", required, publishStep.With["files"])
+		}
+	}
+
+	if !attachedFiles["deploy/docker-compose.yml"] && !attachedFiles["dist/docker-compose.yml"] {
+		t.Errorf("softprops/action-gh-release with.files must include deploy/docker-compose.yml or dist/docker-compose.yml; got %q", publishStep.With["files"])
+	}
+}
