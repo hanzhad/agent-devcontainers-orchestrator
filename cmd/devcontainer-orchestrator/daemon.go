@@ -697,7 +697,18 @@ func dispatchIPC(ctx context.Context, daemonCtx context.Context, h *DaemonHandle
 				filter = id.ProjectKey
 			}
 		}
-		st, err := h.Operator.PoolStatus(ctx, filter)
+		in.Project = filter
+		in.SlotID = strings.TrimSpace(in.SlotID)
+		type filteredPoolStatusProvider interface {
+			PoolStatusFiltered(ctx context.Context, req contracts.StatusRequest) (*contracts.PoolStatusV1, error)
+		}
+		var st *contracts.PoolStatusV1
+		var err error
+		if fp, ok := h.Operator.(filteredPoolStatusProvider); ok {
+			st, err = fp.PoolStatusFiltered(ctx, in)
+		} else {
+			st, err = h.Operator.PoolStatus(ctx, filter)
+		}
 		if err == nil && st != nil {
 			st.Quiescing = h.quiesce.isActive()
 		}

@@ -952,3 +952,121 @@ func TestBridgeHelperProcess(t *testing.T) {
 		os.Exit(5)
 	}
 }
+
+func TestOperatorService_PoolStatusSlotIDFilter(t *testing.T) {
+	ctx := context.Background()
+	stateDir := t.TempDir()
+	projRootA := t.TempDir()
+	projRootB := t.TempDir()
+
+	labelsDir := filepath.Join(stateDir, "labels")
+	if err := os.MkdirAll(labelsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, claim := range []labelClaimFile{
+		{ProjectKey: "aaaa1111", ProjectLabel: "alpha", CanonicalRoot: projRootA},
+		{ProjectKey: "bbbb2222", ProjectLabel: "beta", CanonicalRoot: projRootB},
+	} {
+		raw, err := json.Marshal(claim)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(labelsDir, claim.ProjectLabel+".json"), raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	now := time.Date(2026, 12, 22, 15, 0, 0, 0, time.UTC)
+	leaseStore := &mockLeaseStore{
+		leases: []contracts.LeaseRecord{
+			{
+				SlotID:         "slot-target",
+				ProjectKey:     "aaaa1111",
+				ProjectLabel:   "alpha",
+				RepoRoot:       projRootA,
+				MainRepoName:   "alpha",
+				State:          contracts.SlotStateActive,
+				Holder:         "agent-a",
+				CreatedAt:      now.Add(-60 * time.Second),
+				LastActivityAt: now,
+			},
+			{
+				SlotID:         "slot-sibling",
+				ProjectKey:     "aaaa1111",
+				ProjectLabel:   "alpha",
+				RepoRoot:       projRootA,
+				MainRepoName:   "alpha",
+				State:          contracts.SlotStateParked,
+				Holder:         "agent-b",
+				CreatedAt:      now.Add(-45 * time.Second),
+				LastActivityAt: now,
+			},
+			{
+				SlotID:         "slot-other",
+				ProjectKey:     "bbbb2222",
+				ProjectLabel:   "beta",
+				RepoRoot:       projRootB,
+				MainRepoName:   "beta",
+				State:          contracts.SlotStateActive,
+				Holder:         "agent-c",
+				CreatedAt:      now.Add(-30 * time.Second),
+				LastActivityAt: now,
+			},
+		},
+	}
+
+	svc := New(Dependencies{
+		StateDir: stateDir,
+		Lease:    leaseStore,
+		Now:      func() time.Time { return now },
+	})
+
+	t.Run("matching slot_id returns only target slot and excludes unrelated projects", func(t *testing.T) {
+		st, err := svc.PoolStatusFiltered(ctx, contracts.StatusRequest{SlotID: "slot-target"})
+		if err != nil {
+			t.Fatalf("PoolStatusFiltered(slot-target) failed: %v", err)
+		}
+		if len(st.Slots) != 1 || st.Slots[0].SlotID != "slot-target" {
+			t.Fatalf("expected only slot-target, got %+v", st.Slots)
+		}
+		for _, p := range st.Projects {
+			if p.ProjectKey != "aaaa1111" {
+				t.Fatalf("unexpected unrelated project %q in slot-filtered status: %+v", p.ProjectKey, st.Projects)
+			}
+		}
+	})
+
+	t.Run("unknown slot_id returns empty slots slice", func(t *testing.T) {
+		st, err := svc.PoolStatusFiltered(ctx, contracts.StatusRequest{SlotID: "slot-missing"})
+		if err != nil {
+			t.Fatalf("PoolStatusFiltered(slot-missing) failed: %v", err)
+		}
+		if len(st.Slots) != 0 {
+			t.Fatalf("expected empty slots slice for unknown slot_id, got %+v", st.Slots)
+		}
+		if len(st.Projects) != 0 {
+			t.Fatalf("expected no projects for unknown slot_id, got %+v", st.Projects)
+		}
+	})
+
+	t.Run("unscoped and project-filtered queries remain intact", func(t *testing.T) {
+		all, err := svc.PoolStatus(ctx, "")
+		if err != nil {
+			t.Fatalf("PoolStatus(\"\") failed: %v", err)
+		}
+		if len(all.Slots) != 3 || len(all.Projects) != 2 {
+			t.Fatalf("expected 3 slots and 2 projects, got %d slots / %d projects", len(all.Slots), len(all.Projects))
+		}
+
+		beta, err := svc.PoolStatus(ctx, "bbbb2222")
+		if err != nil {
+			t.Fatalf("PoolStatus(\"bbbb2222\") failed: %v", err)
+		}
+		if len(beta.Slots) != 1 || beta.Slots[0].SlotID != "slot-other" {
+			t.Fatalf("expected only slot-other for project bbbb2222, got %+v", beta.Slots)
+		}
+		if len(beta.Projects) != 1 || beta.Projects[0].ProjectKey != "bbbb2222" {
+			t.Fatalf("expected only project bbbb2222, got %+v", beta.Projects)
+		}
+	})
+}
