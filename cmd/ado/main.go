@@ -53,19 +53,38 @@ func runADO(ctx context.Context, args []string, client contracts.EngineClient, s
 	return code, nil
 }
 
+func bindClientFlags(fs *flag.FlagSet, cfgFlag *string, ov *clientcfg.Overrides) {
+	fs.StringVar(cfgFlag, "config", *cfgFlag, "")
+	fs.StringVar(&ov.Transport, "transport", ov.Transport, "")
+	fs.StringVar(&ov.Container, "container", ov.Container, "")
+	fs.StringVar(&ov.SSHTarget, "ssh-target", ov.SSHTarget, "")
+	fs.Func("ssh-opt", "", func(v string) error { ov.SSHOpts = append(ov.SSHOpts, v); return nil })
+	fs.StringVar(&ov.SocketPath, "socket", ov.SocketPath, "")
+	fs.StringVar(&ov.RemoteSocket, "remote-socket", ov.RemoteSocket, "")
+	fs.StringVar(&ov.WorkspaceRoot, "workspace-root", ov.WorkspaceRoot, "")
+}
+
+func resolveClientConfig(cfgFlag string, ov clientcfg.Overrides) (string, clientcfg.Config, error) {
+	homeDir, _ := os.UserHomeDir()
+	cfgPath := strings.TrimSpace(cfgFlag)
+	explicit := cfgPath != ""
+	if !explicit {
+		cfgPath = clientcfg.DefaultPath(runtime.GOOS, os.Getenv, homeDir)
+	}
+	fileCfg, err := clientcfg.Load(cfgPath, explicit)
+	if err != nil {
+		return "", clientcfg.Config{}, contracts.WrapError(contracts.ErrInvalidArgument, "load client config", err)
+	}
+	cwd, _ := os.Getwd()
+	return cfgPath, clientcfg.Resolve(fileCfg, ov, os.Getenv, cwd), nil
+}
+
 func dispatchADO(ctx context.Context, args []string, client contracts.EngineClient, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
 	fs := flag.NewFlagSet("ado", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	var cfgFlag string
 	var ov clientcfg.Overrides
-	fs.StringVar(&cfgFlag, "config", "", "")
-	fs.StringVar(&ov.Transport, "transport", "", "")
-	fs.StringVar(&ov.Container, "container", "", "")
-	fs.StringVar(&ov.SSHTarget, "ssh-target", "", "")
-	fs.Func("ssh-opt", "", func(v string) error { ov.SSHOpts = append(ov.SSHOpts, v); return nil })
-	fs.StringVar(&ov.SocketPath, "socket", "", "")
-	fs.StringVar(&ov.RemoteSocket, "remote-socket", "", "")
-	fs.StringVar(&ov.WorkspaceRoot, "workspace-root", "", "")
+	bindClientFlags(fs, &cfgFlag, &ov)
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			_, _ = io.WriteString(stdout, "Usage: ado [global flags] <config|core|auth-unlock|quiesce|lease-check|mcp|action> [args]\n")
@@ -77,19 +96,32 @@ func dispatchADO(ctx context.Context, args []string, client contracts.EngineClie
 	if len(rest) == 0 {
 		return 1, contracts.NewError(contracts.ErrInvalidArgument, "missing subcommand")
 	}
-	homeDir, _ := os.UserHomeDir()
-	cfgPath := strings.TrimSpace(cfgFlag)
-	explicit := cfgPath != ""
-	if !explicit {
-		cfgPath = clientcfg.DefaultPath(runtime.GOOS, os.Getenv, homeDir)
-	}
-	fileCfg, err := clientcfg.Load(cfgPath, explicit)
-	if err != nil {
-		return 1, contracts.WrapError(contracts.ErrInvalidArgument, "load client config", err)
-	}
-	cwd, _ := os.Getwd()
-	resolved := clientcfg.Resolve(fileCfg, ov, os.Getenv, cwd)
 	sub, subArgs := rest[0], rest[1:]
+	if sub == "mcp" {
+		mfs := flag.NewFlagSet("mcp", flag.ContinueOnError)
+		mfs.SetOutput(io.Discard)
+		bindClientFlags(mfs, &cfgFlag, &ov)
+		ro, rw, hp := mfs.Bool("ro", false, ""), mfs.Bool("rw", true, ""), mfs.String("holder-prefix", "", "")
+		if err := mfs.Parse(subArgs); err != nil {
+			return 1, contracts.WrapError(contracts.ErrInvalidArgument, "parse mcp flags", err)
+		}
+		_, resolved, err := resolveClientConfig(cfgFlag, ov)
+		if err != nil {
+			return 1, err
+		}
+		if client == nil {
+			if client, err = clientcfg.BuildClient(resolved); err != nil {
+				return 1, err
+			}
+		}
+		return 0, mcpserver.New(mcpserver.Options{
+			ReadOnly: *ro || !*rw, HolderPrefix: *hp, WorkspaceRoot: resolved.WorkspaceRoot, ServerName: "ado", ServerVersion: version,
+		}, client).ServeStdio(ctx, stdin, stdout)
+	}
+	cfgPath, resolved, err := resolveClientConfig(cfgFlag, ov)
+	if err != nil {
+		return 1, err
+	}
 	if sub == "config" {
 		if len(subArgs) == 0 || (subArgs[0] != "path" && subArgs[0] != "show") {
 			return 1, contracts.NewError(contracts.ErrInvalidArgument, "config requires show or path")
@@ -120,17 +152,6 @@ func dispatchADO(ctx context.Context, args []string, client contracts.EngineClie
 		return runQuiesce(ctx, subArgs, client, stdout)
 	case "lease-check":
 		return runLeaseCheck(ctx, subArgs, client, stdout)
-	}
-	if sub == "mcp" {
-		mfs := flag.NewFlagSet("mcp", flag.ContinueOnError)
-		mfs.SetOutput(io.Discard)
-		ro, rw, hp := mfs.Bool("ro", false, ""), mfs.Bool("rw", true, ""), mfs.String("holder-prefix", "", "")
-		if err := mfs.Parse(subArgs); err != nil {
-			return 1, contracts.WrapError(contracts.ErrInvalidArgument, "parse mcp flags", err)
-		}
-		return 0, mcpserver.New(mcpserver.Options{
-			ReadOnly: *ro || !*rw, HolderPrefix: *hp, WorkspaceRoot: resolved.WorkspaceRoot, ServerName: "ado", ServerVersion: version,
-		}, client).ServeStdio(ctx, stdin, stdout)
 	}
 	spec, ok := agentapi.Lookup(sub)
 	if !ok {

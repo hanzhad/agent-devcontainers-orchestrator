@@ -25,7 +25,7 @@ type mcpClientProc struct {
 
 func startAgentMCPProc(t *testing.T, agentMCPBin string, sockPath string, args ...string) *mcpClientProc {
 	t.Helper()
-	fullArgs := append([]string{"--socket", sockPath}, args...)
+	fullArgs := append([]string{"mcp", "--socket", sockPath}, args...)
 	cmd := exec.Command(agentMCPBin, fullArgs...)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -38,7 +38,7 @@ func startAgentMCPProc(t *testing.T, agentMCPBin string, sockPath string, args .
 	var stderr strings.Builder
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
-		t.Fatalf("start agent-devcontainers-orchestrator-mcp: %v", err)
+		t.Fatalf("start ado mcp: %v", err)
 	}
 	t.Cleanup(func() {
 		_ = stdin.Close()

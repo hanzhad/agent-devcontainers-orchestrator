@@ -8,7 +8,6 @@ RUN go mod download
 
 COPY . .
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/devcontainer-orchestrator ./cmd/devcontainer-orchestrator \
- && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/agent-devcontainers-orchestrator-mcp ./cmd/agent-devcontainers-orchestrator-mcp \
  && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/ado ./cmd/ado \
  && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/ado-gh ./cmd/ado-gh
 
@@ -42,7 +41,6 @@ RUN npm install -g "@devcontainers/cli@${DEVCONTAINERS_CLI_VERSION}" --ignore-sc
 RUN git config --system --add safe.directory '*'
 
 COPY --from=builder /out/devcontainer-orchestrator /usr/local/bin/devcontainer-orchestrator
-COPY --from=builder /out/agent-devcontainers-orchestrator-mcp /usr/local/bin/agent-devcontainers-orchestrator-mcp
 COPY --from=builder /out/ado /usr/local/bin/ado
 COPY --from=builder /out/ado-gh /usr/local/bin/ado-gh
 

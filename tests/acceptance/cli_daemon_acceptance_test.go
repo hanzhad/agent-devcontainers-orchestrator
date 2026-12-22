@@ -31,7 +31,7 @@ func buildBinaries(t *testing.T, root string) (orchestratorBin, agentMCPBin stri
 	t.Helper()
 	binDir := t.TempDir()
 	orchestratorBin = filepath.Join(binDir, "devcontainer-orchestrator")
-	agentMCPBin = filepath.Join(binDir, "agent-devcontainers-orchestrator-mcp")
+	agentMCPBin = filepath.Join(binDir, "ado")
 	if runtime.GOOS == "windows" {
 		orchestratorBin += ".exe"
 		agentMCPBin += ".exe"
@@ -45,7 +45,7 @@ func buildBinaries(t *testing.T, root string) (orchestratorBin, agentMCPBin stri
 		}
 	}
 	buildOne("./cmd/devcontainer-orchestrator", orchestratorBin)
-	buildOne("./cmd/agent-devcontainers-orchestrator-mcp", agentMCPBin)
+	buildOne("./cmd/ado", agentMCPBin)
 	return orchestratorBin, agentMCPBin
 }
 

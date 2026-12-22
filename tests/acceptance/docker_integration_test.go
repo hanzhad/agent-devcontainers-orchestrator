@@ -36,7 +36,7 @@ func runCmd(t *testing.T, name string, args ...string) (string, string, error) {
 
 func startDockerExecMCP(t *testing.T, engContainer string, mcpArgs ...string) *mcpClientProc {
 	t.Helper()
-	args := append([]string{"exec", "-i", engContainer, "agent-devcontainers-orchestrator-mcp"}, mcpArgs...)
+	args := append([]string{"exec", "-i", engContainer, "ado", "mcp"}, mcpArgs...)
 	cmd := exec.Command("docker", args...)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -49,7 +49,7 @@ func startDockerExecMCP(t *testing.T, engContainer string, mcpArgs ...string) *m
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
-		t.Fatalf("start docker exec agent-devcontainers-orchestrator-mcp: %v", err)
+		t.Fatalf("start docker exec ado mcp: %v", err)
 	}
 	t.Cleanup(func() {
 		_ = stdin.Close()

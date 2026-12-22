@@ -120,3 +120,70 @@ func TestADOMCPSubcommandServesJSONRPC(t *testing.T) {
 		t.Fatalf("expected JSON-RPC ping response with id 7, got %q", stdout.String())
 	}
 }
+
+func TestADOMCPSubcommandAcceptsTransportAndWorkspaceFlagsAfterMCP(t *testing.T) {
+	wsRoot := t.TempDir()
+	profileDir := filepath.Join(wsRoot, "sample-repo", ".devcontainer", "agent-devcontainer")
+	if err := os.MkdirAll(profileDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	profileJSON := `{"version":1,"auth":"token","git_user_name":"MCP Agent","git_user_email":"mcp@example.com","secret_source":"ram","secret_key":"mcp-agent","signing_source":"ram","signing_key":"mcp-agent"}`
+	if err := os.WriteFile(filepath.Join(profileDir, "profile.json"), []byte(profileJSON), 0o600); err != nil {
+		t.Fatalf("write profile.json: %v", err)
+	}
+
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{
+			name: "workspace_root_and_ro",
+			args: []string{"mcp", "--workspace-root", wsRoot, "--ro"},
+		},
+		{
+			name: "socket_transport_and_workspace_root",
+			args: []string{
+				"mcp",
+				"--socket", filepath.Join(wsRoot, "custom.sock"),
+				"--transport", "unix",
+				"--workspace-root", wsRoot,
+			},
+		},
+	}
+
+	input := `{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"status","arguments":{"project":"owner/sample-repo"}}}` + "\n"
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotProfile *contracts.ProjectProfile
+			fc := &fakeClient{
+				respFn: func(method string, req any, resp any) error {
+					if method == contracts.MethodStatus {
+						if sr, ok := req.(contracts.StatusRequest); ok {
+							gotProfile = sr.Profile
+						}
+						if out, ok := resp.(*contracts.PoolStatusV1); ok {
+							out.Slots = nil
+						}
+					}
+					return nil
+				},
+			}
+
+			var stdout, stderr bytes.Buffer
+			code, err := runADO(context.Background(), tc.args, fc, strings.NewReader(input), &stdout, &stderr)
+			if err != nil || code != 0 {
+				t.Fatalf("runADO %v failed: code=%d err=%v stderr=%s", tc.args, code, err, stderr.String())
+			}
+			if fc.lastMethod != contracts.MethodStatus {
+				t.Fatalf("lastMethod = %q, want %q", fc.lastMethod, contracts.MethodStatus)
+			}
+			if gotProfile == nil || gotProfile.SecretKey != "mcp-agent" || gotProfile.GitUserEmail != "mcp@example.com" {
+				t.Fatalf("expected profile from overridden workspace root, got %+v", gotProfile)
+			}
+			if !strings.Contains(stdout.String(), `"id":11`) || strings.Contains(stdout.String(), `"isError":true`) {
+				t.Fatalf("unexpected JSON-RPC status response: %q", stdout.String())
+			}
+		})
+	}
+}

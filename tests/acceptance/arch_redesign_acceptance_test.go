@@ -758,7 +758,7 @@ func (e *archTestEnv) unlockRAMKey(t *testing.T, key, kind, secret string) {
 
 func (e *archTestEnv) startMCPWithTransport(t *testing.T, args ...string) *mcpClientProc {
 	t.Helper()
-	fullArgs := append([]string{"--socket", e.sockPath}, args...)
+	fullArgs := append([]string{"mcp", "--socket", e.sockPath}, args...)
 	cmd := exec.Command(e.agentMCPBin, fullArgs...)
 	cmd.Env = append(os.Environ(), "PATH="+e.shimDir+":"+os.Getenv("PATH"))
 	stdin, err := cmd.StdinPipe()
@@ -772,7 +772,7 @@ func (e *archTestEnv) startMCPWithTransport(t *testing.T, args ...string) *mcpCl
 	var stderr syncBuffer
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
-		t.Fatalf("start agent-devcontainers-orchestrator-mcp: %v", err)
+		t.Fatalf("start ado mcp: %v", err)
 	}
 	t.Cleanup(func() {
 		_ = stdin.Close()
