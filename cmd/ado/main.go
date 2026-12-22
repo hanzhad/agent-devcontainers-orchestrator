@@ -68,7 +68,7 @@ func dispatchADO(ctx context.Context, args []string, client contracts.EngineClie
 	fs.StringVar(&ov.WorkspaceRoot, "workspace-root", "", "")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			_, _ = io.WriteString(stdout, "Usage: ado [global flags] <config|mcp|action> [args]\n")
+			_, _ = io.WriteString(stdout, "Usage: ado [global flags] <config|core|auth-unlock|quiesce|lease-check|mcp|action> [args]\n")
 			return 0, nil
 		}
 		return 1, contracts.WrapError(contracts.ErrInvalidArgument, "parse global flags", err)
@@ -105,10 +105,21 @@ func dispatchADO(ctx context.Context, args []string, client contracts.EngineClie
 			cfgPath, resolved.Transport, resolved.Container, resolved.SocketPath, resolved.RemoteSocket, resolved.SSHTarget, resolved.WorkspaceRoot)
 		return 0, nil
 	}
+	if sub == "core" {
+		return runCore(ctx, subArgs, resolved, stdin, stdout, stderr)
+	}
 	if client == nil {
 		if client, err = clientcfg.BuildClient(resolved); err != nil {
 			return 1, err
 		}
+	}
+	switch sub {
+	case "auth-unlock":
+		return runAuthUnlock(ctx, subArgs, client, resolved.WorkspaceRoot, stdin, stdout)
+	case "quiesce":
+		return runQuiesce(ctx, subArgs, client, stdout)
+	case "lease-check":
+		return runLeaseCheck(ctx, subArgs, client, stdout)
 	}
 	if sub == "mcp" {
 		mfs := flag.NewFlagSet("mcp", flag.ContinueOnError)
