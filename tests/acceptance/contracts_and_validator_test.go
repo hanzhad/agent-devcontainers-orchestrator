@@ -59,6 +59,7 @@ func TestContractInvariants_LegacyBanAndZeroExternalCoupling(t *testing.T) {
 	ideBanRe := regexp.MustCompile(`(?i)(visual[ _-]?studio[ _-]?code|vs[ _-]code|customizations\.vscode|cursor|windsurf|antigravity|jetbrains|intellij)`)
 	ideAllowedPaths := map[string]bool{
 		"deploy/install.sh":      true,
+		"deploy/install.ps1":     true,
 		"deploy/install-mcp.sh":  true,
 		"deploy/install-mcp.ps1": true,
 		"README.md":              true,
