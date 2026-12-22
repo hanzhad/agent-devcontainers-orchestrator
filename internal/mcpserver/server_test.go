@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/contracts"
 )
@@ -124,5 +125,75 @@ func TestServeStdioPassesWorkspaceRootProfile(t *testing.T) {
 	}
 	if capturedProfile == nil || capturedProfile.SecretKey != "test-agent" {
 		t.Fatalf("expected WorkspaceRoot profile secret_key=test-agent, got %+v", capturedProfile)
+	}
+}
+
+type blockingEngineClient struct {
+	started chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingEngineClient) Call(ctx context.Context, method string, _ any, resp any) error {
+	close(b.started)
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-b.release:
+	}
+	if method == contracts.MethodStatus {
+		if out, ok := resp.(*contracts.PoolStatusV1); ok {
+			out.Version = "v1"
+		}
+	}
+	return nil
+}
+
+func (b *blockingEngineClient) CallStream(_ context.Context, _ string, _ any, _ io.Writer, _ io.Writer) error {
+	return nil
+}
+
+func TestServeStdioWaitsForInFlightRequestsOnEOF(t *testing.T) {
+	client := &blockingEngineClient{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	srv := New(Options{}, client)
+	input := `{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"status","arguments":{}}}` + "\n"
+
+	var out bytes.Buffer
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.ServeStdio(context.Background(), strings.NewReader(input), &out)
+	}()
+
+	<-client.started
+	time.Sleep(25 * time.Millisecond)
+	close(client.release)
+
+	if err := <-done; err != nil {
+		t.Fatalf("ServeStdio failed: %v", err)
+	}
+
+	var resp struct {
+		ID     int `json:"id"`
+		Result struct {
+			IsError bool `json:"isError"`
+			Content []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out.String())), &resp); err != nil {
+		t.Fatalf("unmarshal response %q: %v", out.String(), err)
+	}
+	if resp.ID != 9 {
+		t.Fatalf("response ID = %d, want 9", resp.ID)
+	}
+	if resp.Result.IsError {
+		t.Fatalf("expected isError=false, got error response: %s", out.String())
+	}
+	if len(resp.Result.Content) == 0 || !strings.Contains(resp.Result.Content[0].Text, `"version": "v1"`) {
+		t.Fatalf("expected tool result containing version v1, got: %s", out.String())
 	}
 }

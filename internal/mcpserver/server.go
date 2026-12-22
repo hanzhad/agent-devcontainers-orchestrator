@@ -82,11 +82,13 @@ func (s *Server) ServeStdio(parentCtx context.Context, in io.Reader, out io.Writ
 			}
 		}
 		if err != nil {
-			cancel()
-			wg.Wait()
 			if err == io.EOF {
+				wg.Wait()
+				cancel()
 				return nil
 			}
+			cancel()
+			wg.Wait()
 			return err
 		}
 	}
