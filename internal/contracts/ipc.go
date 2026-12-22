@@ -276,9 +276,10 @@ type LeaseCheckResponse struct {
 	Reason            string    `json:"reason,omitempty"`
 }
 
-// StatusRequest queries pool or project slot status.
+// StatusRequest queries pool, project, or single-slot status.
 type StatusRequest struct {
 	Project string          `json:"project,omitempty"`
+	SlotID  string          `json:"slot_id,omitempty"`
 	Profile *ProjectProfile `json:"profile,omitempty"`
 }
 

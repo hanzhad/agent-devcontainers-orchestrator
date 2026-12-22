@@ -124,7 +124,13 @@ func New(deps Dependencies) *Service {
 
 // PoolStatus returns the full versioned v1 pool telemetry snapshot.
 func (s *Service) PoolStatus(ctx context.Context, projectFilter string) (*contracts.PoolStatusV1, error) {
-	projectFilter = strings.TrimSpace(projectFilter)
+	return s.PoolStatusFiltered(ctx, contracts.StatusRequest{Project: projectFilter})
+}
+
+// PoolStatusFiltered returns a versioned v1 pool telemetry snapshot filtered by project and/or slot_id.
+func (s *Service) PoolStatusFiltered(ctx context.Context, req contracts.StatusRequest) (*contracts.PoolStatusV1, error) {
+	projectFilter := strings.TrimSpace(req.Project)
+	slotFilter := strings.TrimSpace(req.SlotID)
 	now := s.deps.Now().UTC()
 
 	var ramTel contracts.RAMTelemetryV1
@@ -148,17 +154,11 @@ func (s *Service) PoolStatus(ctx context.Context, projectFilter string) (*contra
 		}
 	}
 
-	var leases []contracts.LeaseRecord
 	var paused bool
 	quotas := map[string]int{}
 	var cleaners contracts.CleanersTelemetryV1
 
 	if s.deps.Lease != nil {
-		var err error
-		leases, err = s.deps.Lease.ListLeases(ctx)
-		if err != nil {
-			return nil, err
-		}
 		paused = s.deps.Lease.IsPaused()
 		if q := s.deps.Lease.GetQuotas(); q != nil {
 			quotas = q
@@ -167,6 +167,66 @@ func (s *Service) PoolStatus(ctx context.Context, projectFilter string) (*contra
 	}
 
 	reqProfile, _ := contracts.ProfileAuthFromContext(ctx)
+
+	if slotFilter != "" {
+		slots := []contracts.SlotTelemetryV1{}
+		projects := []contracts.ProjectTelemetryV1{}
+		if s.deps.Lease != nil {
+			lease, err := s.deps.Lease.GetLease(ctx, slotFilter)
+			if err != nil {
+				if !contracts.IsCode(err, contracts.ErrSlotNotFound) {
+					return nil, err
+				}
+			} else if lease != nil && lease.State != contracts.SlotStateRemoved && matchesProjectFilter(*lease, projectFilter) {
+				slots = append(slots, s.buildSlotTelemetry(ctx, *lease, now))
+				if lease.ProjectKey != "" {
+					p := contracts.ProjectTelemetryV1{
+						ProjectKey:   lease.ProjectKey,
+						ProjectLabel: lease.ProjectLabel,
+						RepoRoot:     lease.RepoRoot,
+					}
+					if lease.State == contracts.SlotStateActive {
+						p.ActiveSlots = 1
+					} else if lease.State == contracts.SlotStateParked {
+						p.ParkedSlots = 1
+					}
+					prof := lease.Profile
+					if reqProfile != nil {
+						prof = reqProfile
+					}
+					if prof != nil {
+						populateAuthTelemetryFromProfile(&p, prof, s.deps.Auth)
+					}
+					projects = append(projects, p)
+				}
+			}
+		}
+
+		return &contracts.PoolStatusV1{
+			Version:               contracts.OperatorAPIVersion,
+			Paused:                paused,
+			IdleLimitSec:          s.deps.IdleLimitSec,
+			EphemeralIdleLimitSec: s.deps.EphemeralIdleLimitSec,
+			PoolCPULimit:          poolCPULimit,
+			RAM:                   ramTel,
+			ExecQueueDepth:        execQueueDepth,
+			Caches:                cacheTel,
+			Cleaners:              cleaners,
+			HolderQuotas:          quotas,
+			Slots:                 slots,
+			Projects:              projects,
+		}, nil
+	}
+
+	var leases []contracts.LeaseRecord
+	if s.deps.Lease != nil {
+		var err error
+		leases, err = s.deps.Lease.ListLeases(ctx)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	projMap := s.loadRegisteredProjects()
 	projLeaseProfiles := make(map[string]contracts.LeaseRecord)
 	slots := make([]contracts.SlotTelemetryV1, 0, len(leases))
@@ -208,56 +268,7 @@ func (s *Service) PoolStatus(ctx context.Context, projectFilter string) (*contra
 			continue
 		}
 
-		branches := make(map[string]string, len(l.Repos))
-		primaryBranch := ""
-		for _, r := range l.Repos {
-			if r.Branch != "" {
-				branches[r.Name] = r.Branch
-				if primaryBranch == "" || r.Name == l.MainRepoName {
-					primaryBranch = r.Branch
-				}
-			}
-		}
-
-		var ramCur int64
-		var ramObservedPeak int64
-		if s.deps.ContainerRAM != nil && l.PrimaryContainerID != "" {
-			ramCur = s.deps.ContainerRAM.ReadContainerMemoryBytes(ctx, l.PrimaryContainerID, l.CgroupPath)
-			if pr, ok := s.deps.ContainerRAM.(ContainerMemoryPeakReader); ok {
-				ramObservedPeak = pr.ReadContainerMemoryPeakBytes(ctx, l.PrimaryContainerID, l.CgroupPath)
-			}
-		}
-
-		ageSec := int64(0)
-		if !l.CreatedAt.IsZero() {
-			ageSec = int64(now.Sub(l.CreatedAt).Seconds())
-			if ageSec < 0 {
-				ageSec = 0
-			}
-		}
-
-		slots = append(slots, contracts.SlotTelemetryV1{
-			SlotID:               l.SlotID,
-			ProjectKey:           l.ProjectKey,
-			ProjectLabel:         l.ProjectLabel,
-			RepoRoot:             l.RepoRoot,
-			State:                l.State,
-			Holder:               l.Holder,
-			SessionSHA256:        l.SessionSHA256,
-			Ephemeral:            l.Ephemeral,
-			CreatedAt:            l.CreatedAt,
-			LastActivityAt:       l.LastActivityAt,
-			LeaseAgeSec:          ageSec,
-			Branch:               primaryBranch,
-			Branches:             branches,
-			RAMCurrentBytes:      ramCur,
-			RAMObservedPeakBytes: ramObservedPeak,
-			RAMPeakBytes:         l.RAMPeakBytes,
-			RAMLimitBytes:        l.RAMLimitBytes,
-			ForwardPorts:         copyStringMap(l.ForwardPorts),
-			AllowedHosts:         append([]string(nil), l.AllowedHosts...),
-			Repos:                append([]contracts.RepoStatus(nil), l.Repos...),
-		})
+		slots = append(slots, s.buildSlotTelemetry(ctx, l, now))
 	}
 
 	sort.Slice(slots, func(i, j int) bool {
@@ -303,6 +314,59 @@ func (s *Service) PoolStatus(ctx context.Context, projectFilter string) (*contra
 		Slots:                 slots,
 		Projects:              projects,
 	}, nil
+}
+
+func (s *Service) buildSlotTelemetry(ctx context.Context, l contracts.LeaseRecord, now time.Time) contracts.SlotTelemetryV1 {
+	branches := make(map[string]string, len(l.Repos))
+	primaryBranch := ""
+	for _, r := range l.Repos {
+		if r.Branch != "" {
+			branches[r.Name] = r.Branch
+			if primaryBranch == "" || r.Name == l.MainRepoName {
+				primaryBranch = r.Branch
+			}
+		}
+	}
+
+	var ramCur int64
+	var ramObservedPeak int64
+	if s.deps.ContainerRAM != nil && l.PrimaryContainerID != "" {
+		ramCur = s.deps.ContainerRAM.ReadContainerMemoryBytes(ctx, l.PrimaryContainerID, l.CgroupPath)
+		if pr, ok := s.deps.ContainerRAM.(ContainerMemoryPeakReader); ok {
+			ramObservedPeak = pr.ReadContainerMemoryPeakBytes(ctx, l.PrimaryContainerID, l.CgroupPath)
+		}
+	}
+
+	ageSec := int64(0)
+	if !l.CreatedAt.IsZero() {
+		ageSec = int64(now.Sub(l.CreatedAt).Seconds())
+		if ageSec < 0 {
+			ageSec = 0
+		}
+	}
+
+	return contracts.SlotTelemetryV1{
+		SlotID:               l.SlotID,
+		ProjectKey:           l.ProjectKey,
+		ProjectLabel:         l.ProjectLabel,
+		RepoRoot:             l.RepoRoot,
+		State:                l.State,
+		Holder:               l.Holder,
+		SessionSHA256:        l.SessionSHA256,
+		Ephemeral:            l.Ephemeral,
+		CreatedAt:            l.CreatedAt,
+		LastActivityAt:       l.LastActivityAt,
+		LeaseAgeSec:          ageSec,
+		Branch:               primaryBranch,
+		Branches:             branches,
+		RAMCurrentBytes:      ramCur,
+		RAMObservedPeakBytes: ramObservedPeak,
+		RAMPeakBytes:         l.RAMPeakBytes,
+		RAMLimitBytes:        l.RAMLimitBytes,
+		ForwardPorts:         copyStringMap(l.ForwardPorts),
+		AllowedHosts:         append([]string(nil), l.AllowedHosts...),
+		Repos:                append([]contracts.RepoStatus(nil), l.Repos...),
+	}
 }
 
 // Logs fetches container logs for the target slot.
