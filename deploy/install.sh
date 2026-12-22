@@ -344,14 +344,14 @@ write_client_config() {
 }
 
 wire_json_mcp_client() {
-  local target="$1" root_key="$2" is_vscode="$3" ado_bin="$4" dir tmp
+  local target="$1" root_key="$2" schema="$3" ado_bin="$4" dir tmp
   dir="$(dirname "${target}")"; mkdir -p "${dir}"
   tmp="$(mktemp "${dir}/.mcp-merge.XXXXXX")"
   CLEANUP_FILES+=("${tmp}")
   if command -v python3 >/dev/null 2>&1; then
-    python3 - "${target}" "${root_key}" "${MCP_SERVER_KEY}" "${ado_bin}" "${is_vscode}" > "${tmp}" <<'PY'
+    python3 - "${target}" "${root_key}" "${MCP_SERVER_KEY}" "${ado_bin}" "${schema}" > "${tmp}" <<'PY'
 import json, os, sys
-target, root_key, server_key, ado_bin, is_vscode = sys.argv[1:6]
+target, root_key, server_key, ado_bin, schema = sys.argv[1:6]
 data = {}
 if os.path.exists(target):
     raw = open(target, "r", encoding="utf-8").read().strip()
@@ -359,14 +359,14 @@ if os.path.exists(target):
 if not isinstance(data, dict): raise SystemExit(f"Expected JSON object in {target}")
 section = data.setdefault(root_key, {})
 if not isinstance(section, dict): raise SystemExit(f"Expected object at '{root_key}' in {target}")
-section[server_key] = ({"type": "stdio", "command": ado_bin, "args": ["mcp"]}
-                       if is_vscode == "1" else {"command": ado_bin, "args": ["mcp"]})
+section[server_key] = ({"type": "local", "command": [ado_bin, "mcp"]}
+                       if schema == "opencode" else {"command": ado_bin, "args": ["mcp"]})
 print(json.dumps(data, indent=2, ensure_ascii=False))
 PY
   elif command -v jq >/dev/null 2>&1; then
     local existing="{}" entry
     [[ -s "${target}" ]] && existing="$(cat "${target}")"
-    if [[ "${is_vscode}" == "1" ]]; then entry="$(jq -n --arg c "${ado_bin}" '{type:"stdio",command:$c,args:["mcp"]}')"
+    if [[ "${schema}" == "opencode" ]]; then entry="$(jq -n --arg c "${ado_bin}" '{type:"local",command:[$c,"mcp"]}')"
     else entry="$(jq -n --arg c "${ado_bin}" '{command:$c,args:["mcp"]}')"; fi
     printf '%s\n' "${existing}" | jq --arg rk "${root_key}" --arg sk "${MCP_SERVER_KEY}" --argjson e "${entry}" \
       '.[$rk] = ((.[$rk] // {}) + {($sk): $e})' > "${tmp}"
@@ -398,8 +398,9 @@ wire_mcp_clients() {
     cfg_path="$(client_config_path "${c}" "${DET_OS}")"
     case "${c}" in
       codex) wire_codex_toml "${cfg_path}" "${ado_bin}" ;;
-      vscode) wire_json_mcp_client "${cfg_path}" "servers" "1" "${ado_bin}" ;;
-      *) wire_json_mcp_client "${cfg_path}" "mcpServers" "0" "${ado_bin}" ;;
+      opencode) wire_json_mcp_client "${cfg_path}" "mcp" "opencode" "${ado_bin}" ;;
+      vscode) wire_json_mcp_client "${cfg_path}" "servers" "standard" "${ado_bin}" ;;
+      *) wire_json_mcp_client "${cfg_path}" "mcpServers" "standard" "${ado_bin}" ;;
     esac
   done
 }
