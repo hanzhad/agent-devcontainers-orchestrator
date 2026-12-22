@@ -407,7 +407,8 @@ print_plan() {
     done
   fi
   if [[ "${ROLE}" == "core" || "${ROLE}" == "both" ]]; then
-    actions+=("download ${DOWNLOAD_BASE_URL}/docker-compose.yml" "install ${CORE_DIR}/docker-compose.yml")
+    [[ "${ROLE}" == "core" ]] && actions+=("download ${DOWNLOAD_BASE_URL}/SHA256SUMS")
+    actions+=("download ${DOWNLOAD_BASE_URL}/docker-compose.yml" "verify sha256 docker-compose.yml" "install ${CORE_DIR}/docker-compose.yml")
     [[ "${NO_START}" -eq 0 ]] && actions+=("docker compose -f ${CORE_DIR}/docker-compose.yml up -d")
   fi
   if [[ "${JSON_OUT}" -eq 1 ]]; then
@@ -435,11 +436,9 @@ install_client() {
 }
 
 install_core() {
+  [[ -f "${TMP_DIR}/SHA256SUMS" ]] || fetch_file "${DOWNLOAD_BASE_URL}/SHA256SUMS" "${TMP_DIR}/SHA256SUMS"
   fetch_file "${DOWNLOAD_BASE_URL}/docker-compose.yml" "${TMP_DIR}/docker-compose.yml"
-  [[ -f "${TMP_DIR}/SHA256SUMS" ]] || fetch_file "${DOWNLOAD_BASE_URL}/SHA256SUMS" "${TMP_DIR}/SHA256SUMS" 2>/dev/null || true
-  if [[ -f "${TMP_DIR}/SHA256SUMS" ]] && grep -qE '[[:space:]]\*?docker-compose\.yml$' "${TMP_DIR}/SHA256SUMS"; then
-    verify_checksum "${TMP_DIR}/SHA256SUMS" "docker-compose.yml" "${TMP_DIR}/docker-compose.yml"
-  fi
+  verify_checksum "${TMP_DIR}/SHA256SUMS" "docker-compose.yml" "${TMP_DIR}/docker-compose.yml"
   atomic_install_file "${TMP_DIR}/docker-compose.yml" "${CORE_DIR}/docker-compose.yml" 0644
   if [[ "${NO_START}" -eq 0 ]]; then
     docker compose -f "${CORE_DIR}/docker-compose.yml" up -d
