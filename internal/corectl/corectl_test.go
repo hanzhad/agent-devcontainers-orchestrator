@@ -3,6 +3,7 @@ package corectl
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -283,6 +284,46 @@ func TestRunExecutesCommandsInOrderAndStopsOnError(t *testing.T) {
 		}
 		if called {
 			t.Fatal("runner was invoked despite validation error")
+		}
+	})
+}
+
+func TestBuildCommandsRelativeCoreDirNoDuplication(t *testing.T) {
+	cfg := clientcfg.Config{Transport: "docker"}
+
+	t.Run("empty compose file with relative core dir", func(t *testing.T) {
+		specs, err := BuildCommands(cfg, Request{Action: ActionUp, CoreDir: "deploy"})
+		if err != nil {
+			t.Fatalf("BuildCommands error: %v", err)
+		}
+		if len(specs) != 1 {
+			t.Fatalf("len(specs) = %d, want 1", len(specs))
+		}
+		fIdx := slices.Index(specs[0].Args, "-f")
+		if fIdx < 0 || fIdx+1 >= len(specs[0].Args) {
+			t.Fatalf("Args = %v, missing -f compose file", specs[0].Args)
+		}
+		effective := filepath.ToSlash(filepath.Join(specs[0].Dir, specs[0].Args[fIdx+1]))
+		if effective != "deploy/docker-compose.yml" {
+			t.Fatalf("effective compose path = %q (Dir=%q, -f=%q), want %q", effective, specs[0].Dir, specs[0].Args[fIdx+1], "deploy/docker-compose.yml")
+		}
+	})
+
+	t.Run("relative compose file with relative core dir", func(t *testing.T) {
+		specs, err := BuildCommands(cfg, Request{Action: ActionUp, CoreDir: "deploy", ComposeFile: "deploy/docker-compose.yml"})
+		if err != nil {
+			t.Fatalf("BuildCommands error: %v", err)
+		}
+		if len(specs) != 1 {
+			t.Fatalf("len(specs) = %d, want 1", len(specs))
+		}
+		fIdx := slices.Index(specs[0].Args, "-f")
+		if fIdx < 0 || fIdx+1 >= len(specs[0].Args) {
+			t.Fatalf("Args = %v, missing -f compose file", specs[0].Args)
+		}
+		effective := filepath.ToSlash(filepath.Join(specs[0].Dir, specs[0].Args[fIdx+1]))
+		if effective != "deploy/docker-compose.yml" {
+			t.Fatalf("effective compose path = %q (Dir=%q, -f=%q), want %q", effective, specs[0].Dir, specs[0].Args[fIdx+1], "deploy/docker-compose.yml")
 		}
 	})
 }

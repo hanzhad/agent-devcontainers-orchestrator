@@ -124,7 +124,7 @@ func BuildCommands(cfg clientcfg.Config, req Request) ([]CommandSpec, error) {
 
 	specs := make([]CommandSpec, 0, len(rawCmds))
 	for _, composeArgs := range rawCmds {
-		specs = append(specs, wrapCommand(transport, cfg, coreDir, composeArgs))
+		specs = append(specs, wrapCommand(transport, cfg, composeArgs))
 	}
 	return specs, nil
 }
@@ -149,7 +149,7 @@ func Run(ctx context.Context, cfg clientcfg.Config, req Request, runner Runner) 
 	return nil
 }
 
-func wrapCommand(transport string, cfg clientcfg.Config, coreDir string, composeArgs []string) CommandSpec {
+func wrapCommand(transport string, cfg clientcfg.Config, composeArgs []string) CommandSpec {
 	switch transport {
 	case string(operator.TransportWSL):
 		args := make([]string, 0, 2+len(composeArgs))
@@ -168,7 +168,7 @@ func wrapCommand(transport string, cfg clientcfg.Config, coreDir string, compose
 		args = append(args, cfg.SSHTarget, strings.Join(quoted, " "))
 		return CommandSpec{Bin: "ssh", Args: args}
 	default:
-		return CommandSpec{Bin: "docker", Args: composeArgs, Dir: coreDir}
+		return CommandSpec{Bin: "docker", Args: composeArgs}
 	}
 }
 
