@@ -167,15 +167,13 @@ client_is_detected() {
 }
 
 json_escape() {
-  local s="$1" out="" i ch len=${#1}
-  for (( i=0; i<len; i++ )); do
-    ch="${s:i:1}"
-    case "${ch}" in
-      '\\') out+='\\\\' ;; '"') out+='\\"' ;; $'\n') out+='\\n' ;; $'\r') out+='\\r' ;; $'\t') out+='\\t' ;;
-      *) out+="${ch}" ;;
-    esac
-  done
-  printf '"%s"' "${out}"
+  local s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  s="${s//$'\n'/\\n}"
+  s="${s//$'\r'/\\r}"
+  s="${s//$'\t'/\\t}"
+  printf '"%s"' "${s}"
 }
 
 json_string_array() {
