@@ -6,7 +6,7 @@
 The system uses a two-part architecture:
 
 1. **Core container (`devcontainer-orchestrator`):** Runs on your Linux, macOS, WSL2, or VPS host via Docker Compose and manages isolated devcontainer slots, Git mirrors, RAM secrets, and the zero-trust egress gateway.
-2. **Native host client (`ado`):** Cross-platform Go binary (`linux`, `darwin`, `windows`) that serves MCP over `stdio` (`ado mcp`), manages the core stack (`ado core`), unlocks RAM secrets (`ado auth-unlock`), and bridges IPC over `docker`, `unix`, or `ssh` with zero open TCP ports.
+2. **Native host client (`ado`):** Cross-platform Go binary (`linux`, `darwin`, `windows`) that serves MCP over `stdio` (`ado mcp`), manages the core stack (`ado core`), unlocks RAM secrets (`ado auth-unlock`), and bridges IPC over `docker`, `unix`, `wsl`, or `ssh` with zero open TCP ports.
 
 Read [docs/HOW_TO_USE.md](docs/HOW_TO_USE.md) for deployment, topologies, identity profiles, resource sizing, and daily usage.
 
@@ -26,9 +26,9 @@ When a repository lacks `.devcontainer/`, the orchestrator fails fast with `ERR_
 - **Zero-trust network sandbox:** Locks every slot into an `internal: true` network behind an SSRF-safe allowlist gateway and `127.0.0.1` ephemeral port proxy.
 - **Pre-CLI security validator:** Blocks host bind mounts, `initializeCommand`, `privileged: true`, host namespaces, and plaintext secrets before `@devcontainers/cli` runs.
 - **Client-local `profile.json` and Verified pushes:** Verifies `.devcontainer/agent-devcontainer/profile.json` against GitHub API, holds active secrets strictly in daemon RAM, and signs GitHub App pushes via `git-remote-ado`.
-- **Unified `ado` host client:** Runs `ado mcp` on the host using `client.json` (`transport`: `docker|unix|ssh`), scans local `.devcontainer/` edits (`config_source`: `auto|local|remote`), holds `lease_token` in session memory, and bridges IPC with zero open TCP ports.
+- **Unified `ado` host client:** Runs `ado mcp` on the host using `client.json` (`transport`: `docker|unix|wsl|ssh`), scans local `.devcontainer/` edits (`config_source`: `auto|local|remote`), holds `lease_token` in session memory, and bridges IPC with zero open TCP ports.
 - **Portable project references:** Accepts `owner/repo` slugs, remote URLs, client host paths, sticky labels, or 8-hex project keys across `ado` CLI and MCP tools.
-- **Neutral `v1` Operator JSON API:** Exposes `ado operator` and `devcontainer-orchestrator operator` commands (`status`, `fs`, `acquire`, `resume`, `park`, `release`, `exec`, `pool`, `logs`, `pause`, `quota`, `cache`, `rescue`).
+- **Neutral `v1` Operator JSON API:** Exposes `devcontainer-orchestrator operator` commands (`status`, `fs`, `acquire`, `resume`, `park`, `release`, `exec`, `pool`, `logs`, `pause`, `quota`, `cache`, `rescue`) on the daemon CLI.
 
 ## Resource Configuration (`POOL_RAM_LIMIT`, `POOL_CPU_LIMIT`, `hostRequirements`)
 
@@ -95,16 +95,16 @@ Use `ado` to manage the core container, RAM secrets, client config, and MCP stdi
 ```bash
 # Manage the core container stack
 ado core up
-ado core logs
-ado core restart --mode rpc
-ado core update --mode rpc
+ado core logs --tail 200 --follow
+ado core restart
+ado core update
 ado core down
 
 # Unlock a GitHub App private key in daemon RAM via stdin
 cat /path/to/github-app.pem | ado auth-unlock --key demo-app
 
 # Initialize and verify .devcontainer/agent-devcontainer/profile.json
-ado profile init --project /path/to/repo --auth app --app-id 123456 --secret-source ram --secret-key demo-app
+ado profile_init --project /path/to/repo --auth app --app-id 123456 --secret-source ram --secret-key demo-app
 
 # Inspect resolved client.json path and settings
 ado config path
@@ -135,6 +135,7 @@ MCP clients launch `ado mcp`, which reads `client.json` and bridges IPC over the
 | :--- | :--- | :--- |
 | Local Linux/macOS Unix socket | `unix` | `ado mcp` |
 | macOS / Linux / Windows + Docker | `docker` | `ado mcp` |
+| Windows + WSL2 Docker | `wsl` | `ado mcp` |
 | Remote VPS over SSH | `ssh` (`ssh_target: "user@<vps-ip>"`) | `ado mcp` |
 
 Pass `--ro` for read-only inspection (`8` tools), `--rw` (default, `23` tools), or `--holder-prefix <name>` to restrict slot ownership per client.

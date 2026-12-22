@@ -48,10 +48,10 @@ Key flags (`deploy/install.sh` / `deploy/install.ps1`):
 - `--yes` (`-Yes`): skip prompts and apply flags or detected defaults.
 - `--dry-run [--json]` (`-DryRun -Json`): print planned actions without modifying files.
 - `--role both|client|core` (`-Role`): install both components, host client only, or core Compose file only.
-- `--transport docker|unix|ssh` (`-Transport`): configure `client.json` transport.
-- `--container <name>`, `--socket <path>`, `--ssh-target <user@host>`, `--workspace-root <dir>`: set `client.json` fields.
-- `--core-dir <dir>`, `--bin-dir <dir>`, `--config <path>`: override install paths.
-- `--client <name>` (repeatable): wire MCP config for `claude-code`, `cursor`, `windsurf`, `antigravity`, `codex`, `opencode`, `gemini-cli`, or `vscode`.
+- `--transport docker|unix|ssh` (`deploy/install.sh`) or `-Transport docker|wsl|ssh` (`deploy/install.ps1`, optional `-WslDistro <name>`): configure `client.json` transport.
+- `--container <name>`, `--socket <path>`, `--ssh-target <user@host>`, `--workspace-root <dir>` (`-Container`, `-Socket`, `-SshTarget`, `-WorkspaceRoot`): set `client.json` fields.
+- `--core-dir <dir>`, `--bin-dir <dir>`, `--config <path>` (`-CoreDir`, `-BinDir`, `-Config`): override install paths.
+- `--client <name>` (`-Client`, repeatable): wire MCP config for `claude-code`, `cursor`, `windsurf`, `antigravity`, `codex`, `opencode`, `gemini-cli`, or `vscode`.
 - `--no-start` (`-NoStart`): install `docker-compose.yml` without running `docker compose up -d`.
 
 ### Core `.env` and `ado core` Lifecycle
@@ -73,16 +73,15 @@ Uncomment `POOL_CPU_LIMIT: "10"` in `docker-compose.yml` or change it to `POOL_C
 Manage the core container with `ado core`:
 
 ```bash
-ado core up
-ado core logs
+ado core up [--compose-file <path>] [--core-dir <dir>]
+ado core logs [--tail 200] [--follow]
 ado core down
-ado core restart --mode rpc --timeout 60
-ado core update --mode rpc --timeout 60 [--build] [--force]
+ado core restart
+ado core update
 ```
 
-- `ado core restart` drains the daemon (`--mode rpc` by default, or `--mode slots` to wait for active slots), restarts the container, and polls `status --json` until ready.
-- `ado core update` pulls the target image (or builds with `--build`), skips restart when the image ID is unchanged unless `--force` is set, quiesces the daemon, recreates the container, and polls `status --json`.
-- If `quiesce --wait` fails or times out, `ado core` runs `quiesce --off` and exits non-zero without restarting.
+- `ado core up`, `down`, `restart`, `update`, and `logs` run Docker Compose lifecycle actions against `--compose-file` (`-f`, or `ADO_COMPOSE_FILE`) or `<core-dir>/docker-compose.yml` (`ADO_CORE_DIR`).
+- Use `ado quiesce --mode rpc|slots --wait --timeout 60s` before maintenance and `ado quiesce --off` to resume accepting new work.
 
 The Compose file mounts `/var/run/docker.sock`, `${PROJECTS_ROOT:-ado-projects}:/projects`, `${STATE_DIR:-./state}:/state`, and `/run/devcontainer-orchestrator` as `tmpfs` (`mode=0700,uid=0,gid=0`).
 
@@ -125,11 +124,11 @@ Slot containers never mount `PROJECTS_ROOT`, `STATE_DIR`, or `/var/run/docker.so
 | Topology | Daemon `/projects` Storage | Editor / Client Checkout | `client.json` Transport |
 | :--- | :--- | :--- | :--- |
 | macOS / Linux | `ado-projects` volume (or `~/Projects`) | Local folder | `docker` or `unix` |
-| Windows + WSL2 | `ado-projects` volume (or WSL2 ext4 folder) | `C:\Users\<user>\IdeaProjects\<repo>` | `docker` |
+| Windows + WSL2 | `ado-projects` volume (or WSL2 ext4 folder) | `C:\Users\<user>\IdeaProjects\<repo>` | `wsl` or `docker` |
 | Remote VPS | `ado-projects` volume (or VPS disk) | Local laptop folder | `ssh` (`ssh_target: "user@<vps-ip>"`) |
 
 - **Default (`ado-projects` volume):** Keep `PROJECTS_ROOT` unset in `.env`.
-  `ado mcp` reads local `.devcontainer/` changes on the host and sends them to the daemon over `docker`, `unix`, or `ssh`.
+  `ado mcp` reads local `.devcontainer/` changes on the host and sends them to the daemon over `docker`, `unix`, `wsl`, or `ssh`.
 - **Optional `PROJECTS_ROOT` bind-mount:**
   **Warning:** Do not place `PROJECTS_ROOT` under `/mnt/c/...` on Windows + WSL2.
   Keep `PROJECTS_ROOT` on a native Linux filesystem (such as `/home/<user>/Projects`) for POSIX permissions and fast Git I/O.
@@ -202,7 +201,7 @@ GitHub App mode mints short-lived installation tokens per repository and produce
    ```
 2. Generate and verify `.devcontainer/agent-devcontainer/profile.json` against GitHub API:
    ```bash
-   ado profile init --project . --auth app --app-id 123456 --secret-source ram --secret-key demo-app
+   ado profile_init --project . --auth app --app-id 123456 --secret-source ram --secret-key demo-app
    ```
    Or call MCP `profile_init(auth="app", app_id="123456", secret_source="ram", secret_key="demo-app")`.
 3. To keep the key on the client instead (`--secret-source file`), save `.devcontainer/agent-devcontainer/secrets/github-app.pem` (`chmod 600`) and pass `--secret-file secrets/github-app.pem`.
@@ -237,9 +236,9 @@ Token mode authenticates with a GitHub PAT and signs commits inside the slot wit
    printf '%s' "$GH_TOKEN" | ado auth-unlock --key demo-pat
    cat ~/.ssh/id_ed25519 | ado auth-unlock --key demo-sign --kind signing
    ```
-3. Run `ado profile init` (or MCP `profile_init`) to verify `GET /user` and `GET /users/{login}/ssh_signing_keys`:
+3. Run `ado profile_init` (or MCP `profile_init`) to verify `GET /user` and `GET /users/{login}/ssh_signing_keys`:
    ```bash
-   ado profile init --project . --auth token --secret-source ram --secret-key demo-pat --signing-source ram --signing-key demo-sign
+   ado profile_init --project . --auth token --secret-source ram --secret-key demo-pat --signing-source ram --signing-key demo-sign
    ```
 
 ### Secret Sources (`ram` vs `file`), Verification Cache, and Drift Guard
@@ -306,6 +305,6 @@ Follow this sequence for daily tasks via `ado mcp` (or equivalent `ado` CLI subc
 
 ### CLI and Operator Commands
 
-- `ado exec <slot_id> --lease-token <tok> -- <cmd...>` requires `--lease-token` explicitly, unlike `ado mcp`.
-- `ado project clone <owner/repo|url>`, `ado profile init`, and `ado fs <op> <slot_id|@main>` mirror the MCP tools.
-- Operators can run `ado auth-unlock`, `ado core`, `ado operator` (`pool`, `logs`, `pause`, `quota`, `cache`, `quiesce`), and `ado rescue` (`list`, `inspect`, `annotate`, `purge`).
+- Run slot commands with `ado exec --slot <slot_id> --session <session_id> -- <cmd...>`.
+- `ado` exposes the flat snake_case agent actions matching MCP (`ado acquire`, `ado resume`, `ado park`, `ado release`, `ado status`, `ado doctor`, `ado init`, `ado profile_init`, `ado project_clone`, `ado project_create`, `ado project_sync`, `ado set_remote`, `ado read`, `ado edit`, `ado write`, `ado put`, `ado get`, `ado glob`, `ado grep`, `ado diff`, `ado rescue_inspect`, `ado rescue_annotate`).
+- Host operational commands on `ado` include `ado auth-unlock`, `ado core`, `ado config`, `ado quiesce`, and `ado lease-check`; daemon-side `operator` (`pool`, `logs`, `pause`, `quota`, `cache`, `quiesce`) and `rescue` commands run on `devcontainer-orchestrator`.
