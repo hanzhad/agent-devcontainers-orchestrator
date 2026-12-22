@@ -175,12 +175,7 @@ assert_json_str() {
   local json_text="$1"
   local py_check="$2"
   local ctx="$3"
-  if ! python3 - "${py_check}" <<<"${json_text}" <<'PY'
-import json, sys
-data = json.loads(sys.stdin.read())
-ok = eval(sys.argv[1], {"data": data, "isinstance": isinstance, "str": str, "bool": bool, "list": list, "dict": dict, "int": int})
-sys.exit(0 if ok else 1)
-PY
+  if ! python3 -c 'import json, sys; data = json.loads(sys.stdin.read()); ok = eval(sys.argv[1], {"data": data, "isinstance": isinstance, "str": str, "bool": bool, "list": list, "dict": dict, "int": int}); sys.exit(0 if ok else 1)' "${py_check}" <<<"${json_text}"
   then
     fail "${ctx}: JSON check failed (${py_check}); got=${json_text}"
     return 1
