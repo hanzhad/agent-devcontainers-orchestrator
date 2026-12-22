@@ -19,6 +19,29 @@ jobs:
       - name: Run contract checks
         run: bash scripts/check-contracts.sh
 
+      - name: Build cross-platform ado binaries and SHA256SUMS
+        run: |
+          mkdir -p dist
+          docker run --rm \
+            -u "$(id -u):$(id -g)" \
+            -v "${GITHUB_WORKSPACE}:/src" \
+            -w /src \
+            -e HOME=/tmp \
+            -e GOCACHE=/tmp/go-build \
+            -e GOMODCACHE=/tmp/go-mod \
+            -e CGO_ENABLED=0 \
+            -e GITHUB_REF_NAME="${GITHUB_REF_NAME}" \
+            golang:1.25-bookworm \
+            bash -euo pipefail -c '
+              ldflags="-s -w -X main.version=${GITHUB_REF_NAME}"
+              GOOS=linux   GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="${ldflags}" -o dist/ado-linux-amd64 ./cmd/ado
+              GOOS=linux   GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags="${ldflags}" -o dist/ado-linux-arm64 ./cmd/ado
+              GOOS=darwin  GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="${ldflags}" -o dist/ado-darwin-amd64 ./cmd/ado
+              GOOS=darwin  GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags="${ldflags}" -o dist/ado-darwin-arm64 ./cmd/ado
+              GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="${ldflags}" -o dist/ado-windows-amd64.exe ./cmd/ado
+            '
+          (cd dist && LC_ALL=C sha256sum ado-* > SHA256SUMS)
+
       - name: Set up QEMU
         uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
 
@@ -60,3 +83,5 @@ jobs:
             deploy/devcontainer-orchestrator.sh
             deploy/install-mcp.sh
             deploy/install-mcp.ps1
+            dist/ado-*
+            dist/SHA256SUMS
