@@ -453,10 +453,19 @@ try {
     $ado10 = [System.IO.Path]::Combine($bin10, 'ado.exe')
     $staleOld10 = [System.IO.Path]::Combine($bin10, 'ado.exe.old.stale123')
     [void][System.IO.Directory]::CreateDirectory($bin10)
-    [System.IO.File]::WriteAllText($ado10, 'locked-ado-binary', $script:Utf8NoBom)
+    $cmdExe10 = [System.IO.Path]::Combine($env:SystemRoot, 'System32', 'cmd.exe')
+    Copy-Item -LiteralPath $cmdExe10 -Destination $ado10 -Force
     [System.IO.File]::WriteAllText($staleOld10, 'stale-old-backup', $script:Utf8NoBom)
-    $lockHandle10 = [System.IO.File]::Open($ado10, 'Open', 'Read', 'Read,Delete')
+    $lockPsi10 = New-Object System.Diagnostics.ProcessStartInfo
+    $lockPsi10.FileName = $ado10
+    $lockPsi10.UseShellExecute = $false
+    $lockPsi10.RedirectStandardInput = $true
+    $lockPsi10.RedirectStandardOutput = $true
+    $lockPsi10.RedirectStandardError = $true
+    $lockPsi10.CreateNoWindow = $true
+    $lockProc = $null
     try {
+        $lockProc = [System.Diagnostics.Process]::Start($lockPsi10)
         $res10 = Invoke-Installer -EnvDir $env10 -InstallerArgs @(
             '-Yes', '-Role', 'client', '-Transport', 'wsl', '-WslDistro', 'Ubuntu',
             '-BinDir', $bin10, '-Config', $cfg10, '-DownloadBaseUrl', $goodFixture.BaseUrl
@@ -480,7 +489,13 @@ try {
             if ($ok10) { Record-Pass }
         }
     } finally {
-        if ($null -ne $lockHandle10) { $lockHandle10.Close() }
+        if ($null -ne $lockProc) {
+            if (-not $lockProc.HasExited) {
+                try { $lockProc.Kill() } catch { }
+                try { $lockProc.WaitForExit(5000) | Out-Null } catch { }
+            }
+            $lockProc.Dispose()
+        }
     }
 } finally {
     if (Test-Path -LiteralPath $script:TestRoot) {
