@@ -329,12 +329,51 @@ test_core_no_start() {
   pass
 }
 
+# 7. --role core --no-start fails when SHA256SUMS is missing
+test_core_missing_checksums_file() {
+  local env_dir work fixture
+  env_dir="$(new_env_dir core_missing_sums)"
+  work="${env_dir}/work"
+  fixture="${env_dir}/fixture"
+  create_fixture_dir "${fixture}" 0
+  rm -f "${fixture}/SHA256SUMS"
+
+  run_installer "${env_dir}" \
+    --yes --role core --no-start \
+    --core-dir "${work}/core" \
+    --download-base-url "file://${fixture}"
+  assert_nonzero "core missing SHA256SUMS exit status" || return
+  assert_not_exists "${work}/core/docker-compose.yml" "missing SHA256SUMS must not install docker-compose.yml" || return
+  pass
+}
+
+# 8. --role core --no-start fails when SHA256SUMS lacks docker-compose.yml entry
+test_core_missing_compose_checksum_entry() {
+  local env_dir work fixture
+  env_dir="$(new_env_dir core_missing_compose_entry)"
+  work="${env_dir}/work"
+  fixture="${env_dir}/fixture"
+  create_fixture_dir "${fixture}" 0
+  grep -v 'docker-compose.yml' "${fixture}/SHA256SUMS" > "${fixture}/SHA256SUMS.tmp"
+  mv "${fixture}/SHA256SUMS.tmp" "${fixture}/SHA256SUMS"
+
+  run_installer "${env_dir}" \
+    --yes --role core --no-start \
+    --core-dir "${work}/core" \
+    --download-base-url "file://${fixture}"
+  assert_nonzero "core missing docker-compose.yml checksum entry exit status" || return
+  assert_not_exists "${work}/core/docker-compose.yml" "missing compose checksum entry must not install docker-compose.yml" || return
+  pass
+}
+
 test_detect_json
 test_dry_run_json
 test_client_ssh_install
 test_checksum_mismatch_rejected
 test_cursor_mcp_merge
 test_core_no_start
+test_core_missing_checksums_file
+test_core_missing_compose_checksum_entry
 
 echo "install_sh_test.sh: ${PASS_COUNT} passed, ${FAIL_COUNT} failed"
 if [[ "${FAIL_COUNT}" -ne 0 ]]; then
