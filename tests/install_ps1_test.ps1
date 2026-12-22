@@ -444,6 +444,44 @@ try {
         }
         if ($ok9) { Record-Pass }
     }
+
+    # 10. Locked binary replacement renames existing ado.exe aside and cleans stale .old.* backups
+    $env10 = New-EnvDir 'locked-binary-replace'
+    $work10 = [System.IO.Path]::Combine($env10, 'work')
+    $bin10 = [System.IO.Path]::Combine($work10, 'bin')
+    $cfg10 = [System.IO.Path]::Combine($work10, 'client.json')
+    $ado10 = [System.IO.Path]::Combine($bin10, 'ado.exe')
+    $staleOld10 = [System.IO.Path]::Combine($bin10, 'ado.exe.old.stale123')
+    [void][System.IO.Directory]::CreateDirectory($bin10)
+    [System.IO.File]::WriteAllText($ado10, 'locked-ado-binary', $script:Utf8NoBom)
+    [System.IO.File]::WriteAllText($staleOld10, 'stale-old-backup', $script:Utf8NoBom)
+    $lockHandle10 = [System.IO.File]::Open($ado10, 'Open', 'Read', 'Read,Delete')
+    try {
+        $res10 = Invoke-Installer -EnvDir $env10 -InstallerArgs @(
+            '-Yes', '-Role', 'client', '-Transport', 'wsl', '-WslDistro', 'Ubuntu',
+            '-BinDir', $bin10, '-Config', $cfg10, '-DownloadBaseUrl', $goodFixture.BaseUrl
+        )
+        if (Assert-ExitCode $res10 0 'locked-binary-replace') {
+            $ok10 = $true
+            $hash10 = (Get-FileHash -LiteralPath $ado10 -Algorithm SHA256).Hash.ToLowerInvariant()
+            if (-not ($goodFixture.Sha256ByFile.Values -contains $hash10)) {
+                Record-Fail "locked-binary-replace: ado.exe hash $hash10 did not match fixture binary"
+                $ok10 = $false
+            }
+            if (Test-Path -LiteralPath $staleOld10) {
+                Record-Fail "locked-binary-replace: stale backup $staleOld10 was not removed"
+                $ok10 = $false
+            }
+            $newOld10 = @(Get-ChildItem -LiteralPath $bin10 -Filter 'ado.exe.old.*' -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne 'ado.exe.old.stale123' })
+            if ($newOld10.Count -lt 1) {
+                Record-Fail "locked-binary-replace: expected a new ado.exe.old.* backup file in $bin10"
+                $ok10 = $false
+            }
+            if ($ok10) { Record-Pass }
+        }
+    } finally {
+        if ($null -ne $lockHandle10) { $lockHandle10.Close() }
+    }
 } finally {
     if (Test-Path -LiteralPath $script:TestRoot) {
         Remove-Item -LiteralPath $script:TestRoot -Recurse -Force -ErrorAction SilentlyContinue
