@@ -3,37 +3,38 @@
 ## What It Is
 
 `agent-devcontainers-orchestrator` is a self-hosted container pool orchestrator and security sandbox for parallel AI-agent development.
-You run one `devcontainer-orchestrator` container on your laptop, WSL host, or VPS to isolate concurrent coding tasks.
-Read [docs/HOW_TO_USE.md](docs/HOW_TO_USE.md) for deployment, topology setup, auth profiles, resource sizing, and day-to-day usage.
+The system uses a two-part architecture:
+
+1. **Core container (`devcontainer-orchestrator`):** Runs on your Linux, macOS, WSL2, or VPS host via Docker Compose and manages isolated devcontainer slots, Git mirrors, RAM secrets, and the zero-trust egress gateway.
+2. **Native host client (`ado`):** Cross-platform Go binary (`linux`, `darwin`, `windows`) that serves MCP over `stdio` (`ado mcp`), manages the core stack (`ado core`), unlocks RAM secrets (`ado auth-unlock`), and bridges IPC over `docker`, `unix`, `wsl`, or `ssh` with zero open TCP ports.
+
+Read [docs/HOW_TO_USE.md](docs/HOW_TO_USE.md) for deployment, topologies, identity profiles, resource sizing, and daily usage.
 
 ## Why the Dev Containers Standard
 
 The orchestrator builds on the open Dev Containers specification (`devcontainer.json` and `@devcontainers/cli`).
-It also supports the standard multi-repository schema under `customizations.codespaces.repositories` and official Dev Container Features.
+It supports multi-repository setups under `customizations.codespaces.repositories` and official Dev Container Features.
 Teams keep standard project configs without custom image builders or proprietary container formats.
-When a repository lacks `.devcontainer/`, the orchestrator fails fast with `ERR_DEVCONTAINER_MISSING` instead of using a fallback image.
+When a repository lacks `.devcontainer/`, the orchestrator fails fast with `ERR_DEVCONTAINER_MISSING`.
 
-## Why an Orchestrator Over Stock `@devcontainers/cli`
-
-Stock `@devcontainers/cli` starts one container per local folder and trusts the configuration with full host access.
-`agent-devcontainers-orchestrator` adds production isolation and pool management on top of `@devcontainers/cli`:
+## Key Capabilities
 
 - **Parallel slot pool:** Runs multiple isolated workspace volumes (`creating`, `active`, `parked`, `releasing`, `evicting`, `failed`, `removed`) from one repository.
 - **Managed project cache and auto-clone:** Stores daemon-owned Git mirrors in the `ado-projects` volume (`${PROJECTS_ROOT:-ado-projects}:/projects`) and auto-clones or fetches `owner/repo` targets on `acquire`, `project_clone`, `init`, and `@main` reads.
-- **Three-layer RAM scheduler and CPU caps:** Allows idle overcommit, queues heavy `slot_exec` and `build` bursts by live cgroups v2 RAM, and enforces `MemoryHigh`. Set `POOL_CPU_LIMIT` (cores) for pool-wide `cpu.max` enforcement and `hostRequirements.cpus` in `devcontainer.json` for per-slot CPU caps.
+- **Three-layer RAM scheduler and CPU caps:** Allows idle overcommit, queues heavy `exec` and `build` bursts by live cgroups v2 RAM, and enforces `MemoryHigh`. Set `POOL_CPU_LIMIT` for pool-wide `cpu.max` enforcement and `hostRequirements.cpus` in `devcontainer.json` for per-slot CPU caps.
 - **Shared package caches:** Mounts named `type=volume` caches across projects and prunes stale files asynchronously via helper-container LRU.
 - **Zero-trust network sandbox:** Locks every slot into an `internal: true` network behind an SSRF-safe allowlist gateway and `127.0.0.1` ephemeral port proxy.
 - **Pre-CLI security validator:** Blocks host bind mounts, `initializeCommand`, `privileged: true`, host namespaces, and plaintext secrets before `@devcontainers/cli` runs.
 - **Client-local `profile.json` and Verified pushes:** Verifies `.devcontainer/agent-devcontainer/profile.json` against GitHub API, holds active secrets strictly in daemon RAM, and signs GitHub App pushes via `git-remote-ado`.
-- **Thin host MCP `stdio` client:** Runs `agent-devcontainers-orchestrator-mcp` on the host (`--transport unix|docker|wsl|ssh`) to scan local `.devcontainer/` edits (`config_source`: `auto|local|remote`), hold `lease_token` in session memory, and bridge IPC over `devcontainer-orchestrator ipc` with zero open TCP ports.
-- **Portable project references:** Accepts `owner/repo` slugs, remote URLs, client host paths, sticky labels, or 8-hex project keys across CLI and `agent-devcontainers-orchestrator-mcp`.
-- **Neutral `v1` Operator JSON API:** Exposes `devcontainer-orchestrator operator` commands (`status`, `fs`, `acquire`, `resume`, `park`, `release`, `exec`, `pool`, `logs`, `pause`, `quota`, `cache`, `rescue`) for external workspace adapters and dashboards.
+- **Unified `ado` host client:** Runs `ado mcp` on the host using `client.json` (`transport`: `docker|unix|wsl|ssh`), scans local `.devcontainer/` edits (`config_source`: `auto|local|remote`), holds `lease_token` in session memory, and bridges IPC with zero open TCP ports.
+- **Portable project references:** Accepts `owner/repo` slugs, remote URLs, client host paths, sticky labels, or 8-hex project keys across `ado` CLI and MCP tools.
+- **Neutral `v1` Operator JSON API:** Exposes `devcontainer-orchestrator operator` commands (`status`, `fs`, `acquire`, `resume`, `park`, `release`, `exec`, `pool`, `logs`, `pause`, `quota`, `cache`, `rescue`) on the daemon CLI.
 
 ## Resource Configuration (`POOL_RAM_LIMIT`, `POOL_CPU_LIMIT`, `hostRequirements`)
 
 - `POOL_RAM_LIMIT`: Sets the pool RAM budget (defaults to `80%` of host cgroups v2 `memory.max` or `/proc/meminfo` `MemTotal`).
 - `POOL_CPU_LIMIT`: Sets the pool CPU core cap (unset means unlimited). When set to a finite number `>= 0.01`, the daemon writes `<quota> 100000` to the parent cgroup `cpu.max` and rejects slots whose `hostRequirements.cpus` exceeds `POOL_CPU_LIMIT`.
-- `hostRequirements.memory` / `hostRequirements.cpus`: Set per-slot RAM (default `2gb`) and CPU core limit (`> 0`) in `devcontainer.json`. The orchestrator injects `--cpus=<val>` for single-container slots and `cpus: <val>` for Compose slots.
+- `hostRequirements.memory` / `hostRequirements.cpus`: Set per-slot RAM (default `2gb`) and CPU core limit (`> 0`) in `devcontainer.json`.
 
 ## Five Start Scenarios
 
@@ -43,106 +44,103 @@ Stock `@devcontainers/cli` starts one container per local folder and trusts the 
 4. **Skeleton import (`project_sync`):** Imports a local file map or archive, strips `.devcontainer` profiles, `secrets/`, key/token files, and `.git/`, and initializes the repository.
 5. **Inline sandbox (`acquire` with `inline_json`):** Starts an ephemeral `internal: true` slot from raw `devcontainer.json` text alone or combined with `project`.
 
-## Quick Start (3 Steps)
+## Quick Start (Unified Installers)
 
-Deploy the daemon, configure Git and forge identity, and register the MCP client in three steps.
-On Windows + WSL2, run Steps 1 and 2 inside WSL2, then run Step 3 in Windows PowerShell.
+Install the `ado` client binary, `client.json`, MCP client entries, and core Compose stack with `deploy/install.sh` (Linux, macOS, WSL2) or `deploy/install.ps1` (Windows PowerShell).
+Every release verifies `SHA256SUMS` for both `ado` binaries and `docker-compose.yml`.
 
-### Step 1 — Deploy `devcontainer-orchestrator`
+### Human Interactive Wizard
 
-Run these commands on Linux, macOS, a VPS, or inside WSL2 on Windows:
+Run the installer with an interactive terminal to launch the guided setup wizard:
+
+- **Linux, macOS, and WSL2 (`bash`):**
+  ```bash
+  curl -fsSL https://github.com/hanzhad/agent-devcontainers-orchestrator/releases/latest/download/install.sh | bash
+  ```
+- **Windows (PowerShell):**
+  ```powershell
+  irm https://github.com/hanzhad/agent-devcontainers-orchestrator/releases/latest/download/install.ps1 | iex
+  ```
+
+### Agent and Unattended Automation
+
+Use `--detect --json`, `--dry-run --json`, and `--yes` for non-interactive setups:
 
 ```bash
-mkdir -p ~/devcontainer-orchestrator "$HOME/.local/state/devcontainer-orchestrator"
-cd ~/devcontainer-orchestrator
-curl -fsSLO https://github.com/hanzhad/agent-devcontainers-orchestrator/releases/latest/download/docker-compose.yml
-curl -fsSLO https://github.com/hanzhad/agent-devcontainers-orchestrator/releases/latest/download/devcontainer-orchestrator.sh
-chmod +x devcontainer-orchestrator.sh
-printf 'STATE_DIR=%s/.local/state/devcontainer-orchestrator\nPOOL_RAM_LIMIT=12gb\n' "$HOME" > .env
-./devcontainer-orchestrator.sh up
+# 1. Inspect host environment without modifying files
+curl -fsSL https://github.com/hanzhad/agent-devcontainers-orchestrator/releases/latest/download/install.sh | bash -s -- --detect --json
+
+# 2. Preview planned actions as JSON
+curl -fsSL https://github.com/hanzhad/agent-devcontainers-orchestrator/releases/latest/download/install.sh | bash -s -- --dry-run --yes --role both --transport docker --json
+
+# 3. Install core + ado client and wire Cursor MCP
+curl -fsSL https://github.com/hanzhad/agent-devcontainers-orchestrator/releases/latest/download/install.sh | bash -s -- --yes --role both --transport docker --client cursor
+
+# 4. Install client only for a remote VPS over SSH
+curl -fsSL https://github.com/hanzhad/agent-devcontainers-orchestrator/releases/latest/download/install.sh | bash -s -- --yes --role client --transport ssh --ssh-target user@<vps-ip> --client claude-code
 ```
 
-### Step 2 — Initialize Project `profile.json` and Unlock RAM Keys
+On Windows PowerShell, pass flags with a script block:
 
-Unlock your GitHub App RSA private key in daemon RAM via `stdin` (repeat after daemon or host restarts):
+```powershell
+& ([scriptblock]::Create((irm https://github.com/hanzhad/agent-devcontainers-orchestrator/releases/latest/download/install.ps1))) -Yes -Role client -Transport ssh -SshTarget user@<vps-ip> -Client cursor
+```
+
+Supported `--client` targets: `claude-code`, `cursor`, `windsurf`, `antigravity`, `codex`, `opencode`, `gemini-cli`, and `vscode`.
+
+### Core Lifecycle, Identity, and Config Commands
+
+Use `ado` to manage the core container, RAM secrets, client config, and MCP stdio server:
 
 ```bash
-cat /path/to/github-app.pem | docker exec -i devcontainer-orchestrator devcontainer-orchestrator auth-unlock --key demo-app
+# Manage the core container stack
+ado core up
+ado core logs --tail 200 --follow
+ado core restart
+ado core update
+ado core down
+
+# Unlock a GitHub App private key in daemon RAM via stdin
+cat /path/to/github-app.pem | ado auth-unlock --key demo-app
+
+# Initialize and verify .devcontainer/agent-devcontainer/profile.json
+ado profile_init --project /path/to/repo --auth app --app-id 123456 --secret-source ram --secret-key demo-app
+
+# Inspect resolved client.json path and settings
+ado config path
+ado config show
 ```
 
-Run `profile init` inside your project checkout to verify the GitHub App and write `.devcontainer/agent-devcontainer/profile.json`:
+### `client.json` Configuration
 
-```bash
-./devcontainer-orchestrator.sh profile init --project /path/to/repo --auth app --app-id 123456 --secret-source ram --secret-key demo-app
+`ado` reads `${XDG_CONFIG_HOME:-~/.config}/ado/client.json` on POSIX hosts and `%APPDATA%\ado\client.json` on Windows (override with `ADO_CONFIG` or `--config`).
+
+```json
+{
+  "version": 1,
+  "transport": "docker",
+  "container": "devcontainer-orchestrator",
+  "socket_path": "/run/devcontainer-orchestrator/orchestrator.sock",
+  "ssh_target": "",
+  "workspace_root": "/home/you/Projects"
+}
 ```
-
-Pass `--secret-source file --secret-file secrets/github-app.pem` (`chmod 600`) to keep the private key on the client without `auth-unlock`.
-Pass `--auth token` with `--signing-source ram|file` to use a personal access token and registered OpenSSH signing key.
-
-### Step 3 — Install the MCP Client
-
-Run the one-command installer below on your workstation (Windows PowerShell on Windows + WSL2, or Bash on macOS and Linux).
-
-## One-Command MCP Client Installation
-
-Run `install-mcp.ps1` or `install-mcp.sh` on your host to configure `agent-devcontainers-orchestrator-mcp` over `stdio`.
-The installer detects supported AI clients automatically using Plugin-First Hybrid mode.
-It installs plugins for `antigravity` and `claude-code`, and merges configs for `cursor`, `windsurf`, `claude-desktop`, `gemini-cli`, `vscode`, and `codex`.
-
-- **Windows (PowerShell, interactive auto-detect, WSL2 default):**
-  ```powershell
-  irm https://github.com/hanzhad/agent-devcontainers-orchestrator/releases/latest/download/install-mcp.ps1 | iex
-  ```
-- **Windows (PowerShell, unattended or with flags):**
-  ```powershell
-  & ([scriptblock]::Create((irm https://github.com/hanzhad/agent-devcontainers-orchestrator/releases/latest/download/install-mcp.ps1))) --yes
-  ```
-  Pass `--transport docker` for Docker Desktop or `--wsl-distro <name>` to target a specific WSL2 distribution.
-- **macOS and Linux (Bash, interactive auto-detect):**
-  ```bash
-  curl -fsSL https://github.com/hanzhad/agent-devcontainers-orchestrator/releases/latest/download/install-mcp.sh | bash
-  ```
-- **macOS and Linux (Bash, unattended or with flags):**
-  ```bash
-  curl -fsSL https://github.com/hanzhad/agent-devcontainers-orchestrator/releases/latest/download/install-mcp.sh | bash -s -- --yes
-  ```
-- **Remote VPS over SSH:**
-  ```bash
-  curl -fsSL https://github.com/hanzhad/agent-devcontainers-orchestrator/releases/latest/download/install-mcp.sh | bash -s -- --ssh user@<vps-ip> --yes
-  ```
-  ```powershell
-  & ([scriptblock]::Create((irm https://github.com/hanzhad/agent-devcontainers-orchestrator/releases/latest/download/install-mcp.ps1))) --ssh user@<vps-ip> --yes
-  ```
-
-See [docs/HOW_TO_USE.md](docs/HOW_TO_USE.md#6-configure-agent-devcontainers-orchestrator-mcp-in-your-mcp-client) for all flags (`--mode`, `--client`, `--target`, `--format`, `--print`, `--dry-run`, `--uninstall`, `--remove-legacy-name`, `--ro`, `--rw`, `--holder-prefix`, `--container`).
 
 ## `stdio` MCP Topologies (Zero Open Ports)
 
 Neither `devcontainer-orchestrator` nor worker slots run `sshd` or listen on public TCP ports.
-By default, `install-mcp.ps1` and `install-mcp.sh` invoke `agent-devcontainers-orchestrator-mcp` inside the daemon container over `stdio` with no host binary required:
+MCP clients launch `ado mcp`, which reads `client.json` and bridges IPC over the configured transport:
 
-| Host Environment | Default Container-Exec MCP Command (`install-mcp.*`) |
-| :--- | :--- |
-| macOS / Linux / Windows + Docker | `docker exec -i devcontainer-orchestrator agent-devcontainers-orchestrator-mcp` |
-| Windows + WSL2 Docker | `wsl.exe -e docker exec -i devcontainer-orchestrator agent-devcontainers-orchestrator-mcp` |
-| Remote VPS over SSH | `ssh -T user@<vps-ip> docker exec -i devcontainer-orchestrator agent-devcontainers-orchestrator-mcp` |
+| Host Topology | `client.json` `transport` | MCP Client Command |
+| :--- | :--- | :--- |
+| Local Linux/macOS Unix socket | `unix` | `ado mcp` |
+| macOS / Linux / Windows + Docker | `docker` | `ado mcp` |
+| Windows + WSL2 Docker | `wsl` | `ado mcp` |
+| Remote VPS over SSH | `ssh` (`ssh_target: "user@<vps-ip>"`) | `ado mcp` |
 
-Use `--ro` for read-only inspection (`8` tools), `--rw` (default, `23` tools), or `--holder-prefix <name>` to restrict slot ownership per client.
-
-### Optional Host Thin-Client Mode (Build from Source)
-
-Build `agent-devcontainers-orchestrator-mcp` from source (`go build ./cmd/agent-devcontainers-orchestrator-mcp`) and place it on your host `PATH` only when you need automatic scanning of uncommitted local `.devcontainer/` edits:
-
-| Host Environment | Optional Host Thin-Client Command |
-| :--- | :--- |
-| Local Linux/macOS Unix socket | `agent-devcontainers-orchestrator-mcp --transport unix --socket /run/devcontainer-orchestrator/orchestrator.sock` |
-| macOS / Linux / Windows + Docker | `agent-devcontainers-orchestrator-mcp --transport docker --container devcontainer-orchestrator` |
-| Windows + WSL2 Docker | `agent-devcontainers-orchestrator-mcp --transport wsl --container devcontainer-orchestrator` |
-| Remote VPS over SSH | `agent-devcontainers-orchestrator-mcp --transport ssh --ssh-target user@<vps-ip> --container devcontainer-orchestrator` |
-
-Append `--workspace-root <dir>` when running the host thin client to resolve `owner/repo` paths for local `.devcontainer/` scanning.
+Pass `--ro` for read-only inspection (`8` tools), `--rw` (default, `23` tools), or `--holder-prefix <name>` to restrict slot ownership per client.
 
 ## Documentation and Contracts
 
-See [docs/HOW_TO_USE.md](docs/HOW_TO_USE.md) for step-by-step setup, `profile.json`, `profile init`, `config_source`, pool sizing, and MCP usage.
+See [docs/HOW_TO_USE.md](docs/HOW_TO_USE.md) for step-by-step setup, unified installer options, `ado` commands, `client.json`, `profile.json`, and pool sizing.
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for module boundaries, concurrency design, security invariants, and the `v1` JSON API.

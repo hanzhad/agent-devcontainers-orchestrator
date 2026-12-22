@@ -40,7 +40,8 @@ jobs:
               GOOS=darwin  GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags="${ldflags}" -o dist/ado-darwin-arm64 ./cmd/ado
               GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="${ldflags}" -o dist/ado-windows-amd64.exe ./cmd/ado
             '
-          (cd dist && LC_ALL=C sha256sum ado-* > SHA256SUMS)
+          cp deploy/docker-compose.yml dist/docker-compose.yml
+          (cd dist && LC_ALL=C sha256sum ado-* docker-compose.yml > SHA256SUMS)
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
@@ -79,9 +80,8 @@ jobs:
         uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           files: |
+            deploy/install.sh
+            deploy/install.ps1
             deploy/docker-compose.yml
-            deploy/devcontainer-orchestrator.sh
-            deploy/install-mcp.sh
-            deploy/install-mcp.ps1
             dist/ado-*
             dist/SHA256SUMS
