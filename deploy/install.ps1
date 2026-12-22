@@ -210,7 +210,8 @@ function Write-FileAtomic {
     $parent = Split-Path -Parent $DestPath
     if (-not [string]::IsNullOrWhiteSpace($parent) -and -not (Test-Path -LiteralPath $parent)) { [void][System.IO.Directory]::CreateDirectory($parent) }
     $leaf = Split-Path -Leaf $DestPath
-    Get-ChildItem -LiteralPath $parent -Filter "$leaf.old.*" -ErrorAction SilentlyContinue | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
+    $sweepDir = if ([string]::IsNullOrWhiteSpace($parent)) { '.' } else { $parent }
+    Get-ChildItem -LiteralPath $sweepDir -Filter "$leaf.old.*" -ErrorAction SilentlyContinue | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
     $tmp = $DestPath + '.tmp.' + [System.Guid]::NewGuid().ToString('N')
     try {
         if (-not [string]::IsNullOrWhiteSpace($SourcePath)) { [System.IO.File]::Copy($SourcePath, $tmp, $true) } else { [System.IO.File]::WriteAllText($tmp, $Content, $script:Utf8NoBom) }
