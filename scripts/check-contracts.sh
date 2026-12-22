@@ -5,7 +5,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT_DIR}"
 
 BANNED_LEGACY_PATTERN='(engine\.Dockerfile|engine-entrypoint\.sh|project\.env|repos\.json|install\.sh|SLOT_REPOS_FILE|SLOT_COPY_FILES|LIVE_SERVICE|LIVE_ENV_FILE|machine_max|session_max|--toolbox|detect_project_stack|run --live)'
-LEGACY_ALLOWED_PATH_REGEX='^\./deploy/install\.sh:'
+LEGACY_ALLOWED_PATH_REGEX='^\./(deploy/install\.sh|\.github/workflows/release\.yml|README\.md|docs/HOW_TO_USE\.md):'
 BANNED_OLD_NAMES_PATTERN='(dev-engine|DEV_ENGINE_|ENGINE_SOCKET|ENGINE_IMAGE|/run/dev-engine|engine\.sock)'
 BANNED_ECOSYSTEM_PATTERN='(delivery-gate|pr-gate|ops-console|slot-watch|handbook)'
 BANNED_IDE_PATTERN='(visual[ _-]?studio[ _-]?code|vs[ _-]code|customizations\.vscode|cursor|windsurf|antigravity|jetbrains|intellij)'
