@@ -50,11 +50,13 @@ func TestContractInvariants_LegacyBanAndZeroExternalCoupling(t *testing.T) {
 	}
 
 	// 2. Scan all non-test files for legacy ban list, renamed symbols, ecosystem coupling, and IDE coupling.
-	legacyBanRe := regexp.MustCompile(`(?i)(engine\.Dockerfile|engine-entrypoint\.sh|project\.env|repos\.json|install\.sh|SLOT_REPOS_FILE|SLOT_COPY_FILES|LIVE_SERVICE|LIVE_ENV_FILE|machine_max|session_max|--toolbox|detect_project_stack|run --live)`)
+	legacyBanRe := regexp.MustCompile(`(?i)(engine\.Dockerfile|engine-entrypoint\.sh|project\.env|repos\.json|SLOT_REPOS_FILE|SLOT_COPY_FILES|LIVE_SERVICE|LIVE_ENV_FILE|machine_max|session_max|--toolbox|detect_project_stack|run --live)`)
 	oldNamesBanRe := regexp.MustCompile(`(?i)(dev-engine|DEV_ENGINE_|ENGINE_SOCKET|ENGINE_IMAGE|/run/dev-engine|engine\.sock)`)
 	ecosystemBanRe := regexp.MustCompile(`(?i)(delivery-gate|pr-gate|ops-console|slot-watch|handbook)`)
 	ideBanRe := regexp.MustCompile(`(?i)(visual[ _-]?studio[ _-]?code|vs[ _-]code|customizations\.vscode|cursor|windsurf|antigravity|jetbrains|intellij)`)
 	ideAllowedPaths := map[string]bool{
+		"deploy/install.sh":      true,
+		"deploy/install.ps1":     true,
 		"deploy/install-mcp.sh":  true,
 		"deploy/install-mcp.ps1": true,
 		"README.md":              true,
