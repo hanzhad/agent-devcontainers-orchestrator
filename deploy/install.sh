@@ -14,11 +14,17 @@ ROLE="" TRANSPORT="" SOCKET_PATH="" SSH_TARGET="" CORE_DIR="" BIN_DIR="" CONFIG_
 CONTAINER="${DEFAULT_CONTAINER}" VERSION="latest" REPO="${DEFAULT_REPO}"
 CLIENTS=()
 TMP_DIR=""
+CLEANUP_FILES=()
 
 cleanup() {
+  local f
+  for f in "${CLEANUP_FILES[@]+"${CLEANUP_FILES[@]}"}"; do
+    [[ -e "${f}" ]] && rm -f "${f}"
+  done
   if [[ -n "${TMP_DIR}" && -d "${TMP_DIR}" ]]; then
     rm -rf "${TMP_DIR}"
   fi
+  return 0
 }
 trap cleanup EXIT
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
@@ -318,6 +324,7 @@ atomic_install_file() {
   local src="$1" dest="$2" mode="$3" dir tmp
   dir="$(dirname "${dest}")"; mkdir -p "${dir}"
   tmp="$(mktemp "${dir}/.ado-install.XXXXXX")"
+  CLEANUP_FILES+=("${tmp}")
   cp -f "${src}" "${tmp}"; chmod "${mode}" "${tmp}"; mv -f "${tmp}" "${dest}"
 }
 
@@ -325,6 +332,7 @@ write_client_config() {
   local dir tmp container_val=""
   dir="$(dirname "${CONFIG_PATH}")"; mkdir -p "${dir}"
   tmp="$(mktemp "${dir}/.client.json.XXXXXX")"
+  CLEANUP_FILES+=("${tmp}")
   [[ "${TRANSPORT}" == "docker" || "${CONTAINER_EXPLICIT}" -eq 1 ]] && container_val="${CONTAINER}"
   {
     printf '{\n  "version": 1,\n  "transport": %s' "$(json_escape "${TRANSPORT}")"
@@ -341,6 +349,7 @@ wire_json_mcp_client() {
   local target="$1" root_key="$2" is_vscode="$3" ado_bin="$4" dir tmp
   dir="$(dirname "${target}")"; mkdir -p "${dir}"
   tmp="$(mktemp "${dir}/.mcp-merge.XXXXXX")"
+  CLEANUP_FILES+=("${tmp}")
   if command -v python3 >/dev/null 2>&1; then
     python3 - "${target}" "${root_key}" "${MCP_SERVER_KEY}" "${ado_bin}" "${is_vscode}" > "${tmp}" <<'PY'
 import json, os, sys
@@ -373,6 +382,7 @@ wire_codex_toml() {
   local target="$1" ado_bin="$2" dir tmp
   dir="$(dirname "${target}")"; mkdir -p "${dir}"
   tmp="$(mktemp "${dir}/.codex-merge.XXXXXX")"
+  CLEANUP_FILES+=("${tmp}")
   if [[ -f "${target}" ]]; then
     awk -v hdr="[mcp_servers.${MCP_SERVER_KEY}]" '
       BEGIN { skip=0 } /^[[:space:]]*\[/ { skip = ($0 == hdr) ? 1 : 0 } !skip { print }
