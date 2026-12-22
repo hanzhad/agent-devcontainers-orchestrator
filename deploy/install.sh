@@ -382,8 +382,11 @@ wire_codex_toml() {
   tmp="$(mktemp "${dir}/.codex-merge.XXXXXX")"
   CLEANUP_FILES+=("${tmp}")
   if [[ -f "${target}" ]]; then
-    awk -v hdr="[mcp_servers.${MCP_SERVER_KEY}]" '
-      BEGIN { skip=0 } /^[[:space:]]*\[/ { skip = ($0 == hdr) ? 1 : 0 } !skip { print }
+    awk '
+      BEGIN { skip=0 }
+      /^[[:space:]]*\[mcp_servers\.agent-devcontainers-orchestrator(\.[^]]+)?\][[:space:]]*(#.*)?$/ { skip=1; next }
+      /^[[:space:]]*\[/ { skip=0 }
+      !skip { print }
     ' "${target}" > "${tmp}"
   else : > "${tmp}"; fi
   { [[ -s "${tmp}" ]] && printf '\n'
