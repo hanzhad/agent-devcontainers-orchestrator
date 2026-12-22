@@ -114,4 +114,14 @@ func TestInstallPS1PS51CompatibilityContracts(t *testing.T) {
 		!strings.Contains(writeAtomicBody, "Test-Path") {
 		t.Errorf("Write-FileAtomic must not rely on bare Move-Item -Force to overwrite an existing destination:\n%s", writeAtomicBody)
 	}
+	if !strings.Contains(writeAtomicBody, "[System.IO.File]::Move($DestPath,") ||
+		!strings.Contains(writeAtomicBody, ".old.") {
+		t.Errorf("Write-FileAtomic must rename existing destination aside with .old. backup suffix via [System.IO.File]::Move($DestPath, ...):\n%s", writeAtomicBody)
+	}
+	if strings.Contains(writeAtomicBody, "[System.IO.File]::Copy($tmp, $DestPath, $true)") {
+		t.Errorf("Write-FileAtomic must not fall back to overwriting destination with [System.IO.File]::Copy($tmp, $DestPath, $true):\n%s", writeAtomicBody)
+	}
+	if !strings.Contains(writeAtomicBody, "*.old.*") && !strings.Contains(writeAtomicBody, ".old.*") {
+		t.Errorf("Write-FileAtomic must clean up stale .old.* backup files:\n%s", writeAtomicBody)
+	}
 }

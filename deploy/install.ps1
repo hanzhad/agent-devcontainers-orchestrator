@@ -208,28 +208,27 @@ function Normalize-Clients {
 function Write-FileAtomic {
     param([string]$DestPath, [string]$Content, [string]$SourcePath)
     $parent = Split-Path -Parent $DestPath
-    if (-not [string]::IsNullOrWhiteSpace($parent) -and -not (Test-Path -LiteralPath $parent)) {
-        [void][System.IO.Directory]::CreateDirectory($parent)
-    }
+    if (-not [string]::IsNullOrWhiteSpace($parent) -and -not (Test-Path -LiteralPath $parent)) { [void][System.IO.Directory]::CreateDirectory($parent) }
+    $leaf = Split-Path -Leaf $DestPath
+    $sweepDir = if ([string]::IsNullOrWhiteSpace($parent)) { '.' } else { $parent }
+    Get-ChildItem -LiteralPath $sweepDir -Filter "$leaf.old.*" -ErrorAction SilentlyContinue | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
     $tmp = $DestPath + '.tmp.' + [System.Guid]::NewGuid().ToString('N')
     try {
-        if (-not [string]::IsNullOrWhiteSpace($SourcePath)) {
-            [System.IO.File]::Copy($SourcePath, $tmp, $true)
-        } else {
-            [System.IO.File]::WriteAllText($tmp, $Content, $script:Utf8NoBom)
-        }
+        if (-not [string]::IsNullOrWhiteSpace($SourcePath)) { [System.IO.File]::Copy($SourcePath, $tmp, $true) } else { [System.IO.File]::WriteAllText($tmp, $Content, $script:Utf8NoBom) }
         if (Test-Path -LiteralPath $DestPath) {
-            try {
-                [System.IO.File]::Replace($tmp, $DestPath, $null)
-            } catch {
-                [System.IO.File]::Copy($tmp, $DestPath, $true)
+            try { [System.IO.File]::Replace($tmp, $DestPath, $null) } catch {
+                $backup = $DestPath + '.old.' + [System.Guid]::NewGuid().ToString('N')
+                try {
+                    [System.IO.File]::Move($DestPath, $backup)
+                    [System.IO.File]::Move($tmp, $DestPath)
+                    Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
+                } catch {
+                    if ((-not (Test-Path -LiteralPath $DestPath)) -and (Test-Path -LiteralPath $backup)) { [System.IO.File]::Move($backup, $DestPath) }
+                    throw
+                }
             }
-        } else {
-            [System.IO.File]::Move($tmp, $DestPath)
-        }
-    } finally {
-        if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
-    }
+        } else { [System.IO.File]::Move($tmp, $DestPath) }
+    } finally { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue } }
 }
 
 function Invoke-DownloadFile {
