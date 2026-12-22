@@ -20,6 +20,7 @@ import (
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/clientcfg"
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/contracts"
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/mcpserver"
+	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/selfupdate"
 )
 
 var (
@@ -34,6 +35,9 @@ func (f boolFuncFlag) Set(s string) error { return f(s) }
 func (f boolFuncFlag) IsBoolFlag() bool   { return true }
 
 func main() {
+	if exe, err := os.Executable(); err == nil {
+		_ = selfupdate.CleanupStaleBackups(exe)
+	}
 	code, err := runADO(context.Background(), os.Args[1:], nil, os.Stdin, os.Stdout, os.Stderr)
 	if err != nil && !slices.Contains(os.Args[1:], "--json") {
 		_, _ = fmt.Fprintf(os.Stderr, "ado: %v\n", err)
@@ -87,7 +91,7 @@ func dispatchADO(ctx context.Context, args []string, client contracts.EngineClie
 	bindClientFlags(fs, &cfgFlag, &ov)
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			_, _ = io.WriteString(stdout, "Usage: ado [global flags] <config|core|auth-unlock|quiesce|lease-check|mcp|action> [args]\n")
+			_, _ = io.WriteString(stdout, "Usage: ado [global flags] <config|core|auth-unlock|quiesce|lease-check|version|upgrade|mcp|action> [args]\n")
 			return 0, nil
 		}
 		return 1, contracts.WrapError(contracts.ErrInvalidArgument, "parse global flags", err)
@@ -97,6 +101,9 @@ func dispatchADO(ctx context.Context, args []string, client contracts.EngineClie
 		return 1, contracts.NewError(contracts.ErrInvalidArgument, "missing subcommand")
 	}
 	sub, subArgs := rest[0], rest[1:]
+	if sub == "version" {
+		return runVersion(subArgs, stdout)
+	}
 	if sub == "mcp" {
 		mfs := flag.NewFlagSet("mcp", flag.ContinueOnError)
 		mfs.SetOutput(io.Discard)
@@ -139,6 +146,9 @@ func dispatchADO(ctx context.Context, args []string, client contracts.EngineClie
 	}
 	if sub == "core" {
 		return runCore(ctx, subArgs, resolved, stdin, stdout, stderr)
+	}
+	if sub == "upgrade" {
+		return runUpgrade(ctx, subArgs, resolved, stdin, stdout, stderr)
 	}
 	if client == nil {
 		if client, err = clientcfg.BuildClient(resolved); err != nil {
