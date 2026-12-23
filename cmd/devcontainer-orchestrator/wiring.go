@@ -129,21 +129,25 @@ func buildDaemonHandlers(cfg daemonRuntimeConfig) (*DaemonHandlers, error) {
 			cgroupParent = defaultCgroupParent
 		}
 	}
+	instID := contracts.ResolveInstanceID("", cfg.StateDir)
 	cacheMgr := cache.New(cache.Config{
 		CacheMaxGB:    cfg.CacheMaxGB,
 		BuildKitMaxGB: cfg.BuildKitMaxGB,
 		EngineImage:   cfg.EngineImage,
 		DockerBin:     cfg.DockerBin,
+		InstanceID:    instID,
 	})
 	gwMgr := gateway.New(gateway.Config{
 		EngineImage: cfg.EngineImage,
 		DockerBin:   cfg.DockerBin,
 		ExternalNet: cfg.ExternalNet,
 		StateDir:    cfg.StateDir,
+		InstanceID:  instID,
 	})
 	dcRunner := devcontainer.New(devcontainer.Config{
 		DockerBin:    cfg.DockerBin,
 		CgroupParent: cgroupParent,
+		InstanceID:   instID,
 	})
 	ghAPIBase := strings.TrimSpace(cfg.GitHubAPIBaseURL)
 	if ghAPIBase == "" {
@@ -180,6 +184,8 @@ func buildDaemonHandlers(cfg daemonRuntimeConfig) (*DaemonHandlers, error) {
 	})
 	leaseMgr := lease.New(lease.Dependencies{
 		StateDir:              cfg.StateDir,
+		InstanceID:            instID,
+		DockerBin:             cfg.DockerBin,
 		CgroupParent:          cgroupParent,
 		IdleLimitSec:          cfg.IdleLimitSec,
 		EphemeralIdleLimitSec: cfg.EphemeralIdleLimitSec,
@@ -193,6 +199,9 @@ func buildDaemonHandlers(cfg daemonRuntimeConfig) (*DaemonHandlers, error) {
 		Auth:                  authMgr,
 		GitOps:                gitMgr,
 		Rescue:                rescueMgr,
+	})
+	cacheMgr.SetProtectedSlotsProvider(func(_ context.Context) (map[string]struct{}, error) {
+		return leaseMgr.ProtectedSlotIDs(), nil
 	})
 
 	slotFSMgr := slotfs.New(slotfs.Config{
