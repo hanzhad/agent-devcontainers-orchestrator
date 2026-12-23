@@ -125,6 +125,7 @@ type DiscoveredConfig struct {
 // ComposeGenOptions supplies runtime slot parameters when generating sanitized compose files.
 type ComposeGenOptions struct {
 	SlotID          string   `json:"slot_id"`
+	InstanceID      string   `json:"instance_id,omitempty"`
 	StateDir        string   `json:"state_dir"`
 	MainRepoName    string   `json:"main_repo_name"`
 	WorkspaceVolume string   `json:"workspace_volume"`

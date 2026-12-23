@@ -205,6 +205,9 @@ func buildEngineOverrideCompose(serviceNames map[string]struct{}, primaryService
 		labels := map[string]any{
 			"agent-devcontainer.slot": opts.SlotID,
 		}
+		if opts.InstanceID != "" {
+			labels["ado.instance"] = opts.InstanceID
+		}
 		if opts.Revision != "" {
 			labels["org.opencontainers.image.revision"] = opts.Revision
 		}
@@ -346,7 +349,7 @@ func injectProxyEnvInJSON(outConfig map[string]any, proxyURL, gatewayHost string
 
 func injectRunArgsInJSON(outConfig map[string]any, opts contracts.ComposeGenOptions) {
 	existing := toStringSlice(outConfig["runArgs"])
-	args := make([]any, 0, len(existing)+6)
+	args := make([]any, 0, len(existing)+7)
 	for _, a := range existing {
 		args = append(args, a)
 	}
@@ -363,6 +366,9 @@ func injectRunArgsInJSON(outConfig map[string]any, opts contracts.ComposeGenOpti
 		args = append(args, "--cgroup-parent="+opts.CgroupParent)
 	}
 	args = append(args, "--label=agent-devcontainer.slot="+opts.SlotID)
+	if opts.InstanceID != "" {
+		args = append(args, "--label=ado.instance="+opts.InstanceID)
+	}
 	if opts.Revision != "" {
 		args = append(args, "--label=org.opencontainers.image.revision="+opts.Revision)
 	}

@@ -1276,3 +1276,146 @@ func TestAuthV3Contracts_WireIPCContextAndInterfaceSeam(t *testing.T) {
 		}
 	}
 }
+
+func TestGenerateSlotConfigInstanceIDLabel(t *testing.T) {
+	loader := NewLoader()
+
+	// Setup minimal Compose project with primary and sidecar services.
+	tmp := t.TempDir()
+	agentDir := filepath.Join(tmp, ".devcontainer", "agent-devcontainer")
+	if err := os.MkdirAll(agentDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(agentDir, "docker-compose.yml"), []byte("services:\n  app:\n    image: alpine:3.20\n  db:\n    image: postgres:16\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(agentDir, "devcontainer.json"), []byte(`{"dockerComposeFile":["docker-compose.yml"],"service":"app"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	discCompose, err := loader.Discover(context.Background(), tmp, "")
+	if err != nil {
+		t.Fatalf("Discover compose failed: %v", err)
+	}
+
+	t.Run("compose_with_instance_id", func(t *testing.T) {
+		plan, err := loader.GenerateSlotConfig(context.Background(), discCompose, contracts.ComposeGenOptions{
+			SlotID:     "slot-inst-1",
+			StateDir:   t.TempDir(),
+			InstanceID: "inst-abc",
+		})
+		if err != nil {
+			t.Fatalf("GenerateSlotConfig compose failed: %v", err)
+		}
+		ovBytes, err := os.ReadFile(plan.OverrideComposeFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ovDoc map[string]any
+		if err := yaml.Unmarshal(ovBytes, &ovDoc); err != nil {
+			t.Fatal(err)
+		}
+		svcs := ovDoc["services"].(map[string]any)
+		for _, svcName := range []string{"app", "db"} {
+			labels, ok := svcs[svcName].(map[string]any)["labels"].(map[string]any)
+			if !ok {
+				t.Fatalf("service %q missing labels map in override compose:\n%s", svcName, string(ovBytes))
+			}
+			if got := labels["ado.instance"]; got != "inst-abc" {
+				t.Fatalf("service %q labels[ado.instance] = %#v, want %q", svcName, got, "inst-abc")
+			}
+		}
+	})
+
+	t.Run("compose_without_instance_id", func(t *testing.T) {
+		plan, err := loader.GenerateSlotConfig(context.Background(), discCompose, contracts.ComposeGenOptions{
+			SlotID:   "slot-inst-2",
+			StateDir: t.TempDir(),
+		})
+		if err != nil {
+			t.Fatalf("GenerateSlotConfig compose failed: %v", err)
+		}
+		ovBytes, err := os.ReadFile(plan.OverrideComposeFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ovDoc map[string]any
+		if err := yaml.Unmarshal(ovBytes, &ovDoc); err != nil {
+			t.Fatal(err)
+		}
+		svcs := ovDoc["services"].(map[string]any)
+		for _, svcName := range []string{"app", "db"} {
+			labels, _ := svcs[svcName].(map[string]any)["labels"].(map[string]any)
+			if _, exists := labels["ado.instance"]; exists {
+				t.Fatalf("service %q unexpectedly emitted ado.instance label when InstanceID is empty: %#v", svcName, labels)
+			}
+		}
+	})
+
+	discInline, err := loader.Discover(context.Background(), "", `{"image":"alpine:3.20"}`)
+	if err != nil {
+		t.Fatalf("Discover inline failed: %v", err)
+	}
+
+	hasInstanceRunArg := func(runArgs []any, want string) bool {
+		for i, a := range runArgs {
+			s, ok := a.(string)
+			if !ok {
+				continue
+			}
+			if s == "--label=ado.instance="+want {
+				return true
+			}
+			if s == "--label" && i+1 < len(runArgs) && runArgs[i+1] == "ado.instance="+want {
+				return true
+			}
+		}
+		return false
+	}
+
+	t.Run("single_container_with_instance_id", func(t *testing.T) {
+		plan, err := loader.GenerateSlotConfig(context.Background(), discInline, contracts.ComposeGenOptions{
+			SlotID:     "slot-inst-3",
+			StateDir:   t.TempDir(),
+			InstanceID: "inst-abc",
+		})
+		if err != nil {
+			t.Fatalf("GenerateSlotConfig inline failed: %v", err)
+		}
+		dcBytes, err := os.ReadFile(plan.DevcontainerJSONPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var dcMap map[string]any
+		if err := json.Unmarshal(dcBytes, &dcMap); err != nil {
+			t.Fatal(err)
+		}
+		runArgs, _ := dcMap["runArgs"].([]any)
+		if !hasInstanceRunArg(runArgs, "inst-abc") {
+			t.Fatalf("expected --label=ado.instance=inst-abc (or --label ado.instance=inst-abc) in runArgs, got %v", runArgs)
+		}
+	})
+
+	t.Run("single_container_without_instance_id", func(t *testing.T) {
+		plan, err := loader.GenerateSlotConfig(context.Background(), discInline, contracts.ComposeGenOptions{
+			SlotID:   "slot-inst-4",
+			StateDir: t.TempDir(),
+		})
+		if err != nil {
+			t.Fatalf("GenerateSlotConfig inline failed: %v", err)
+		}
+		dcBytes, err := os.ReadFile(plan.DevcontainerJSONPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var dcMap map[string]any
+		if err := json.Unmarshal(dcBytes, &dcMap); err != nil {
+			t.Fatal(err)
+		}
+		runArgs, _ := dcMap["runArgs"].([]any)
+		for _, a := range runArgs {
+			if s, ok := a.(string); ok && strings.Contains(s, "ado.instance") {
+				t.Fatalf("unexpected ado.instance in runArgs when InstanceID is empty: %v", runArgs)
+			}
+		}
+	})
+}
