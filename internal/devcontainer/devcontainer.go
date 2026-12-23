@@ -377,7 +377,7 @@ func (r *Runner) CleanupSlot(ctx context.Context, slotID, configPath, workspaceV
 		}
 	}
 
-	if !sawForeign {
+	if inspectErr == nil && !sawForeign {
 		if ctx.Err() != nil {
 			return errors.Join(append(errs, contracts.WrapError(contracts.ErrCallerCancelled, "slot cleanup cancelled", ctx.Err()))...)
 		}
@@ -759,9 +759,11 @@ func (r *Runner) removeLabeledVolumes(ctx context.Context, slotID string, explic
 	if len(vols) > 0 {
 		rmArgs := append([]string{"volume", "rm", "-f"}, vols...)
 		_, _, rmStderr, rmErr := r.cfg.Runner.Run(ctx, "", nil, r.cfg.DockerBin, rmArgs...)
-		if rmErr != nil && !isNotFound(rmStderr) {
+		if rmErr != nil {
 			if len(vols) == 1 {
-				errs = append(errs, wrapRunnerErr("docker volume rm", rmStderr, rmErr))
+				if !isNotFound(rmStderr) {
+					errs = append(errs, wrapRunnerErr("docker volume rm", rmStderr, rmErr))
+				}
 			} else {
 				for _, v := range vols {
 					if ctx.Err() != nil {
