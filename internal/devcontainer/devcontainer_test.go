@@ -1271,3 +1271,83 @@ func TestCleanupSlotVolumeAndNetworkErrorsAndPerVolumeFallback(t *testing.T) {
 		}
 	})
 }
+
+func TestCleanupSlotInspectErrorSkipsImageRemoval(t *testing.T) {
+	images := []mockImageRow{
+		{repo: "vsc-slot-insp-0123456789abcdef", tag: "latest", digest: "<none>", id: "sha256:i1"},
+	}
+	runner := &mockRunner{
+		hook: func(cwd string, env map[string]string, name string, args []string) (int, string, string, error) {
+			joined := strings.Join(args, " ")
+			switch {
+			case strings.HasPrefix(joined, "ps -a"):
+				return 1, "", "Error response from daemon: Cannot connect to the Docker daemon", fmt.Errorf("exit status 1")
+			case isDockerImageList(args):
+				return 0, formatMockImageLines(args, images), "", nil
+			default:
+				return 0, "", "", nil
+			}
+		},
+	}
+
+	r := New(Config{InstanceID: "inst-1", Runner: runner})
+	err := r.CleanupSlot(context.Background(), "slot-insp", "", "", nil, false)
+	if err == nil {
+		t.Fatal("expected CleanupSlot to return error when Step 0 docker ps -a fails, got nil")
+	}
+
+	runner.mu.Lock()
+	calls := append([]recordedCall(nil), runner.calls...)
+	runner.mu.Unlock()
+	targets, rmiCalls := collectRMIs(calls)
+	if len(rmiCalls) != 0 || len(targets) != 0 {
+		t.Fatalf("expected zero docker rmi calls when Step 0 inspect fails, got rmiCalls=%v targets=%v", rmiCalls, targets)
+	}
+}
+
+func TestCleanupSlotMixedBatchVolumeRmFallback(t *testing.T) {
+	var volRmCalls [][]string
+	runner := &mockRunner{
+		hook: func(cwd string, env map[string]string, name string, args []string) (int, string, string, error) {
+			joined := strings.Join(args, " ")
+			if strings.HasPrefix(joined, "volume ls -q") {
+				return 0, "vol-a\nvol-b\n", "", nil
+			}
+			if strings.HasPrefix(joined, "volume rm") {
+				volRmCalls = append(volRmCalls, append([]string(nil), args...))
+				if len(args) > 4 {
+					return 1, "", "no such volume\nremove vol-b: volume is in use", fmt.Errorf("exit status 1")
+				}
+				if slices.Contains(args, "vol-a") {
+					return 1, "", "Error response from daemon: no such volume", fmt.Errorf("exit status 1")
+				}
+				if slices.Contains(args, "vol-b") {
+					return 1, "", "Error response from daemon: remove vol-b: volume is in use", fmt.Errorf("exit status 1")
+				}
+				return 0, "", "", nil
+			}
+			return 0, "", "", nil
+		},
+	}
+
+	r := New(Config{InstanceID: "inst-1", Runner: runner})
+	err := r.CleanupSlot(context.Background(), "slot-mixed", "", "", nil, true)
+	if err == nil {
+		t.Fatal("expected CleanupSlot to return error for vol-b in use, got nil")
+	}
+	if !strings.Contains(strings.ToLower(err.Error()), "vol-b") || !strings.Contains(strings.ToLower(err.Error()), "in use") {
+		t.Fatalf("expected error to mention vol-b volume in use, got %v", err)
+	}
+	if len(volRmCalls) < 3 {
+		t.Fatalf("expected batch rm plus per-volume fallback for vol-a and vol-b, got calls=%v", volRmCalls)
+	}
+	var retried []string
+	for _, call := range volRmCalls[1:] {
+		retried = append(retried, call[len(call)-1])
+	}
+	for _, want := range []string{"vol-a", "vol-b"} {
+		if !slices.Contains(retried, want) {
+			t.Fatalf("expected per-volume fallback rm for %q, got calls=%v", want, volRmCalls)
+		}
+	}
+}
