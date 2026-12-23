@@ -110,10 +110,10 @@ func TestReadConfigurationBuildUpExecDown(t *testing.T) {
 	runner.mu.Lock()
 	var upArgs, execArgs []string
 	for _, c := range runner.calls {
-		if len(c.args)!=0 && c.args[0] == "up" {
+		if len(c.args) != 0 && c.args[0] == "up" {
 			upArgs = c.args
 		}
-		if len(c.args)!=0 && c.args[0] == "exec" {
+		if len(c.args) != 0 && c.args[0] == "exec" {
 			execArgs = c.args
 		}
 	}
@@ -509,6 +509,765 @@ func TestSanitizeCLIErrorMessagePreservesDockerBuildAndRunDetails(t *testing.T) 
 		}
 		if !strings.Contains(msg, "[REDACTED]") {
 			t.Fatalf("expected [REDACTED] placeholder in message, got: %q", msg)
+		}
+	})
+}
+
+type mockContainerRow struct {
+	id       string
+	slot     string
+	instance string
+	project  string
+	service  string
+	role     string
+}
+
+type mockImageRow struct {
+	repo   string
+	tag    string
+	digest string
+	id     string
+}
+
+func formatMockContainerLines(args []string, rows []mockContainerRow) string {
+	var format string
+	for i := 0; i < len(args)-1; i++ {
+		if args[i] == "--format" {
+			format = args[i+1]
+			break
+		}
+	}
+	var out []string
+	for _, row := range rows {
+		if format == "" || slices.Contains(args, "-aq") || slices.Contains(args, "-q") {
+			out = append(out, row.id)
+			continue
+		}
+		if strings.Contains(format, "json") {
+			out = append(out, fmt.Sprintf(`{"ID":%q,"Labels":"agent-devcontainer.slot=%s,ado.instance=%s,com.docker.compose.project=%s,com.docker.compose.service=%s,agent-devcontainer.role=%s"}`,
+				row.id, row.slot, row.instance, row.project, row.service, row.role))
+			continue
+		}
+		line := format
+		line = strings.ReplaceAll(line, "{{.ID}}", row.id)
+		line = strings.ReplaceAll(line, `{{.Label "ado.instance"}}`, row.instance)
+		line = strings.ReplaceAll(line, `{{.Label "com.docker.compose.project"}}`, row.project)
+		line = strings.ReplaceAll(line, `{{.Label "com.docker.compose.service"}}`, row.service)
+		line = strings.ReplaceAll(line, `{{.Label "agent-devcontainer.slot"}}`, row.slot)
+		line = strings.ReplaceAll(line, `{{.Label "agent-devcontainer.role"}}`, row.role)
+		out = append(out, line)
+	}
+	if len(out) == 0 {
+		return ""
+	}
+	return strings.Join(out, "\n") + "\n"
+}
+
+func formatMockImageLines(args []string, rows []mockImageRow) string {
+	var format string
+	for i := 0; i < len(args)-1; i++ {
+		if args[i] == "--format" {
+			format = args[i+1]
+			break
+		}
+	}
+	var out []string
+	for _, row := range rows {
+		if format == "" {
+			out = append(out, fmt.Sprintf("%s\t%s\t%s\t%s", row.repo, row.tag, row.digest, row.id))
+			continue
+		}
+		if strings.Contains(format, "json") {
+			out = append(out, fmt.Sprintf(`{"Repository":%q,"Tag":%q,"Digest":%q,"ID":%q}`,
+				row.repo, row.tag, row.digest, row.id))
+			continue
+		}
+		line := format
+		line = strings.ReplaceAll(line, "{{.Repository}}", row.repo)
+		line = strings.ReplaceAll(line, "{{.Tag}}", row.tag)
+		line = strings.ReplaceAll(line, "{{.Digest}}", row.digest)
+		line = strings.ReplaceAll(line, "{{.ID}}", row.id)
+		out = append(out, line)
+	}
+	if len(out) == 0 {
+		return ""
+	}
+	return strings.Join(out, "\n") + "\n"
+}
+
+func isDockerImageList(args []string) bool {
+	return (len(args) >= 2 && args[0] == "image" && args[1] == "ls") || (len(args) >= 1 && args[0] == "images")
+}
+
+func collectRMIs(calls []recordedCall) ([]string, []recordedCall) {
+	var targets []string
+	var raw []recordedCall
+	for _, c := range calls {
+		if len(c.args) >= 1 && c.args[0] == "rmi" {
+			raw = append(raw, c)
+			for _, a := range c.args[1:] {
+				if !strings.HasPrefix(a, "-") {
+					targets = append(targets, a)
+				}
+			}
+		}
+	}
+	return targets, raw
+}
+
+func assertNoForceAndNoBareID(t *testing.T, rmiCalls []recordedCall, knownIDs []string) {
+	t.Helper()
+	idSet := make(map[string]struct{}, len(knownIDs))
+	for _, id := range knownIDs {
+		idSet[id] = struct{}{}
+		idSet[strings.TrimPrefix(id, "sha256:")] = struct{}{}
+	}
+	for _, c := range rmiCalls {
+		for _, a := range c.args[1:] {
+			if a == "-f" || a == "--force" {
+				t.Fatalf("docker rmi must NEVER use -f/--force, got args=%v", c.args)
+			}
+			if _, isID := idSet[a]; isID {
+				t.Fatalf("docker rmi must NEVER be called with bare image ID %q, got args=%v", a, c.args)
+			}
+			if !strings.HasPrefix(a, "-") && !strings.Contains(a, ":") {
+				t.Fatalf("docker rmi target must be <repo>:<tag>, got %q (args=%v)", a, c.args)
+			}
+		}
+	}
+}
+
+func TestCleanupSlotUnifiedFourPhaseOrder(t *testing.T) {
+	containers := []mockContainerRow{
+		{id: "ctr-42-app", slot: "slot-42", instance: "inst-1"},
+		{id: "ctr-42-gw", slot: "slot-42", instance: "inst-1", role: "gateway"},
+	}
+	images := []mockImageRow{
+		{repo: "vsc-slot-42-0123456789ab", tag: "latest", digest: "<none>", id: "sha256:aaa111"},
+		{repo: "golang", tag: "1.25", digest: "sha256:shared", id: "sha256:bbb222"},
+	}
+	runner := &mockRunner{
+		hook: func(cwd string, env map[string]string, name string, args []string) (int, string, string, error) {
+			joined := strings.Join(args, " ")
+			switch {
+			case strings.HasPrefix(joined, "ps -a"):
+				return 0, formatMockContainerLines(args, containers), "", nil
+			case isDockerImageList(args):
+				return 0, formatMockImageLines(args, images), "", nil
+			case strings.HasPrefix(joined, "volume ls -q"):
+				return 0, "lbl-vol\n", "", nil
+			case strings.HasPrefix(joined, "network ls -q"):
+				return 0, "net-42\n", "", nil
+			default:
+				return 0, "", "", nil
+			}
+		},
+	}
+
+	r := New(Config{InstanceID: "inst-1", Runner: runner})
+	if err := r.CleanupSlot(context.Background(), "slot-42", "", "ws-vol", []string{"data-vol-1"}, true); err != nil {
+		t.Fatalf("CleanupSlot failed: %v", err)
+	}
+
+	runner.mu.Lock()
+	calls := append([]recordedCall(nil), runner.calls...)
+	runner.mu.Unlock()
+
+	psIdx, rmIdx, imgLsIdx, rmiIdx, volLsIdx, volRmIdx, netLsIdx, netRmIdx := -1, -1, -1, -1, -1, -1, -1, -1
+	for i, c := range calls {
+		joined := strings.Join(c.args, " ")
+		switch {
+		case strings.HasPrefix(joined, "ps -a") && psIdx == -1:
+			psIdx = i
+		case strings.HasPrefix(joined, "rm -f") && rmIdx == -1:
+			rmIdx = i
+		case isDockerImageList(c.args) && imgLsIdx == -1:
+			imgLsIdx = i
+		case strings.HasPrefix(joined, "rmi ") && rmiIdx == -1:
+			rmiIdx = i
+		case strings.HasPrefix(joined, "volume ls") && volLsIdx == -1:
+			volLsIdx = i
+		case strings.HasPrefix(joined, "volume rm") && volRmIdx == -1:
+			volRmIdx = i
+		case strings.HasPrefix(joined, "network ls") && netLsIdx == -1:
+			netLsIdx = i
+		case strings.HasPrefix(joined, "network rm") && netRmIdx == -1:
+			netRmIdx = i
+		}
+	}
+
+	if psIdx < 0 || rmIdx < 0 || imgLsIdx < 0 || rmiIdx < 0 || volLsIdx < 0 || volRmIdx < 0 || netLsIdx < 0 || netRmIdx < 0 {
+		t.Fatalf("missing expected cleanup phase(s): ps=%d rm=%d imgLs=%d rmi=%d volLs=%d volRm=%d netLs=%d netRm=%d calls=%+v",
+			psIdx, rmIdx, imgLsIdx, rmiIdx, volLsIdx, volRmIdx, netLsIdx, netRmIdx, calls)
+	}
+	if !(psIdx < rmIdx && rmIdx < imgLsIdx && imgLsIdx < rmiIdx && rmiIdx < volLsIdx && volLsIdx < volRmIdx && volRmIdx < netLsIdx && netLsIdx < netRmIdx) {
+		t.Fatalf("wrong teardown phase order: ps=%d rm=%d imgLs=%d rmi=%d volLs=%d volRm=%d netLs=%d netRm=%d",
+			psIdx, rmIdx, imgLsIdx, rmiIdx, volLsIdx, volRmIdx, netLsIdx, netRmIdx)
+	}
+
+	targets, rmiCalls := collectRMIs(calls)
+	assertNoForceAndNoBareID(t, rmiCalls, []string{"sha256:aaa111", "sha256:bbb222"})
+	if !slices.Equal(targets, []string{"vsc-slot-42-0123456789ab:latest"}) {
+		t.Fatalf("unexpected rmi targets: %v", targets)
+	}
+	volRmCmd := strings.Join(calls[volRmIdx].args, " ")
+	for _, want := range []string{"ws-vol", "data-vol-1", "lbl-vol"} {
+		if !strings.Contains(volRmCmd, want) {
+			t.Fatalf("expected volume rm to include %q, got %q", want, volRmCmd)
+		}
+	}
+}
+
+func TestDownAndCleanupSlotContainersAndVolumesDelegateToCleanupSlot(t *testing.T) {
+	containers := []mockContainerRow{
+		{id: "ctr-del-1", slot: "slot-del", instance: "inst-d"},
+	}
+	images := []mockImageRow{
+		{repo: "vsc-slot-del-abcdef012345", tag: "latest", digest: "<none>", id: "sha256:del111"},
+	}
+
+	newRunner := func() (*Runner, *mockRunner) {
+		mr := &mockRunner{
+			hook: func(cwd string, env map[string]string, name string, args []string) (int, string, string, error) {
+				joined := strings.Join(args, " ")
+				switch {
+				case strings.HasPrefix(joined, "ps -a"):
+					return 0, formatMockContainerLines(args, containers), "", nil
+				case isDockerImageList(args):
+					return 0, formatMockImageLines(args, images), "", nil
+				case strings.HasPrefix(joined, "volume ls -q"):
+					return 0, "lbl-del\n", "", nil
+				case strings.HasPrefix(joined, "network ls -q"):
+					return 0, "net-del\n", "", nil
+				default:
+					return 0, "", "", nil
+				}
+			},
+		}
+		return New(Config{InstanceID: "inst-d", Runner: mr}), mr
+	}
+
+	t.Run("Down with removeVolumes=true removes containers images volumes networks", func(t *testing.T) {
+		r, mr := newRunner()
+		if err := r.Down(context.Background(), "slot-del", "", true); err != nil {
+			t.Fatalf("Down failed: %v", err)
+		}
+		mr.mu.Lock()
+		calls := append([]recordedCall(nil), mr.calls...)
+		mr.mu.Unlock()
+		targets, rmiCalls := collectRMIs(calls)
+		assertNoForceAndNoBareID(t, rmiCalls, []string{"sha256:del111"})
+		if !slices.Equal(targets, []string{"vsc-slot-del-abcdef012345:latest"}) {
+			t.Fatalf("expected Down to remove slot image, got %v", targets)
+		}
+		var sawVolRm, sawNetRm bool
+		for _, c := range calls {
+			j := strings.Join(c.args, " ")
+			if strings.HasPrefix(j, "volume rm") {
+				sawVolRm = true
+			}
+			if strings.HasPrefix(j, "network rm") {
+				sawNetRm = true
+			}
+		}
+		if !sawVolRm || !sawNetRm {
+			t.Fatalf("expected Down(removeVolumes=true) to remove volumes and networks: vol=%v net=%v", sawVolRm, sawNetRm)
+		}
+	})
+
+	t.Run("Down with removeVolumes=false removes images and networks but skips volumes", func(t *testing.T) {
+		r, mr := newRunner()
+		if err := r.Down(context.Background(), "slot-del", "", false); err != nil {
+			t.Fatalf("Down(removeVolumes=false) failed: %v", err)
+		}
+		mr.mu.Lock()
+		calls := append([]recordedCall(nil), mr.calls...)
+		mr.mu.Unlock()
+		targets, rmiCalls := collectRMIs(calls)
+		assertNoForceAndNoBareID(t, rmiCalls, []string{"sha256:del111"})
+		if !slices.Equal(targets, []string{"vsc-slot-del-abcdef012345:latest"}) {
+			t.Fatalf("expected Down(removeVolumes=false) to remove slot image, got %v", targets)
+		}
+		var sawVol, sawNetRm bool
+		for _, c := range calls {
+			j := strings.Join(c.args, " ")
+			if strings.HasPrefix(j, "volume ") {
+				sawVol = true
+			}
+			if strings.HasPrefix(j, "network rm") {
+				sawNetRm = true
+			}
+		}
+		if sawVol || !sawNetRm {
+			t.Fatalf("expected Down(removeVolumes=false) to skip volumes and remove networks: vol=%v net=%v", sawVol, sawNetRm)
+		}
+	})
+
+	t.Run("CleanupSlotContainersAndVolumes removes images explicit volumes labeled volumes and networks", func(t *testing.T) {
+		r, mr := newRunner()
+		if err := r.CleanupSlotContainersAndVolumes(context.Background(), "slot-del", "ws-del", []string{"db-del"}); err != nil {
+			t.Fatalf("CleanupSlotContainersAndVolumes failed: %v", err)
+		}
+		mr.mu.Lock()
+		calls := append([]recordedCall(nil), mr.calls...)
+		mr.mu.Unlock()
+		targets, rmiCalls := collectRMIs(calls)
+		assertNoForceAndNoBareID(t, rmiCalls, []string{"sha256:del111"})
+		if !slices.Equal(targets, []string{"vsc-slot-del-abcdef012345:latest"}) {
+			t.Fatalf("expected CleanupSlotContainersAndVolumes to remove slot image, got %v", targets)
+		}
+		var volRmCmd string
+		var sawNetRm bool
+		for _, c := range calls {
+			j := strings.Join(c.args, " ")
+			if strings.HasPrefix(j, "volume rm") {
+				volRmCmd = j
+			}
+			if strings.HasPrefix(j, "network rm") {
+				sawNetRm = true
+			}
+		}
+		if !sawNetRm {
+			t.Fatalf("expected network removal")
+		}
+		for _, want := range []string{"ws-del", "db-del", "lbl-del"} {
+			if !strings.Contains(volRmCmd, want) {
+				t.Fatalf("expected volume rm to include %q, got %q", want, volRmCmd)
+			}
+		}
+	})
+}
+
+func TestRemoveSlotImagesStrictAllowlist(t *testing.T) {
+	containers := []mockContainerRow{
+		{id: "ctr-1", slot: "slot-1", instance: "inst-1", project: "proj-slot-1", service: "web"},
+	}
+	images := []mockImageRow{
+		// Allowed: Pattern A (plain, -features, -uid, -features-uid, -uid-features)
+		{repo: "vsc-slot-1-0123456789ab", tag: "latest", digest: "<none>", id: "sha256:a1"},
+		{repo: "vsc-slot-1-0123456789abcdef-features", tag: "latest", digest: "<none>", id: "sha256:a2"},
+		{repo: "vsc-slot-1-0123456789abcdef-uid", tag: "latest", digest: "<none>", id: "sha256:a3"},
+		{repo: "vsc-slot-1-0123456789abcdef-features-uid", tag: "latest", digest: "<none>", id: "sha256:a4"},
+		{repo: "vsc-slot-1-0123456789abcdef-uid-features", tag: "latest", digest: "<none>", id: "sha256:a5"},
+		// Allowed: Pattern B
+		{repo: "0-slot-1-app", tag: "latest", digest: "<none>", id: "sha256:b1"},
+		{repo: "0-slot-1-worker", tag: "dev", digest: "<none>", id: "sha256:b2"},
+		// Allowed: Pattern C from Step 0 Compose labels
+		{repo: "proj-slot-1-web", tag: "latest", digest: "<none>", id: "sha256:c1"},
+
+		// Rejected: repo containing '/'
+		{repo: "ghcr.io/org/vsc-slot-1-0123456789abcdef", tag: "latest", digest: "<none>", id: "sha256:r1"},
+		{repo: "docker.io/library/golang", tag: "1.25", digest: "<none>", id: "sha256:r2"},
+		// Rejected: <none> repo or tag separately
+		{repo: "<none>", tag: "latest", digest: "<none>", id: "sha256:r3"},
+		{repo: "vsc-slot-1-0123456789abcdef", tag: "<none>", digest: "<none>", id: "sha256:r4"},
+		// Rejected: non-<none> digest (shared/pulled base image)
+		{repo: "vsc-slot-1-0123456789abcdef", tag: "pinned", digest: "sha256:deadbeef", id: "sha256:r5"},
+		// Rejected: Pattern A hex shorter than 12 chars
+		{repo: "vsc-slot-1-0123456789a", tag: "latest", digest: "<none>", id: "sha256:r6"},
+		// Rejected: Pattern A unknown suffix
+		{repo: "vsc-slot-1-0123456789abcdef-other", tag: "latest", digest: "<none>", id: "sha256:r7"},
+		// Rejected: prefix collisions with slot-10
+		{repo: "vsc-slot-10-0123456789abcdef", tag: "latest", digest: "<none>", id: "sha256:r8"},
+		{repo: "0-slot-10-app", tag: "latest", digest: "<none>", id: "sha256:r9"},
+		// Rejected: upstream shared base images
+		{repo: "golang", tag: "1.25", digest: "<none>", id: "sha256:r10"},
+		{repo: "postgres", tag: "16", digest: "<none>", id: "sha256:r11"},
+		{repo: "alpine", tag: "3.20", digest: "<none>", id: "sha256:r12"},
+	}
+
+	var allIDs []string
+	for _, img := range images {
+		allIDs = append(allIDs, img.id)
+	}
+
+	runner := &mockRunner{
+		hook: func(cwd string, env map[string]string, name string, args []string) (int, string, string, error) {
+			joined := strings.Join(args, " ")
+			switch {
+			case strings.HasPrefix(joined, "ps -a"):
+				return 0, formatMockContainerLines(args, containers), "", nil
+			case isDockerImageList(args):
+				return 0, formatMockImageLines(args, images), "", nil
+			default:
+				return 0, "", "", nil
+			}
+		},
+	}
+
+	r := New(Config{InstanceID: "inst-1", Runner: runner})
+	if err := r.RemoveSlotImages(context.Background(), "slot-1"); err != nil {
+		t.Fatalf("RemoveSlotImages failed: %v", err)
+	}
+
+	runner.mu.Lock()
+	calls := append([]recordedCall(nil), runner.calls...)
+	runner.mu.Unlock()
+
+	targets, rmiCalls := collectRMIs(calls)
+	assertNoForceAndNoBareID(t, rmiCalls, allIDs)
+
+	want := []string{
+		"0-slot-1-app:latest",
+		"0-slot-1-worker:dev",
+		"proj-slot-1-web:latest",
+		"vsc-slot-1-0123456789ab:latest",
+		"vsc-slot-1-0123456789abcdef-features-uid:latest",
+		"vsc-slot-1-0123456789abcdef-features:latest",
+		"vsc-slot-1-0123456789abcdef-uid-features:latest",
+		"vsc-slot-1-0123456789abcdef-uid:latest",
+	}
+	slices.Sort(targets)
+	slices.Sort(want)
+	if !slices.Equal(targets, want) {
+		t.Fatalf("allowlist mismatch:\ngot:  %v\nwant: %v", targets, want)
+	}
+}
+
+func TestRemoveSlotImagesCustomNonSlotID(t *testing.T) {
+	images := []mockImageRow{
+		{repo: "vsc-my-custom-id-abcdef012345-features-uid", tag: "latest", digest: "<none>", id: "sha256:c1"},
+		{repo: "0-my-custom-id-api", tag: "latest", digest: "<none>", id: "sha256:c2"},
+		{repo: "vsc-other-id-abcdef012345", tag: "latest", digest: "<none>", id: "sha256:c3"},
+		{repo: "golang", tag: "1.25", digest: "<none>", id: "sha256:c4"},
+	}
+
+	runner := &mockRunner{
+		hook: func(cwd string, env map[string]string, name string, args []string) (int, string, string, error) {
+			if isDockerImageList(args) {
+				return 0, formatMockImageLines(args, images), "", nil
+			}
+			return 0, "", "", nil
+		},
+	}
+
+	r := New(Config{InstanceID: "inst-1", Runner: runner})
+	if err := r.RemoveSlotImages(context.Background(), "my-custom-id"); err != nil {
+		t.Fatalf("RemoveSlotImages failed: %v", err)
+	}
+
+	runner.mu.Lock()
+	calls := append([]recordedCall(nil), runner.calls...)
+	runner.mu.Unlock()
+
+	targets, rmiCalls := collectRMIs(calls)
+	assertNoForceAndNoBareID(t, rmiCalls, []string{"sha256:c1", "sha256:c2", "sha256:c3", "sha256:c4"})
+	slices.Sort(targets)
+	want := []string{
+		"0-my-custom-id-api:latest",
+		"vsc-my-custom-id-abcdef012345-features-uid:latest",
+	}
+	if !slices.Equal(targets, want) {
+		t.Fatalf("custom slot ID mismatch:\ngot:  %v\nwant: %v", targets, want)
+	}
+}
+
+func TestCleanupSlotPatternCFromComposeFileWithBuildOnly(t *testing.T) {
+	dir := t.TempDir()
+	composeYAML := strings.Join([]string{
+		"name: myproj-slot-comp",
+		"services:",
+		"  app:",
+		"    build: .",
+		"  db:",
+		"    image: postgres:16",
+		"",
+	}, "\n")
+	overrideYAML := strings.Join([]string{
+		"services:",
+		"  override_svc:",
+		"    build: .",
+		"",
+	}, "\n")
+	configJSON := `{
+  "name": "comp-slot",
+  "dockerComposeFile": ["docker-compose.yml", "docker-compose.engine-override.yml"],
+  "service": "app"
+}`
+	if err := os.WriteFile(filepath.Join(dir, "docker-compose.yml"), []byte(composeYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "docker-compose.engine-override.yml"), []byte(overrideYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(dir, "devcontainer.json")
+	if err := os.WriteFile(configPath, []byte(configJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	images := []mockImageRow{
+		{repo: "myproj-slot-comp-app", tag: "latest", digest: "<none>", id: "sha256:p1"},
+		{repo: "myproj-slot-comp-override_svc", tag: "latest", digest: "<none>", id: "sha256:p2"},
+		{repo: "postgres", tag: "16", digest: "<none>", id: "sha256:p3"},
+	}
+
+	runner := &mockRunner{
+		hook: func(cwd string, env map[string]string, name string, args []string) (int, string, string, error) {
+			if isDockerImageList(args) {
+				return 0, formatMockImageLines(args, images), "", nil
+			}
+			return 0, "", "", nil
+		},
+	}
+
+	r := New(Config{InstanceID: "inst-1", Runner: runner})
+	if err := r.CleanupSlot(context.Background(), "slot-comp", configPath, "", nil, false); err != nil {
+		t.Fatalf("CleanupSlot failed: %v", err)
+	}
+
+	runner.mu.Lock()
+	calls := append([]recordedCall(nil), runner.calls...)
+	runner.mu.Unlock()
+
+	targets, rmiCalls := collectRMIs(calls)
+	assertNoForceAndNoBareID(t, rmiCalls, []string{"sha256:p1", "sha256:p2", "sha256:p3"})
+	if !slices.Equal(targets, []string{"myproj-slot-comp-app:latest"}) {
+		t.Fatalf("expected only build: service from non-override compose file to be removed, got %v", targets)
+	}
+}
+
+func TestCleanupSlotMultiInstanceScoping(t *testing.T) {
+	containers := []mockContainerRow{
+		{id: "ctr-own", slot: "slot-shared", instance: "inst-a"},
+		{id: "ctr-foreign", slot: "slot-shared", instance: "inst-b"},
+	}
+	images := []mockImageRow{
+		{repo: "vsc-slot-shared-0123456789abcdef", tag: "latest", digest: "<none>", id: "sha256:s1"},
+	}
+
+	runner := &mockRunner{
+		hook: func(cwd string, env map[string]string, name string, args []string) (int, string, string, error) {
+			joined := strings.Join(args, " ")
+			switch {
+			case strings.HasPrefix(joined, "ps -a"):
+				return 0, formatMockContainerLines(args, containers), "", nil
+			case isDockerImageList(args):
+				return 0, formatMockImageLines(args, images), "", nil
+			default:
+				return 0, "", "", nil
+			}
+		},
+	}
+
+	r := New(Config{InstanceID: "inst-a", Runner: runner})
+	if err := r.CleanupSlot(context.Background(), "slot-shared", "", "", nil, false); err != nil {
+		t.Fatalf("CleanupSlot failed: %v", err)
+	}
+
+	runner.mu.Lock()
+	calls := append([]recordedCall(nil), runner.calls...)
+	runner.mu.Unlock()
+
+	var sawRmOwn, sawRmForeign bool
+	for _, c := range calls {
+		if len(c.args) >= 2 && c.args[0] == "rm" {
+			if slices.Contains(c.args, "ctr-own") {
+				sawRmOwn = true
+			}
+			if slices.Contains(c.args, "ctr-foreign") {
+				sawRmForeign = true
+			}
+		}
+	}
+	if !sawRmOwn || sawRmForeign {
+		t.Fatalf("expected only owned container removed: own=%v foreign=%v", sawRmOwn, sawRmForeign)
+	}
+
+	targets, _ := collectRMIs(calls)
+	if len(targets) != 0 {
+		t.Fatalf("name-based image removal must be skipped when Step 0 saw a foreign container, got rmi targets: %v", targets)
+	}
+}
+
+func TestCleanupSlotRemoveVolumesFalseSkipsVolumes(t *testing.T) {
+	containers := []mockContainerRow{
+		{id: "ctr-nv", slot: "slot-nv", instance: "inst-1"},
+	}
+	images := []mockImageRow{
+		{repo: "vsc-slot-nv-0123456789abcdef", tag: "latest", digest: "<none>", id: "sha256:nv1"},
+	}
+	runner := &mockRunner{
+		hook: func(cwd string, env map[string]string, name string, args []string) (int, string, string, error) {
+			joined := strings.Join(args, " ")
+			switch {
+			case strings.HasPrefix(joined, "ps -a"):
+				return 0, formatMockContainerLines(args, containers), "", nil
+			case isDockerImageList(args):
+				return 0, formatMockImageLines(args, images), "", nil
+			case strings.HasPrefix(joined, "network ls -q"):
+				return 0, "net-nv\n", "", nil
+			default:
+				return 0, "", "", nil
+			}
+		},
+	}
+
+	r := New(Config{InstanceID: "inst-1", Runner: runner})
+	if err := r.CleanupSlot(context.Background(), "slot-nv", "", "ws-vol", []string{"data-vol"}, false); err != nil {
+		t.Fatalf("CleanupSlot(removeVolumes=false) failed: %v", err)
+	}
+
+	runner.mu.Lock()
+	calls := append([]recordedCall(nil), runner.calls...)
+	runner.mu.Unlock()
+
+	targets, rmiCalls := collectRMIs(calls)
+	assertNoForceAndNoBareID(t, rmiCalls, []string{"sha256:nv1"})
+	if !slices.Equal(targets, []string{"vsc-slot-nv-0123456789abcdef:latest"}) {
+		t.Fatalf("expected image removed even when removeVolumes=false, got %v", targets)
+	}
+
+	var sawVolumeCmd, sawNetworkRm bool
+	for _, c := range calls {
+		j := strings.Join(c.args, " ")
+		if strings.HasPrefix(j, "volume ") {
+			sawVolumeCmd = true
+		}
+		if strings.HasPrefix(j, "network rm") {
+			sawNetworkRm = true
+		}
+	}
+	if sawVolumeCmd {
+		t.Fatalf("expected no volume commands when removeVolumes=false, calls=%+v", calls)
+	}
+	if !sawNetworkRm {
+		t.Fatalf("expected network removal when removeVolumes=false, calls=%+v", calls)
+	}
+}
+
+func TestRemoveSlotImagesIdempotentAndSoftSkipOnInUse(t *testing.T) {
+	images := []mockImageRow{
+		{repo: "vsc-slot-err-0123456789abcdef", tag: "latest", digest: "<none>", id: "sha256:e1"},
+	}
+
+	t.Run("no such image returns nil", func(t *testing.T) {
+		runner := &mockRunner{
+			hook: func(cwd string, env map[string]string, name string, args []string) (int, string, string, error) {
+				if isDockerImageList(args) {
+					return 0, formatMockImageLines(args, images), "", nil
+				}
+				if len(args) > 0 && args[0] == "rmi" {
+					return 1, "", "Error response from daemon: No such image: vsc-slot-err-0123456789abcdef:latest", fmt.Errorf("exit status 1")
+				}
+				return 0, "", "", nil
+			},
+		}
+		r := New(Config{InstanceID: "inst-1", Runner: runner})
+		if err := r.RemoveSlotImages(context.Background(), "slot-err"); err != nil {
+			t.Fatalf("expected nil on no such image, got %v", err)
+		}
+	})
+
+	t.Run("image in use is soft skip and does not block volume or network cleanup", func(t *testing.T) {
+		runner := &mockRunner{
+			hook: func(cwd string, env map[string]string, name string, args []string) (int, string, string, error) {
+				joined := strings.Join(args, " ")
+				switch {
+				case isDockerImageList(args):
+					return 0, formatMockImageLines(args, images), "", nil
+				case len(args) > 0 && args[0] == "rmi":
+					return 1, "", "Error response from daemon: conflict: unable to remove repository reference \"vsc-slot-err-0123456789abcdef:latest\" (must force) - image is being used by running container abcdef", fmt.Errorf("exit status 1")
+				case strings.HasPrefix(joined, "volume ls -q"):
+					return 0, "vol-err\n", "", nil
+				case strings.HasPrefix(joined, "network ls -q"):
+					return 0, "net-err\n", "", nil
+				default:
+					return 0, "", "", nil
+				}
+			},
+		}
+		r := New(Config{InstanceID: "inst-1", Runner: runner})
+		if err := r.CleanupSlot(context.Background(), "slot-err", "", "", nil, true); err != nil {
+			t.Fatalf("expected image in-use soft skip to return nil, got %v", err)
+		}
+		runner.mu.Lock()
+		calls := append([]recordedCall(nil), runner.calls...)
+		runner.mu.Unlock()
+		var sawVolRm, sawNetRm bool
+		for _, c := range calls {
+			j := strings.Join(c.args, " ")
+			if strings.HasPrefix(j, "volume rm") {
+				sawVolRm = true
+			}
+			if strings.HasPrefix(j, "network rm") {
+				sawNetRm = true
+			}
+		}
+		if !sawVolRm || !sawNetRm {
+			t.Fatalf("image in-use must not block volume/network cleanup: vol=%v net=%v", sawVolRm, sawNetRm)
+		}
+	})
+}
+
+func TestCleanupSlotVolumeAndNetworkErrorsAndPerVolumeFallback(t *testing.T) {
+	t.Run("volume ls error is propagated", func(t *testing.T) {
+		runner := &mockRunner{
+			hook: func(cwd string, env map[string]string, name string, args []string) (int, string, string, error) {
+				if strings.HasPrefix(strings.Join(args, " "), "volume ls") {
+					return 1, "", "Cannot connect to the Docker daemon", fmt.Errorf("exit status 1")
+				}
+				return 0, "", "", nil
+			},
+		}
+		r := New(Config{InstanceID: "inst-1", Runner: runner})
+		err := r.CleanupSlot(context.Background(), "slot-vfail", "", "", nil, true)
+		if err == nil {
+			t.Fatal("expected volume ls error to be propagated, got nil")
+		}
+	})
+
+	t.Run("network ls error is propagated", func(t *testing.T) {
+		runner := &mockRunner{
+			hook: func(cwd string, env map[string]string, name string, args []string) (int, string, string, error) {
+				if strings.HasPrefix(strings.Join(args, " "), "network ls") {
+					return 1, "", "Cannot connect to the Docker daemon", fmt.Errorf("exit status 1")
+				}
+				return 0, "", "", nil
+			},
+		}
+		r := New(Config{InstanceID: "inst-1", Runner: runner})
+		err := r.CleanupSlot(context.Background(), "slot-nfail", "", "", nil, false)
+		if err == nil {
+			t.Fatal("expected network ls error to be propagated, got nil")
+		}
+	})
+
+	t.Run("batch volume rm failure falls back to per-volume rm", func(t *testing.T) {
+		var volRmCalls [][]string
+		runner := &mockRunner{
+			hook: func(cwd string, env map[string]string, name string, args []string) (int, string, string, error) {
+				joined := strings.Join(args, " ")
+				if strings.HasPrefix(joined, "volume ls -q") {
+					return 0, "vol-a\nvol-b\nvol-c\n", "", nil
+				}
+				if strings.HasPrefix(joined, "volume rm") {
+					volRmCalls = append(volRmCalls, append([]string(nil), args...))
+					if len(args) > 4 {
+						return 1, "", "Error response from daemon: remove vol-b: volume is in use", fmt.Errorf("exit status 1")
+					}
+					if slices.Contains(args, "vol-b") {
+						return 1, "", "Error response from daemon: no such volume", fmt.Errorf("exit status 1")
+					}
+					return 0, "", "", nil
+				}
+				return 0, "", "", nil
+			},
+		}
+		r := New(Config{InstanceID: "inst-1", Runner: runner})
+		if err := r.CleanupSlot(context.Background(), "slot-fb", "", "", nil, true); err != nil {
+			t.Fatalf("expected per-volume fallback to succeed when failing volume is not found on retry, got %v", err)
+		}
+		if len(volRmCalls) < 4 {
+			t.Fatalf("expected batch rm plus per-volume fallback calls for vol-a, vol-b, vol-c, got %v", volRmCalls)
+		}
+		var retried []string
+		for _, call := range volRmCalls[1:] {
+			retried = append(retried, call[len(call)-1])
+		}
+		for _, want := range []string{"vol-a", "vol-b", "vol-c"} {
+			if !slices.Contains(retried, want) {
+				t.Fatalf("expected per-volume fallback rm for %q, got calls=%v", want, volRmCalls)
+			}
 		}
 	})
 }
