@@ -365,7 +365,7 @@ func TestAbortCreating_CleanupBeforeDeleteAndNotify(t *testing.T) {
 
 	// Register a waiter channel to assert notifyWaiters() fires AFTER cleanup finishes.
 	m.mu.Lock()
-	waiterCh = make(chan struct{})
+	waiterCh = make(chan struct{}, 1)
 	m.waiters[999] = waiterCh
 	m.mu.Unlock()
 
