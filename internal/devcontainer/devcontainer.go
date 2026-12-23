@@ -3,7 +3,10 @@ package devcontainer
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -11,6 +14,7 @@ import (
 	"sync"
 
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/contracts"
+	"gopkg.in/yaml.v3"
 )
 
 const (
@@ -230,24 +234,9 @@ func (r *Runner) Exec(ctx context.Context, slotID string, cwd string, command []
 	return exitCode, stdout, stderr, nil
 }
 
-// Down stops and removes all containers for slotID, and optionally removes slot volumes.
+// Down stops and removes all containers, per-slot images, networks, and optionally slot volumes for slotID.
 func (r *Runner) Down(ctx context.Context, slotID string, configPath string, removeVolumes bool) error {
-	if strings.TrimSpace(slotID) == "" {
-		return contracts.NewError(contracts.ErrInvalidArgument, "slotID is required")
-	}
-
-	if err := r.removeLabeledContainers(ctx, slotID); err != nil {
-		return err
-	}
-	if removeVolumes {
-		if err := r.removeLabeledVolumes(ctx, slotID, nil); err != nil {
-			return err
-		}
-	}
-	if err := r.removeLabeledNetworks(ctx, slotID); err != nil {
-		return err
-	}
-	return nil
+	return r.CleanupSlot(ctx, slotID, configPath, "", nil, removeVolumes)
 }
 
 // Logs fetches container logs for a slot (optionally scoped to a Compose service).
@@ -352,29 +341,99 @@ func (r *Runner) StatsCPUAndMem(ctx context.Context, containerID string) (float6
 	return cpuPct, memBytes, nil
 }
 
-// CleanupSlotContainersAndVolumes removes all slot containers, networks, workspaceVolume,
-// dataVolumes, and any volumes labeled agent-devcontainer.slot=<slotID>.
+// CleanupSlotContainersAndVolumes removes all slot containers, per-slot images, workspaceVolume,
+// dataVolumes, any volumes labeled agent-devcontainer.slot=<slotID>, and slot networks.
 func (r *Runner) CleanupSlotContainersAndVolumes(ctx context.Context, slotID string, workspaceVolume string, dataVolumes []string) error {
+	return r.CleanupSlot(ctx, slotID, "", workspaceVolume, dataVolumes, true)
+}
+
+// CleanupSlot performs unified 4-phase teardown for a slot:
+//  1. Step 0 inspect containers labeled agent-devcontainer.slot=<slotID>
+//  2. Remove owned containers (`docker rm -f`), skipping foreign ado.instance
+//  3. Remove per-slot images matching the strict allowlist (skipped if any foreign container was seen)
+//  4. Remove explicit + labeled volumes when removeVolumes is true, then remove labeled networks.
+func (r *Runner) CleanupSlot(ctx context.Context, slotID, configPath, workspaceVolume string, dataVolumes []string, removeVolumes bool) error {
 	if strings.TrimSpace(slotID) == "" {
 		return contracts.NewError(contracts.ErrInvalidArgument, "slotID is required")
 	}
+	if ctx.Err() != nil {
+		return contracts.WrapError(contracts.ErrCallerCancelled, "slot cleanup cancelled", ctx.Err())
+	}
 
-	if err := r.removeLabeledContainers(ctx, slotID); err != nil {
-		return err
+	ownedIDs, composeRepos, sawForeign, inspectErr := r.inspectSlotContainers(ctx, slotID)
+	var errs []error
+	if inspectErr != nil {
+		errs = append(errs, inspectErr)
 	}
-	if err := r.removeLabeledNetworks(ctx, slotID); err != nil {
-		return err
-	}
-	extra := make([]string, 0, 1+len(dataVolumes))
-	if strings.TrimSpace(workspaceVolume) != "" {
-		extra = append(extra, workspaceVolume)
-	}
-	for _, dv := range dataVolumes {
-		if strings.TrimSpace(dv) != "" {
-			extra = append(extra, dv)
+
+	if len(ownedIDs) > 0 {
+		if ctx.Err() != nil {
+			return errors.Join(append(errs, contracts.WrapError(contracts.ErrCallerCancelled, "slot cleanup cancelled", ctx.Err()))...)
+		}
+		rmArgs := append([]string{"rm", "-f"}, ownedIDs...)
+		_, _, rmStderr, rmErr := r.cfg.Runner.Run(ctx, "", nil, r.cfg.DockerBin, rmArgs...)
+		if rmErr != nil && !isNotFound(rmStderr) {
+			errs = append(errs, wrapRunnerErr("docker rm", rmStderr, rmErr))
 		}
 	}
-	return r.removeLabeledVolumes(ctx, slotID, extra)
+
+	if !sawForeign {
+		if ctx.Err() != nil {
+			return errors.Join(append(errs, contracts.WrapError(contracts.ErrCallerCancelled, "slot cleanup cancelled", ctx.Err()))...)
+		}
+		for repo := range collectComposeBuildImageRepos(configPath) {
+			composeRepos[repo] = struct{}{}
+		}
+		if err := r.removeSlotImagesWithComposeRepos(ctx, slotID, composeRepos); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	if removeVolumes {
+		if ctx.Err() != nil {
+			return errors.Join(append(errs, contracts.WrapError(contracts.ErrCallerCancelled, "slot cleanup cancelled", ctx.Err()))...)
+		}
+		extra := make([]string, 0, 1+len(dataVolumes))
+		if strings.TrimSpace(workspaceVolume) != "" {
+			extra = append(extra, workspaceVolume)
+		}
+		for _, dv := range dataVolumes {
+			if strings.TrimSpace(dv) != "" {
+				extra = append(extra, dv)
+			}
+		}
+		if err := r.removeLabeledVolumes(ctx, slotID, extra); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	if ctx.Err() != nil {
+		return errors.Join(append(errs, contracts.WrapError(contracts.ErrCallerCancelled, "slot cleanup cancelled", ctx.Err()))...)
+	}
+	if err := r.removeLabeledNetworks(ctx, slotID); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
+}
+
+// RemoveSlotImages removes per-slot Docker images matching the strict allowlist for slotID.
+// Name-based image removal is skipped if Step 0 detects any container for slotID with a foreign ado.instance.
+func (r *Runner) RemoveSlotImages(ctx context.Context, slotID string) error {
+	if strings.TrimSpace(slotID) == "" {
+		return contracts.NewError(contracts.ErrInvalidArgument, "slotID is required")
+	}
+	if ctx.Err() != nil {
+		return contracts.WrapError(contracts.ErrCallerCancelled, "remove slot images cancelled", ctx.Err())
+	}
+
+	_, composeRepos, sawForeign, err := r.inspectSlotContainers(ctx, slotID)
+	if err != nil {
+		return err
+	}
+	if sawForeign {
+		return nil
+	}
+	return r.removeSlotImagesWithComposeRepos(ctx, slotID, composeRepos)
 }
 
 // ListLabeledSlots returns a sorted, deduplicated list of slot IDs discovered via Docker labels.
@@ -462,22 +521,209 @@ func (r *Runner) StartSlotContainers(ctx context.Context, slotID string) error {
 	return nil
 }
 
-func (r *Runner) removeLabeledContainers(ctx context.Context, slotID string) error {
-	args := []string{"ps", "-aq", "--filter", "label=" + slotLabelKey + "=" + slotID}
-	_, psOut, stderr, err := r.cfg.Runner.Run(ctx, "", nil, r.cfg.DockerBin, args...)
+func (r *Runner) inspectSlotContainers(ctx context.Context, slotID string) (ownedIDs []string, composeRepos map[string]struct{}, sawForeign bool, err error) {
+	composeRepos = make(map[string]struct{})
+	args := []string{
+		"ps", "-a",
+		"--filter", "label=" + slotLabelKey + "=" + slotID,
+		"--format", `{{.ID}}|{{.Label "ado.instance"}}|{{.Label "com.docker.compose.project"}}|{{.Label "com.docker.compose.service"}}`,
+	}
+	_, psOut, stderr, psErr := r.cfg.Runner.Run(ctx, "", nil, r.cfg.DockerBin, args...)
+	if psErr != nil {
+		return nil, composeRepos, false, wrapRunnerErr("docker ps", stderr, psErr)
+	}
+	instID := r.currentInstanceID()
+	for _, line := range splitNonEmptyLines(psOut) {
+		parts := strings.Split(line, "|")
+		id := strings.TrimSpace(parts[0])
+		if id == "" {
+			continue
+		}
+		var instance, project, service string
+		if len(parts) > 1 {
+			instance = strings.TrimSpace(parts[1])
+		}
+		if len(parts) > 2 {
+			project = strings.TrimSpace(parts[2])
+		}
+		if len(parts) > 3 {
+			service = strings.TrimSpace(parts[3])
+		}
+		if instID != "" && instance != "" && instance != instID {
+			sawForeign = true
+			continue
+		}
+		ownedIDs = append(ownedIDs, id)
+		if project != "" && service != "" {
+			composeRepos[project+"-"+service] = struct{}{}
+		}
+	}
+	return ownedIDs, composeRepos, sawForeign, nil
+}
+
+func (r *Runner) removeSlotImagesWithComposeRepos(ctx context.Context, slotID string, composeRepos map[string]struct{}) error {
+	_, lsOut, lsStderr, lsErr := r.cfg.Runner.Run(ctx, "", nil, r.cfg.DockerBin,
+		"image", "ls", "--no-trunc", "--digests",
+		"--format", "{{.Repository}}|{{.Tag}}|{{.Digest}}|{{.ID}}")
+	if lsErr != nil {
+		return wrapRunnerErr("docker image ls", lsStderr, lsErr)
+	}
+
+	seen := make(map[string]struct{})
+	var targets []string
+	for _, line := range splitNonEmptyLines(lsOut) {
+		parts := strings.Split(line, "|")
+		if len(parts) < 3 {
+			continue
+		}
+		repo := strings.TrimSpace(parts[0])
+		tag := strings.TrimSpace(parts[1])
+		digest := strings.TrimSpace(parts[2])
+		if !isSlotScopedImageRef(repo, tag, digest, slotID, composeRepos) {
+			continue
+		}
+		ref := repo + ":" + tag
+		if _, dup := seen[ref]; dup {
+			continue
+		}
+		seen[ref] = struct{}{}
+		targets = append(targets, ref)
+	}
+
+	var errs []error
+	for _, ref := range targets {
+		if ctx.Err() != nil {
+			errs = append(errs, contracts.WrapError(contracts.ErrCallerCancelled, "image cleanup cancelled", ctx.Err()))
+			break
+		}
+		_, _, rmStderr, rmErr := r.cfg.Runner.Run(ctx, "", nil, r.cfg.DockerBin, "rmi", ref)
+		if rmErr != nil && !isNotFound(rmStderr) && !isImageInUseOrConflict(rmStderr) {
+			errs = append(errs, wrapRunnerErr("docker rmi", rmStderr, rmErr))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func isSlotScopedImageRef(repo, tag, digest, slotID string, composeRepos map[string]struct{}) bool {
+	repo = strings.TrimSpace(repo)
+	tag = strings.TrimSpace(tag)
+	digest = strings.TrimSpace(digest)
+	if repo == "" || tag == "" {
+		return false
+	}
+	if strings.Contains(repo, "/") {
+		return false
+	}
+	if repo == "<none>" || tag == "<none>" {
+		return false
+	}
+	if digest != "<none>" {
+		return false
+	}
+	normSlot := normalizeSlotImageToken(slotID)
+	if normSlot == "" {
+		return false
+	}
+	quoted := regexp.QuoteMeta(normSlot)
+	patternA := regexp.MustCompile(`^vsc-` + quoted + `-[0-9a-f]{12,}(?:-(?:features|uid)){0,2}$`)
+	if patternA.MatchString(repo) {
+		return true
+	}
+	if strings.HasPrefix(repo, "0-"+normSlot+"-") && len(repo) > len("0-"+normSlot+"-") {
+		return true
+	}
+	if _, ok := composeRepos[repo]; ok {
+		return true
+	}
+	return false
+}
+
+func normalizeSlotImageToken(slotID string) string {
+	return strings.ToLower(strings.TrimSpace(slotID))
+}
+
+func collectComposeBuildImageRepos(configPath string) map[string]struct{} {
+	out := make(map[string]struct{})
+	configPath = strings.TrimSpace(configPath)
+	if configPath == "" {
+		return out
+	}
+	data, err := os.ReadFile(configPath)
 	if err != nil {
-		return wrapRunnerErr("docker ps", stderr, err)
+		return out
 	}
-	ids := splitNonEmptyLines(psOut)
-	if len(ids) == 0 {
-		return nil
+	var raw struct {
+		DockerComposeFile any `json:"dockerComposeFile"`
 	}
-	rmArgs := append([]string{"rm", "-f"}, ids...)
-	_, _, rmStderr, rmErr := r.cfg.Runner.Run(ctx, "", nil, r.cfg.DockerBin, rmArgs...)
-	if rmErr != nil && !isNotFound(rmStderr) {
-		return wrapRunnerErr("docker rm", rmStderr, rmErr)
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return out
 	}
-	return nil
+	var files []string
+	switch dcf := raw.DockerComposeFile.(type) {
+	case string:
+		if strings.TrimSpace(dcf) != "" {
+			files = []string{strings.TrimSpace(dcf)}
+		}
+	case []any:
+		for _, item := range dcf {
+			if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+				files = append(files, strings.TrimSpace(s))
+			}
+		}
+	}
+	if len(files) == 0 {
+		return out
+	}
+
+	baseDir := filepath.Dir(configPath)
+	project := ""
+	var buildServices []string
+	for _, f := range files {
+		clean := filepath.Clean(f)
+		if filepath.IsAbs(clean) || strings.HasPrefix(clean, ".."+string(filepath.Separator)) || clean == ".." {
+			continue
+		}
+		if filepath.Base(clean) == "docker-compose.engine-override.yml" {
+			continue
+		}
+		fullPath := filepath.Join(baseDir, clean)
+		ymlBytes, err := os.ReadFile(fullPath)
+		if err != nil {
+			continue
+		}
+		var doc struct {
+			Name     string `yaml:"name"`
+			Services map[string]struct {
+				Build any `yaml:"build"`
+			} `yaml:"services"`
+		}
+		if err := yaml.Unmarshal(ymlBytes, &doc); err != nil {
+			continue
+		}
+		if project == "" && strings.TrimSpace(doc.Name) != "" {
+			project = strings.TrimSpace(doc.Name)
+		}
+		for svcName, svc := range doc.Services {
+			if svc.Build != nil && strings.TrimSpace(svcName) != "" {
+				buildServices = append(buildServices, strings.TrimSpace(svcName))
+			}
+		}
+	}
+	if project == "" || len(buildServices) == 0 {
+		return out
+	}
+	for _, svcName := range buildServices {
+		out[project+"-"+svcName] = struct{}{}
+	}
+	return out
+}
+
+func isImageInUseOrConflict(stderr string) bool {
+	lo := strings.ToLower(stderr)
+	return strings.Contains(lo, "image is being used") ||
+		strings.Contains(lo, "in use") ||
+		strings.Contains(lo, "conflict") ||
+		strings.Contains(lo, "unable to remove repository reference")
 }
 
 func (r *Runner) removeLabeledVolumes(ctx context.Context, slotID string, explicit []string) error {
@@ -493,12 +739,15 @@ func (r *Runner) removeLabeledVolumes(ctx context.Context, slotID string, explic
 		}
 	}
 
+	var errs []error
 	volArgs := []string{"volume", "ls", "-q", "--filter", "label=" + slotLabelKey + "=" + slotID}
 	if instID := r.currentInstanceID(); instID != "" {
 		volArgs = append(volArgs, "--filter", "label="+contracts.InstanceLabelKey+"="+instID)
 	}
-	_, lsOut, _, lsErr := r.cfg.Runner.Run(ctx, "", nil, r.cfg.DockerBin, volArgs...)
-	if lsErr == nil {
+	_, lsOut, lsStderr, lsErr := r.cfg.Runner.Run(ctx, "", nil, r.cfg.DockerBin, volArgs...)
+	if lsErr != nil {
+		errs = append(errs, wrapRunnerErr("docker volume ls", lsStderr, lsErr))
+	} else {
 		for _, v := range splitNonEmptyLines(lsOut) {
 			if _, ok := seen[v]; !ok {
 				seen[v] = struct{}{}
@@ -507,15 +756,27 @@ func (r *Runner) removeLabeledVolumes(ctx context.Context, slotID string, explic
 		}
 	}
 
-	if len(vols) == 0 {
-		return nil
+	if len(vols) > 0 {
+		rmArgs := append([]string{"volume", "rm", "-f"}, vols...)
+		_, _, rmStderr, rmErr := r.cfg.Runner.Run(ctx, "", nil, r.cfg.DockerBin, rmArgs...)
+		if rmErr != nil && !isNotFound(rmStderr) {
+			if len(vols) == 1 {
+				errs = append(errs, wrapRunnerErr("docker volume rm", rmStderr, rmErr))
+			} else {
+				for _, v := range vols {
+					if ctx.Err() != nil {
+						errs = append(errs, contracts.WrapError(contracts.ErrCallerCancelled, "volume cleanup cancelled", ctx.Err()))
+						break
+					}
+					_, _, vStderr, vErr := r.cfg.Runner.Run(ctx, "", nil, r.cfg.DockerBin, "volume", "rm", "-f", v)
+					if vErr != nil && !isNotFound(vStderr) {
+						errs = append(errs, wrapRunnerErr("docker volume rm", vStderr, vErr))
+					}
+				}
+			}
+		}
 	}
-	rmArgs := append([]string{"volume", "rm", "-f"}, vols...)
-	_, _, rmStderr, rmErr := r.cfg.Runner.Run(ctx, "", nil, r.cfg.DockerBin, rmArgs...)
-	if rmErr != nil && !isNotFound(rmStderr) {
-		return wrapRunnerErr("docker volume rm", rmStderr, rmErr)
-	}
-	return nil
+	return errors.Join(errs...)
 }
 
 func (r *Runner) removeLabeledNetworks(ctx context.Context, slotID string) error {
@@ -523,17 +784,22 @@ func (r *Runner) removeLabeledNetworks(ctx context.Context, slotID string) error
 	if instID := r.currentInstanceID(); instID != "" {
 		netArgs = append(netArgs, "--filter", "label="+contracts.InstanceLabelKey+"="+instID)
 	}
-	_, lsOut, _, lsErr := r.cfg.Runner.Run(ctx, "", nil, r.cfg.DockerBin, netArgs...)
+	_, lsOut, lsStderr, lsErr := r.cfg.Runner.Run(ctx, "", nil, r.cfg.DockerBin, netArgs...)
 	if lsErr != nil {
-		return nil
+		return wrapRunnerErr("docker network ls", lsStderr, lsErr)
 	}
+	var errs []error
 	for _, nid := range splitNonEmptyLines(lsOut) {
+		if ctx.Err() != nil {
+			errs = append(errs, contracts.WrapError(contracts.ErrCallerCancelled, "network cleanup cancelled", ctx.Err()))
+			break
+		}
 		_, _, rmStderr, rmErr := r.cfg.Runner.Run(ctx, "", nil, r.cfg.DockerBin, "network", "rm", nid)
 		if rmErr != nil && !isNotFound(rmStderr) {
-			return wrapRunnerErr("docker network rm", rmStderr, rmErr)
+			errs = append(errs, wrapRunnerErr("docker network rm", rmStderr, rmErr))
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 func parseReadConfigurationOutput(stdout string) (*contracts.DevcontainerConfig, error) {
@@ -804,6 +1070,7 @@ func splitNonEmptyLines(s string) []string {
 func isNotFound(stderr string) bool {
 	lo := strings.ToLower(stderr)
 	return strings.Contains(lo, "no such container") ||
+		strings.Contains(lo, "no such image") ||
 		strings.Contains(lo, "no such volume") ||
 		strings.Contains(lo, "no such network") ||
 		strings.Contains(lo, "not found")
