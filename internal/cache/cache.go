@@ -10,17 +10,24 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/contracts"
 )
 
 const (
-	defaultEngineImage   = "devcontainer-orchestrator:local"
-	defaultDockerBin     = "docker"
-	defaultCacheMaxGB    = 10.0
-	defaultBuildKitMaxGB = 20.0
-	bytesPerGiB          = float64(1024 * 1024 * 1024)
+	defaultEngineImage       = "devcontainer-orchestrator:local"
+	defaultDockerBin         = "docker"
+	defaultCacheMaxGB        = 10.0
+	defaultBuildKitMaxGB     = 20.0
+	defaultOrphanGraceWindow = 10 * time.Minute
+	defaultDockerCmdTimeout  = 30 * time.Second
+	defaultPruneCmdTimeout   = 2 * time.Minute
+	bytesPerGiB              = float64(1024 * 1024 * 1024)
 )
+
+// ProtectedSlotsProvider returns the set of slot IDs that must not be garbage-collected.
+type ProtectedSlotsProvider func(ctx context.Context) (map[string]struct{}, error)
 
 // CommandRunner executes external CLI commands for volume discovery and pruning.
 type CommandRunner interface {
@@ -38,27 +45,52 @@ func (execRunner) Run(ctx context.Context, name string, args ...string) (string,
 	return stdout.String(), stderr.String(), err
 }
 
-// Config configures shared cache volume discovery and async LRU pruning.
+// Config configures shared cache volume discovery, orphan GC, and async LRU pruning.
 type Config struct {
-	CacheMaxGB    float64
-	BuildKitMaxGB float64
-	EngineImage   string
-	DockerBin     string
-	Runner        CommandRunner
+	CacheMaxGB        float64
+	BuildKitMaxGB     float64
+	EngineImage       string
+	DockerBin         string
+	Runner            CommandRunner
+	InstanceID        string
+	ProtectedSlots    ProtectedSlotsProvider
+	OrphanGraceWindow time.Duration
+	DockerCmdTimeout  time.Duration
+	PruneCmdTimeout   time.Duration
+	Now               func() time.Time
+}
+
+type pruneFlightResult struct {
+	reclaimedBytes       int64
+	orphanImagesRemoved  int
+	orphanVolumesRemoved int
+	err                  error
+}
+
+type pruneFlight struct {
+	done   chan struct{}
+	result pruneFlightResult
 }
 
 // Manager implements contracts.CachePruner.
 type Manager struct {
 	cfg Config
 
-	mu               sync.Mutex
-	knownVolumes     []string
-	running          bool
-	lastVolumesBytes int64
-	lastBuildKitByte int64
+	mu                       sync.Mutex
+	instanceID               string
+	protectedSlots           ProtectedSlotsProvider
+	knownVolumes             []string
+	activeFlight             *pruneFlight
+	lastVolumesBytes         int64
+	lastBuildKitByte         int64
+	orphanImagesPrunedLast   int
+	orphanVolumesPrunedLast  int
+	orphanImagesPrunedTotal  int64
+	orphanVolumesPrunedTotal int64
+	lastOrphanGCAt           *time.Time
+	lastOrphanGCError        string
 
-	execMu sync.Mutex
-	wg     sync.WaitGroup
+	wg sync.WaitGroup
 }
 
 var _ contracts.CachePruner = (*Manager)(nil)
@@ -80,7 +112,52 @@ func New(cfg Config) *Manager {
 	if cfg.Runner == nil {
 		cfg.Runner = execRunner{}
 	}
-	return &Manager{cfg: cfg}
+	if cfg.OrphanGraceWindow <= 0 {
+		cfg.OrphanGraceWindow = defaultOrphanGraceWindow
+	}
+	if cfg.DockerCmdTimeout <= 0 {
+		cfg.DockerCmdTimeout = defaultDockerCmdTimeout
+	}
+	if cfg.PruneCmdTimeout <= 0 {
+		cfg.PruneCmdTimeout = defaultPruneCmdTimeout
+	}
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+	return &Manager{
+		cfg:            cfg,
+		instanceID:     cfg.InstanceID,
+		protectedSlots: cfg.ProtectedSlots,
+	}
+}
+
+// SetInstanceID updates the orchestrator instance ID used to fence orphan GC.
+func (m *Manager) SetInstanceID(id string) {
+	m.mu.Lock()
+	m.instanceID = id
+	m.mu.Unlock()
+}
+
+// InstanceID returns the orchestrator instance ID used to fence orphan GC.
+func (m *Manager) InstanceID() string {
+	m.mu.Lock()
+	id := m.instanceID
+	m.mu.Unlock()
+	return id
+}
+
+// SetProtectedSlotsProvider installs or replaces the protected-slot provider callback.
+func (m *Manager) SetProtectedSlotsProvider(fn ProtectedSlotsProvider) {
+	m.mu.Lock()
+	m.protectedSlots = fn
+	m.mu.Unlock()
+}
+
+func (m *Manager) now() time.Time {
+	if m.cfg.Now != nil {
+		return m.cfg.Now()
+	}
+	return time.Now()
 }
 
 // DiscoverCacheVolumes extracts named type=volume sources from registered/active
@@ -101,8 +178,10 @@ func (m *Manager) DiscoverCacheVolumes(ctx context.Context, configs []*contracts
 
 	// Best-effort exclusion of any Docker volumes labeled as slot volumes.
 	if m.cfg.Runner != nil {
-		out, _, err := m.cfg.Runner.Run(ctx, m.cfg.DockerBin,
+		cmdCtx, cancel := context.WithTimeout(ctx, m.cfg.DockerCmdTimeout)
+		out, _, err := m.cfg.Runner.Run(cmdCtx, m.cfg.DockerBin,
 			"volume", "ls", "--filter", "label=agent-devcontainer.slot", "--format", "{{.Name}}")
+		cancel()
 		if err == nil {
 			for _, line := range strings.Split(out, "\n") {
 				if name := strings.TrimSpace(line); name != "" {
@@ -151,27 +230,38 @@ func (m *Manager) DiscoverCacheVolumes(ctx context.Context, configs []*contracts
 	return result, nil
 }
 
-// TriggerAsync launches a non-blocking background prune pass, coalescing
-// concurrent triggers with a single-flight guard.
-func (m *Manager) TriggerAsync(ctx context.Context) {
+func (m *Manager) startOrJoinFlight(ctx context.Context) *pruneFlight {
 	m.mu.Lock()
-	if m.running {
+	if m.activeFlight != nil {
+		flight := m.activeFlight
 		m.mu.Unlock()
-		return
+		return flight
 	}
-	m.running = true
+	flight := &pruneFlight{done: make(chan struct{})}
+	m.activeFlight = flight
 	m.wg.Add(1)
 	m.mu.Unlock()
 
+	flightCtx := context.WithoutCancel(ctx)
 	go func() {
 		defer m.wg.Done()
-		defer func() {
-			m.mu.Lock()
-			m.running = false
-			m.mu.Unlock()
-		}()
-		_, _ = m.executePrune(ctx)
+		res := m.executePrune(flightCtx)
+		flight.result = res
+		close(flight.done)
+
+		m.mu.Lock()
+		if m.activeFlight == flight {
+			m.activeFlight = nil
+		}
+		m.mu.Unlock()
 	}()
+	return flight
+}
+
+// TriggerAsync launches a non-blocking background prune pass, coalescing
+// concurrent triggers with a single-flight guard.
+func (m *Manager) TriggerAsync(ctx context.Context) {
+	_ = m.startOrJoinFlight(ctx)
 }
 
 // WaitAsync waits for any in-flight async prune pass to finish.
@@ -179,28 +269,31 @@ func (m *Manager) WaitAsync() {
 	m.wg.Wait()
 }
 
-// PruneNow runs a synchronous cache and BuildKit prune pass.
+// PruneNow runs or joins a single-flight cache, orphan GC, and BuildKit prune pass.
+// Cancelling the caller context returns ctx.Err() without cancelling the shared flight.
 func (m *Manager) PruneNow(ctx context.Context) (contracts.CachePruneResponseV1, error) {
-	m.mu.Lock()
-	m.running = true
-	m.mu.Unlock()
-	defer func() {
-		m.mu.Lock()
-		m.running = false
-		m.mu.Unlock()
-	}()
-
-	reclaimed, err := m.executePrune(ctx)
-	resp := contracts.CachePruneResponseV1{
-		Version:        contracts.OperatorAPIVersion,
-		Triggered:      true,
-		Completed:      err == nil,
-		ReclaimedBytes: reclaimed,
+	flight := m.startOrJoinFlight(ctx)
+	select {
+	case <-ctx.Done():
+		return contracts.CachePruneResponseV1{
+			Version:   contracts.OperatorAPIVersion,
+			Triggered: true,
+			Completed: false,
+		}, ctx.Err()
+	case <-flight.done:
+		res := flight.result
+		return contracts.CachePruneResponseV1{
+			Version:              contracts.OperatorAPIVersion,
+			Triggered:            true,
+			Completed:            res.err == nil,
+			ReclaimedBytes:       res.reclaimedBytes,
+			OrphanImagesRemoved:  res.orphanImagesRemoved,
+			OrphanVolumesRemoved: res.orphanVolumesRemoved,
+		}, res.err
 	}
-	return resp, err
 }
 
-// Telemetry reports configured ceilings and latest observed cache/BuildKit usage.
+// Telemetry reports configured ceilings and latest observed cache/BuildKit/orphan GC stats.
 func (m *Manager) Telemetry(ctx context.Context) (contracts.CacheTelemetryV1, error) {
 	volLimit := int64(m.cfg.CacheMaxGB * bytesPerGiB)
 	bkLimit := int64(m.cfg.BuildKitMaxGB * bytesPerGiB)
@@ -214,37 +307,55 @@ func (m *Manager) Telemetry(ctx context.Context) (contracts.CacheTelemetryV1, er
 	m.mu.Lock()
 	volBytes := m.lastVolumesBytes
 	bkBytes := m.lastBuildKitByte
+	imgLast := m.orphanImagesPrunedLast
+	volLast := m.orphanVolumesPrunedLast
+	imgTotal := m.orphanImagesPrunedTotal
+	volTotal := m.orphanVolumesPrunedTotal
+	lastGCAt := m.lastOrphanGCAt
+	var lastGCAtCopy *time.Time
+	if lastGCAt != nil {
+		t := *lastGCAt
+		lastGCAtCopy = &t
+	}
+	lastGCErr := m.lastOrphanGCError
 	m.mu.Unlock()
 
 	return contracts.CacheTelemetryV1{
-		VolumesBytes:       volBytes,
-		VolumesLimitBytes:  volLimit,
-		BuildKitBytes:      bkBytes,
-		BuildKitLimitBytes: bkLimit,
+		VolumesBytes:             volBytes,
+		VolumesLimitBytes:        volLimit,
+		BuildKitBytes:            bkBytes,
+		BuildKitLimitBytes:       bkLimit,
+		OrphanImagesPrunedLast:   imgLast,
+		OrphanVolumesPrunedLast:  volLast,
+		OrphanImagesPrunedTotal:  imgTotal,
+		OrphanVolumesPrunedTotal: volTotal,
+		LastOrphanGCAt:           lastGCAtCopy,
+		LastOrphanGCError:        lastGCErr,
 	}, nil
 }
 
-func (m *Manager) executePrune(ctx context.Context) (int64, error) {
-	m.execMu.Lock()
-	defer m.execMu.Unlock()
-
+func (m *Manager) executePrune(ctx context.Context) pruneFlightResult {
 	m.mu.Lock()
 	volumes := append([]string(nil), m.knownVolumes...)
+	instID := m.instanceID
+	provider := m.protectedSlots
 	m.mu.Unlock()
 
 	cacheLimitBytes := int64(m.cfg.CacheMaxGB * bytesPerGiB)
 	bkLimitBytes := int64(m.cfg.BuildKitMaxGB * bytesPerGiB)
 
-	var totalReclaimed int64
+	var res pruneFlightResult
 	var totalRemaining int64
 	var sawRemaining bool
-	var firstErr error
 
+	// Stage 1: Shared cache volume LRU prune.
 	for _, vol := range volumes {
 		if err := ctx.Err(); err != nil {
-			return totalReclaimed, err
+			res.err = err
+			return res
 		}
-		out, stderr, err := m.cfg.Runner.Run(ctx, m.cfg.DockerBin,
+		cmdCtx, cancel := context.WithTimeout(ctx, m.cfg.PruneCmdTimeout)
+		out, stderr, err := m.cfg.Runner.Run(cmdCtx, m.cfg.DockerBin,
 			"run", "--rm", "--network", "none",
 			"-v", fmt.Sprintf("%s:/cache", vol),
 			m.cfg.EngineImage,
@@ -252,26 +363,57 @@ func (m *Manager) executePrune(ctx context.Context) (int64, error) {
 			"--dir", "/cache",
 			"--limit-bytes", strconv.FormatInt(cacheLimitBytes, 10),
 		)
+		cancel()
 		if err != nil {
-			if firstErr == nil {
-				firstErr = contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("prune cache volume %q (%s)", vol, strings.TrimSpace(stderr)), err)
+			if res.err == nil {
+				res.err = contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("prune cache volume %q (%s)", vol, strings.TrimSpace(stderr)), err)
 			}
 			continue
 		}
 		rec, rem, hasRem := parseHelperOutput(out)
-		totalReclaimed += rec
+		res.reclaimedBytes += rec
 		if hasRem {
 			totalRemaining += rem
 			sawRemaining = true
 		}
 	}
 
-	if sawRemaining || (len(volumes) == 0 && firstErr == nil) {
+	if sawRemaining || (len(volumes) == 0 && res.err == nil) {
 		m.mu.Lock()
 		m.lastVolumesBytes = totalRemaining
 		m.mu.Unlock()
 	}
 
+	// Stages 2 & 3: Unconditional orphan per-slot image and volume GC.
+	if provider != nil {
+		knownSet := make(map[string]struct{}, len(volumes))
+		for _, v := range volumes {
+			knownSet[v] = struct{}{}
+		}
+		imgsRemoved, volsRemoved, gcErr := m.runOrphanGC(ctx, instID, knownSet, provider)
+		res.orphanImagesRemoved = imgsRemoved
+		res.orphanVolumesRemoved = volsRemoved
+
+		now := m.now()
+		m.mu.Lock()
+		m.lastOrphanGCAt = &now
+		m.orphanImagesPrunedLast = imgsRemoved
+		m.orphanVolumesPrunedLast = volsRemoved
+		m.orphanImagesPrunedTotal += int64(imgsRemoved)
+		m.orphanVolumesPrunedTotal += int64(volsRemoved)
+		if gcErr != nil {
+			m.lastOrphanGCError = gcErr.Error()
+		} else {
+			m.lastOrphanGCError = ""
+		}
+		m.mu.Unlock()
+
+		if gcErr != nil && res.err == nil {
+			res.err = gcErr
+		}
+	}
+
+	// Stage 4: BuildKit and dangling image prune.
 	bkUsage, hasDF := m.queryBuildKitAndImagesBytes(ctx)
 	if hasDF {
 		m.mu.Lock()
@@ -281,25 +423,34 @@ func (m *Manager) executePrune(ctx context.Context) (int64, error) {
 
 	// Always pass --filter until=1h and --keep-storage to BuildKit pruner.
 	if err := ctx.Err(); err != nil {
-		return totalReclaimed, err
+		if res.err == nil {
+			res.err = err
+		}
+		return res
 	}
-	if _, stderr, err := m.cfg.Runner.Run(ctx, m.cfg.DockerBin,
+	cmdCtx, cancel := context.WithTimeout(ctx, m.cfg.PruneCmdTimeout)
+	_, stderr, err := m.cfg.Runner.Run(cmdCtx, m.cfg.DockerBin,
 		"builder", "prune", "--force",
 		"--filter", "until=1h",
 		"--keep-storage", strconv.FormatInt(bkLimitBytes, 10),
-	); err != nil && firstErr == nil {
-		firstErr = contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("docker builder prune (%s)", strings.TrimSpace(stderr)), err)
+	)
+	cancel()
+	if err != nil && res.err == nil {
+		res.err = contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("docker builder prune (%s)", strings.TrimSpace(stderr)), err)
 	}
 
 	if hasDF && bkUsage > bkLimitBytes {
-		if _, stderr, err := m.cfg.Runner.Run(ctx, m.cfg.DockerBin,
+		imgCtx, imgCancel := context.WithTimeout(ctx, m.cfg.PruneCmdTimeout)
+		_, stderr, err := m.cfg.Runner.Run(imgCtx, m.cfg.DockerBin,
 			"image", "prune", "--force", "--filter", "until=1h",
-		); err != nil && firstErr == nil {
-			firstErr = contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("docker image prune (%s)", strings.TrimSpace(stderr)), err)
+		)
+		imgCancel()
+		if err != nil && res.err == nil {
+			res.err = contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("docker image prune (%s)", strings.TrimSpace(stderr)), err)
 		}
 	}
 
-	return totalReclaimed, firstErr
+	return res
 }
 
 type helperPruneOutput struct {
@@ -337,7 +488,9 @@ func (m *Manager) queryBuildKitAndImagesBytes(ctx context.Context) (int64, bool)
 	if m.cfg.Runner == nil {
 		return 0, false
 	}
-	out, _, err := m.cfg.Runner.Run(ctx, m.cfg.DockerBin, "system", "df", "--format", "{{json .}}")
+	cmdCtx, cancel := context.WithTimeout(ctx, m.cfg.DockerCmdTimeout)
+	out, _, err := m.cfg.Runner.Run(cmdCtx, m.cfg.DockerBin, "system", "df", "--format", "{{json .}}")
+	cancel()
 	if err != nil || strings.TrimSpace(out) == "" {
 		return 0, false
 	}
