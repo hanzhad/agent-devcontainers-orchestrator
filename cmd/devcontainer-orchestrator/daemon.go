@@ -414,6 +414,9 @@ func runDaemonWithHandlers(ctx context.Context, socketPath string, handlers *Dae
 	}
 	defer shutdownDaemonHandlers(handlers)
 	discoverProjectCacheVolumes(ctx, handlers)
+	if handlers.Cache != nil {
+		handlers.Cache.TriggerAsync(ctx)
+	}
 
 	var bgWG sync.WaitGroup
 	if handlers.Cache != nil {
@@ -610,10 +613,11 @@ func dispatchIPC(ctx context.Context, daemonCtx context.Context, h *DaemonHandle
 			return nil, err
 		}
 		defer clearDaemonCredentials(in.Credentials)
-		if h.Cache != nil {
+		resp, err := h.Lease.Acquire(ctx, in)
+		if err == nil && h.Cache != nil {
 			h.Cache.TriggerAsync(daemonCtx)
 		}
-		return h.Lease.Acquire(ctx, in)
+		return resp, err
 
 	case contracts.MethodRelease:
 		var in contracts.ReleaseRequest
@@ -639,10 +643,11 @@ func dispatchIPC(ctx context.Context, daemonCtx context.Context, h *DaemonHandle
 			return nil, err
 		}
 		defer clearDaemonCredentials(in.Credentials)
-		if h.Cache != nil {
+		resp, err := h.Lease.Resume(ctx, in)
+		if err == nil && h.Cache != nil {
 			h.Cache.TriggerAsync(daemonCtx)
 		}
-		return h.Lease.Resume(ctx, in)
+		return resp, err
 
 	case contracts.MethodExec:
 		var in contracts.ExecRequest

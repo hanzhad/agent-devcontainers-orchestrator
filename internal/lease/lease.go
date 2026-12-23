@@ -50,6 +50,25 @@ type LabeledContainer struct {
 	InstanceID string
 }
 
+// LabeledVolume describes a Docker volume carrying agent-devcontainer labels.
+type LabeledVolume struct {
+	Name       string
+	SlotID     string
+	InstanceID string
+}
+
+type startupVolumeInspector interface {
+	ListLabeledVolumes(ctx context.Context) ([]LabeledVolume, error)
+}
+
+type slotCleanupRunner interface {
+	CleanupSlot(ctx context.Context, slotID, configPath, workspaceVolume string, dataVolumes []string, removeVolumes bool) error
+}
+
+type slotImageCleaner interface {
+	RemoveSlotImages(ctx context.Context, slotID string) error
+}
+
 // ContainerInspector queries and removes Docker resources during startup reconciliation and Fast clean.
 type ContainerInspector interface {
 	ContainerExists(ctx context.Context, containerID string) (bool, error)
@@ -122,6 +141,7 @@ type Dependencies struct {
 	GitOps                contracts.GitOps
 	Rescue                contracts.RescueManager
 	DockerInspect         ContainerInspector
+	DockerBin             string
 	CgroupParent          string
 	FastCleanInterval     time.Duration
 	SlowCleanInterval     time.Duration
@@ -179,13 +199,19 @@ func New(deps Dependencies) *Manager {
 	}
 	instID := contracts.ResolveInstanceID(deps.InstanceID, deps.StateDir)
 	if deps.DockerInspect == nil {
-		deps.DockerInspect = &dockerCLIInspector{instanceID: instID}
+		deps.DockerInspect = &dockerCLIInspector{
+			instanceID: instID,
+			dockerBin:  strings.TrimSpace(deps.DockerBin),
+		}
 	}
 	if instID != "" {
 		if setter, ok := deps.Gateway.(instanceIDSetter); ok {
 			setter.SetInstanceID(instID)
 		}
 		if setter, ok := deps.Devcontainer.(instanceIDSetter); ok {
+			setter.SetInstanceID(instID)
+		}
+		if setter, ok := deps.CachePruner.(instanceIDSetter); ok {
 			setter.SetInstanceID(instID)
 		}
 	}
@@ -231,6 +257,20 @@ func (m *Manager) InstanceID() string {
 	return m.instanceID
 }
 
+// ProtectedSlotIDs returns a copied set of all non-removed slot IDs currently tracked.
+func (m *Manager) ProtectedSlotIDs() map[string]struct{} {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make(map[string]struct{}, len(m.slots))
+	for id, rec := range m.slots {
+		if rec == nil || rec.State == contracts.SlotStateRemoved {
+			continue
+		}
+		out[id] = struct{}{}
+	}
+	return out
+}
+
 // ReconcileStartup scans STATE_DIR/leases/*.json and labeled Docker resources on daemon startup.
 func (m *Manager) ReconcileStartup(ctx context.Context) error {
 	leasesDir := filepath.Join(m.deps.StateDir, "leases")
@@ -242,12 +282,18 @@ func (m *Manager) ReconcileStartup(ctx context.Context) error {
 
 	var containers []LabeledContainer
 	var networks []string
+	var volumes []LabeledVolume
 	if m.deps.DockerInspect != nil {
 		var err error
 		containers, networks, err = m.deps.DockerInspect.ListLabeledResources(ctx)
 		if err != nil {
 			containers = nil
 			networks = nil
+		}
+		if volInsp, ok := m.deps.DockerInspect.(startupVolumeInspector); ok && volInsp != nil {
+			if vs, vErr := volInsp.ListLabeledVolumes(ctx); vErr == nil {
+				volumes = vs
+			}
 		}
 	}
 
@@ -345,21 +391,42 @@ func (m *Manager) ReconcileStartup(ctx context.Context) error {
 		}
 	}
 
-	// Clean up orphaned labeled containers and networks not belonging to any live re-attached slot
-	// within this orchestrator instance.
+	// Clean up orphaned labeled containers, networks, volumes, and per-slot images not belonging
+	// to any live re-attached slot within this orchestrator instance (fail-closed on foreign instance).
+	orphanSlotIDs := make(map[string]struct{})
 	if m.deps.DockerInspect != nil {
 		for _, ctr := range containers {
-			if ctr.InstanceID != "" && m.instanceID != "" && ctr.InstanceID != m.instanceID {
+			if ctr.InstanceID != "" && ctr.InstanceID != m.instanceID {
 				continue
 			}
 			if ctr.SlotID != "" && !liveSlotIDs[ctr.SlotID] && !liveContainers[ctr.ID] {
 				_ = m.deps.DockerInspect.RemoveContainer(ctx, ctr.ID)
+				orphanSlotIDs[ctr.SlotID] = struct{}{}
 			}
 		}
 		for _, netName := range networks {
 			if netName != "" && !liveNetworks[netName] {
 				_ = m.deps.DockerInspect.RemoveNetwork(ctx, netName)
 			}
+		}
+		for _, vol := range volumes {
+			if vol.InstanceID != "" && vol.InstanceID != m.instanceID {
+				continue
+			}
+			if vol.Name != "" && vol.SlotID != "" && !liveSlotIDs[vol.SlotID] {
+				_ = m.deps.DockerInspect.RemoveVolume(ctx, vol.Name)
+				orphanSlotIDs[vol.SlotID] = struct{}{}
+			}
+		}
+	}
+	if imgCleaner, ok := m.deps.Devcontainer.(slotImageCleaner); ok && imgCleaner != nil && len(orphanSlotIDs) > 0 {
+		slotList := make([]string, 0, len(orphanSlotIDs))
+		for sid := range orphanSlotIDs {
+			slotList = append(slotList, sid)
+		}
+		sort.Strings(slotList)
+		for _, sid := range slotList {
+			_ = imgCleaner.RemoveSlotImages(ctx, sid)
 		}
 	}
 
@@ -656,6 +723,17 @@ func (m *Manager) Acquire(ctx context.Context, req contracts.AcquireRequest) (*c
 				cur.State = contracts.SlotStateFailed
 				_ = m.persistLease(cur)
 			}
+		}
+		m.mu.Unlock()
+
+		// Clean up resources BEFORE deleting m.slots[slotID] or waking waiters so
+		// ProtectedSlotIDs() continues to protect this slot throughout teardown.
+		cleanCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		m.cleanupSlotResources(cleanCtx, rec, true)
+		cancel()
+
+		m.mu.Lock()
+		if cur, ok := m.slots[slotID]; ok {
 			if contracts.CanTransition(cur.State, contracts.SlotStateRemoved) {
 				cur.State = contracts.SlotStateRemoved
 			}
@@ -664,10 +742,6 @@ func (m *Manager) Acquire(ctx context.Context, req contracts.AcquireRequest) (*c
 		}
 		m.mu.Unlock()
 
-		// Use a short background cleanup context so cancelled caller ctx still cleans up containers/networks.
-		cleanCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		m.cleanupSlotResources(cleanCtx, rec, true)
-		cancel()
 		m.removeLeaseFile(slotID)
 		m.notifyWaiters()
 
@@ -806,6 +880,7 @@ func (m *Manager) Acquire(ctx context.Context, req contracts.AcquireRequest) (*c
 	if m.deps.ConfigLoader != nil && discovered != nil && m.deps.StateDir != "" {
 		plan, err = m.deps.ConfigLoader.GenerateSlotConfig(ctx, discovered, contracts.ComposeGenOptions{
 			SlotID:          slotID,
+			InstanceID:      m.instanceID,
 			StateDir:        m.deps.StateDir,
 			MainRepoName:    mainRepoName,
 			WorkspaceVolume: rec.WorkspaceVolume,
@@ -1206,7 +1281,7 @@ func (m *Manager) reserveSlotWithQuotaWait(
 		}
 
 		if req.SlotID != "" {
-			if existing, exists := m.slots[req.SlotID]; exists && existing.State.IsLive() {
+			if existing, exists := m.slots[req.SlotID]; exists {
 				m.mu.Unlock()
 				return "", nil, contracts.NewError(contracts.ErrSlotBusy, fmt.Sprintf("slot %q is already in state %s", req.SlotID, existing.State))
 			}
@@ -2705,6 +2780,7 @@ func (m *Manager) recreateSlotDevcontainer(ctx context.Context, snap *contracts.
 			}
 			plan, genErr := m.deps.ConfigLoader.GenerateSlotConfig(ctx, discovered, contracts.ComposeGenOptions{
 				SlotID:          snap.SlotID,
+				InstanceID:      m.instanceID,
 				StateDir:        m.deps.StateDir,
 				MainRepoName:    snap.MainRepoName,
 				WorkspaceVolume: snap.WorkspaceVolume,
@@ -2842,17 +2918,28 @@ func (m *Manager) cleanupSlotResources(ctx context.Context, rec *contracts.Lease
 	if m.deps.Gateway != nil {
 		_ = m.deps.Gateway.StopGateway(ctx, rec.SlotID)
 	}
-	if m.deps.Devcontainer != nil {
-		cfgPath := ""
-		if m.deps.StateDir != "" {
-			candidate := filepath.Join(m.deps.StateDir, "generated", rec.SlotID, "devcontainer.json")
-			if _, err := os.Stat(candidate); err == nil {
-				cfgPath = candidate
-			}
+	cfgPath := ""
+	if m.deps.StateDir != "" {
+		candidate := filepath.Join(m.deps.StateDir, "generated", rec.SlotID, "devcontainer.json")
+		if _, err := os.Stat(candidate); err == nil {
+			cfgPath = candidate
 		}
+	}
+	var resolvedDataVols []string
+	for _, dv := range rec.DataVolumes {
+		if volName := config.SlotDataVolumeName(rec.SlotID, dv); volName != "" {
+			resolvedDataVols = append(resolvedDataVols, volName)
+		}
+	}
+	needFallback := true
+	if cleaner, ok := m.deps.Devcontainer.(slotCleanupRunner); ok && cleaner != nil {
+		if err := cleaner.CleanupSlot(ctx, rec.SlotID, cfgPath, rec.WorkspaceVolume, resolvedDataVols, removeWorkspace); err == nil {
+			needFallback = false
+		}
+	} else if m.deps.Devcontainer != nil {
 		_ = m.deps.Devcontainer.Down(ctx, rec.SlotID, cfgPath, removeWorkspace)
 	}
-	if m.deps.DockerInspect != nil {
+	if needFallback && m.deps.DockerInspect != nil {
 		if rec.PrimaryContainerID != "" {
 			_ = m.deps.DockerInspect.RemoveContainer(ctx, rec.PrimaryContainerID)
 		}
@@ -2866,10 +2953,8 @@ func (m *Manager) cleanupSlotResources(ctx context.Context, rec *contracts.Lease
 			_ = m.deps.DockerInspect.RemoveVolume(ctx, rec.WorkspaceVolume)
 		}
 		if removeWorkspace {
-			for _, dv := range rec.DataVolumes {
-				if volName := config.SlotDataVolumeName(rec.SlotID, dv); volName != "" {
-					_ = m.deps.DockerInspect.RemoveVolume(ctx, volName)
-				}
+			for _, volName := range resolvedDataVols {
+				_ = m.deps.DockerInspect.RemoveVolume(ctx, volName)
 			}
 		}
 	}
@@ -3231,13 +3316,21 @@ func copyEnvWithoutForgeTokens(in map[string]string) map[string]string {
 
 type dockerCLIInspector struct {
 	instanceID string
+	dockerBin  string
+}
+
+func (d *dockerCLIInspector) bin() string {
+	if b := strings.TrimSpace(d.dockerBin); b != "" {
+		return b
+	}
+	return "docker"
 }
 
 func (d *dockerCLIInspector) ContainerExists(ctx context.Context, containerID string) (bool, error) {
-	if _, err := exec.LookPath("docker"); err != nil {
+	if _, err := exec.LookPath(d.bin()); err != nil {
 		return false, err
 	}
-	out, err := exec.CommandContext(ctx, "docker", "inspect", "-f", "{{.State.Running}}", containerID).Output()
+	out, err := exec.CommandContext(ctx, d.bin(), "inspect", "-f", "{{.State.Running}}", containerID).Output()
 	if err != nil {
 		return false, nil
 	}
@@ -3248,13 +3341,13 @@ func (d *dockerCLIInspector) StopContainer(ctx context.Context, containerID stri
 	if strings.TrimSpace(containerID) == "" {
 		return nil
 	}
-	if _, err := exec.LookPath("docker"); err != nil {
+	if _, err := exec.LookPath(d.bin()); err != nil {
 		if errors.Is(err, exec.ErrNotFound) {
 			return nil
 		}
 		return err
 	}
-	out, err := exec.CommandContext(ctx, "docker", "stop", containerID).CombinedOutput()
+	out, err := exec.CommandContext(ctx, d.bin(), "stop", containerID).CombinedOutput()
 	if err != nil && !isDockerNotFoundOutput(string(out)) {
 		return contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("stop container %q (%s)", containerID, strings.TrimSpace(string(out))), err)
 	}
@@ -3265,10 +3358,10 @@ func (d *dockerCLIInspector) StartContainer(ctx context.Context, containerID str
 	if strings.TrimSpace(containerID) == "" {
 		return contracts.NewError(contracts.ErrInvalidArgument, "containerID is required")
 	}
-	if _, err := exec.LookPath("docker"); err != nil {
+	if _, err := exec.LookPath(d.bin()); err != nil {
 		return err
 	}
-	out, err := exec.CommandContext(ctx, "docker", "start", containerID).CombinedOutput()
+	out, err := exec.CommandContext(ctx, d.bin(), "start", containerID).CombinedOutput()
 	if err != nil {
 		return contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("start container %q (%s)", containerID, strings.TrimSpace(string(out))), err)
 	}
@@ -3279,7 +3372,7 @@ func (d *dockerCLIInspector) StopSlotContainers(ctx context.Context, slotID stri
 	if strings.TrimSpace(slotID) == "" {
 		return nil
 	}
-	if _, err := exec.LookPath("docker"); err != nil {
+	if _, err := exec.LookPath(d.bin()); err != nil {
 		if errors.Is(err, exec.ErrNotFound) {
 			return nil
 		}
@@ -3288,7 +3381,7 @@ func (d *dockerCLIInspector) StopSlotContainers(ctx context.Context, slotID stri
 	// Do not require ado.instance here: Compose sidecars carry agent-devcontainer.slot=<slotID>
 	// without ado.instance, and slotID is already owned by this orchestrator instance.
 	args := []string{"ps", "-q", "--filter", "label=agent-devcontainer.slot=" + slotID}
-	cOut, err := exec.CommandContext(ctx, "docker", args...).Output()
+	cOut, err := exec.CommandContext(ctx, d.bin(), args...).Output()
 	if err != nil {
 		return nil
 	}
@@ -3297,7 +3390,7 @@ func (d *dockerCLIInspector) StopSlotContainers(ctx context.Context, slotID stri
 		return nil
 	}
 	stopArgs := append([]string{"stop"}, ids...)
-	out, err := exec.CommandContext(ctx, "docker", stopArgs...).CombinedOutput()
+	out, err := exec.CommandContext(ctx, d.bin(), stopArgs...).CombinedOutput()
 	if err != nil && !isDockerNotFoundOutput(string(out)) {
 		return contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("stop containers for slot %q (%s)", slotID, strings.TrimSpace(string(out))), err)
 	}
@@ -3308,7 +3401,7 @@ func (d *dockerCLIInspector) StartSlotContainers(ctx context.Context, slotID str
 	if strings.TrimSpace(slotID) == "" {
 		return nil
 	}
-	if _, err := exec.LookPath("docker"); err != nil {
+	if _, err := exec.LookPath(d.bin()); err != nil {
 		if errors.Is(err, exec.ErrNotFound) {
 			return nil
 		}
@@ -3319,7 +3412,7 @@ func (d *dockerCLIInspector) StartSlotContainers(ctx context.Context, slotID str
 		"--filter", "label=agent-devcontainer.slot=" + slotID,
 		"--format", `{{.ID}}|{{.Label "agent-devcontainer.role"}}`,
 	}
-	cOut, err := exec.CommandContext(ctx, "docker", args...).Output()
+	cOut, err := exec.CommandContext(ctx, d.bin(), args...).Output()
 	if err != nil {
 		return nil
 	}
@@ -3343,7 +3436,7 @@ func (d *dockerCLIInspector) StartSlotContainers(ctx context.Context, slotID str
 		return nil
 	}
 	startArgs := append([]string{"start"}, ids...)
-	out, err := exec.CommandContext(ctx, "docker", startArgs...).CombinedOutput()
+	out, err := exec.CommandContext(ctx, d.bin(), startArgs...).CombinedOutput()
 	if err != nil {
 		return contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("start containers for slot %q (%s)", slotID, strings.TrimSpace(string(out))), err)
 	}
@@ -3354,7 +3447,7 @@ func (d *dockerCLIInspector) RemoveSlotContainers(ctx context.Context, slotID st
 	if strings.TrimSpace(slotID) == "" {
 		return nil
 	}
-	if _, err := exec.LookPath("docker"); err != nil {
+	if _, err := exec.LookPath(d.bin()); err != nil {
 		if errors.Is(err, exec.ErrNotFound) {
 			return nil
 		}
@@ -3371,7 +3464,7 @@ func (d *dockerCLIInspector) RemoveSlotContainers(ctx context.Context, slotID st
 			"--filter", labelFilter,
 			"--format", `{{.ID}}|{{.Label "agent-devcontainer.role"}}`,
 		}
-		cOut, err := exec.CommandContext(ctx, "docker", args...).Output()
+		cOut, err := exec.CommandContext(ctx, d.bin(), args...).Output()
 		if err != nil {
 			continue
 		}
@@ -3399,7 +3492,7 @@ func (d *dockerCLIInspector) RemoveSlotContainers(ctx context.Context, slotID st
 		return nil
 	}
 	rmArgs := append([]string{"rm", "-f"}, ids...)
-	out, err := exec.CommandContext(ctx, "docker", rmArgs...).CombinedOutput()
+	out, err := exec.CommandContext(ctx, d.bin(), rmArgs...).CombinedOutput()
 	if err != nil && !isDockerNotFoundOutput(string(out)) {
 		return contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("remove containers for slot %q (%s)", slotID, strings.TrimSpace(string(out))), err)
 	}
@@ -3407,10 +3500,10 @@ func (d *dockerCLIInspector) RemoveSlotContainers(ctx context.Context, slotID st
 }
 
 func (d *dockerCLIInspector) ContainerCPUUsagePercent(ctx context.Context, containerID string) (float64, error) {
-	if _, err := exec.LookPath("docker"); err != nil {
+	if _, err := exec.LookPath(d.bin()); err != nil {
 		return 0, err
 	}
-	out, err := exec.CommandContext(ctx, "docker", "stats", "--no-stream", "--format", "{{.CPUPerc}}", containerID).Output()
+	out, err := exec.CommandContext(ctx, d.bin(), "stats", "--no-stream", "--format", "{{.CPUPerc}}", containerID).Output()
 	if err != nil {
 		return 0, err
 	}
@@ -3419,7 +3512,7 @@ func (d *dockerCLIInspector) ContainerCPUUsagePercent(ctx context.Context, conta
 }
 
 func (d *dockerCLIInspector) ListLabeledResources(ctx context.Context) ([]LabeledContainer, []string, error) {
-	if _, err := exec.LookPath("docker"); err != nil {
+	if _, err := exec.LookPath(d.bin()); err != nil {
 		return nil, nil, err
 	}
 	psArgs := []string{"ps", "-aq", "--filter", "label=agent-devcontainer.slot"}
@@ -3427,10 +3520,10 @@ func (d *dockerCLIInspector) ListLabeledResources(ctx context.Context) ([]Labele
 		psArgs = append(psArgs, "--filter", "label="+contracts.InstanceLabelKey+"="+d.instanceID)
 	}
 	var containers []LabeledContainer
-	cOut, err := exec.CommandContext(ctx, "docker", psArgs...).Output()
+	cOut, err := exec.CommandContext(ctx, d.bin(), psArgs...).Output()
 	if err == nil {
 		for _, id := range strings.Fields(string(cOut)) {
-			slotOut, _ := exec.CommandContext(ctx, "docker", "inspect", "-f",
+			slotOut, _ := exec.CommandContext(ctx, d.bin(), "inspect", "-f",
 				`{{index .Config.Labels "agent-devcontainer.slot"}}|{{index .Config.Labels "agent-devcontainer.role"}}|{{index .Config.Labels "ado.instance"}}`, id).Output()
 			parts := strings.Split(strings.TrimSpace(string(slotOut)), "|")
 			lc := LabeledContainer{ID: id}
@@ -3451,39 +3544,80 @@ func (d *dockerCLIInspector) ListLabeledResources(ctx context.Context) ([]Labele
 		netArgs = append(netArgs, "--filter", "label="+contracts.InstanceLabelKey+"="+d.instanceID)
 	}
 	var networks []string
-	nOut, err := exec.CommandContext(ctx, "docker", netArgs...).Output()
+	nOut, err := exec.CommandContext(ctx, d.bin(), netArgs...).Output()
 	if err == nil {
 		networks = strings.Fields(string(nOut))
 	}
 	return containers, networks, nil
 }
 
+func (d *dockerCLIInspector) ListLabeledVolumes(ctx context.Context) ([]LabeledVolume, error) {
+	bin := d.bin()
+	if _, err := exec.LookPath(bin); err != nil {
+		return nil, err
+	}
+	args := []string{
+		"volume", "ls",
+		"--filter", "label=agent-devcontainer.slot",
+		"--format", `{{.Name}}|{{.Label "agent-devcontainer.slot"}}|{{.Label "ado.instance"}}`,
+	}
+	if d.instanceID != "" {
+		args = append(args, "--filter", "label="+contracts.InstanceLabelKey+"="+d.instanceID)
+	}
+	out, err := exec.CommandContext(ctx, bin, args...).Output()
+	if err != nil {
+		return nil, err
+	}
+	var vols []LabeledVolume
+	for _, line := range strings.Split(string(out), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		parts := strings.Split(line, "|")
+		lv := LabeledVolume{Name: strings.TrimSpace(parts[0])}
+		if len(parts) >= 2 {
+			lv.SlotID = strings.TrimSpace(parts[1])
+		}
+		if len(parts) >= 3 {
+			lv.InstanceID = strings.TrimSpace(parts[2])
+		}
+		if lv.Name != "" {
+			vols = append(vols, lv)
+		}
+	}
+	return vols, nil
+}
+
 func isDockerNotFoundOutput(out string) bool {
 	lo := strings.ToLower(out)
 	return strings.Contains(lo, "no such container") ||
+		strings.Contains(lo, "no such volume") ||
+		strings.Contains(lo, "no such network") ||
+		strings.Contains(lo, "no such image") ||
 		strings.Contains(lo, "is not running") ||
 		strings.Contains(lo, "not found")
 }
 
 func (d *dockerCLIInspector) RemoveContainer(ctx context.Context, containerID string) error {
-	if _, err := exec.LookPath("docker"); err != nil {
+	if _, err := exec.LookPath(d.bin()); err != nil {
 		return err
 	}
-	return exec.CommandContext(ctx, "docker", "rm", "-f", containerID).Run()
+	return exec.CommandContext(ctx, d.bin(), "rm", "-f", containerID).Run()
 }
 
 func (d *dockerCLIInspector) RemoveNetwork(ctx context.Context, networkName string) error {
-	if _, err := exec.LookPath("docker"); err != nil {
+	if _, err := exec.LookPath(d.bin()); err != nil {
 		return err
 	}
-	return exec.CommandContext(ctx, "docker", "network", "rm", networkName).Run()
+	return exec.CommandContext(ctx, d.bin(), "network", "rm", networkName).Run()
 }
 
 func (d *dockerCLIInspector) EnsureVolume(ctx context.Context, volumeName string, labels map[string]string) error {
 	if strings.TrimSpace(volumeName) == "" {
 		return contracts.NewError(contracts.ErrInvalidArgument, "volumeName is required")
 	}
-	if _, err := exec.LookPath("docker"); err != nil {
+	if _, err := exec.LookPath(d.bin()); err != nil {
 		if errors.Is(err, exec.ErrNotFound) {
 			return nil
 		}
@@ -3501,17 +3635,17 @@ func (d *dockerCLIInspector) EnsureVolume(ctx context.Context, volumeName string
 		}
 	}
 	args = append(args, volumeName)
-	if out, err := exec.CommandContext(ctx, "docker", args...).CombinedOutput(); err != nil {
+	if out, err := exec.CommandContext(ctx, d.bin(), args...).CombinedOutput(); err != nil {
 		return contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("create docker volume %q (%s)", volumeName, strings.TrimSpace(string(out))), err)
 	}
 	return nil
 }
 
 func (d *dockerCLIInspector) RemoveVolume(ctx context.Context, volumeName string) error {
-	if _, err := exec.LookPath("docker"); err != nil {
+	if _, err := exec.LookPath(d.bin()); err != nil {
 		return err
 	}
-	return exec.CommandContext(ctx, "docker", "volume", "rm", "-f", volumeName).Run()
+	return exec.CommandContext(ctx, d.bin(), "volume", "rm", "-f", volumeName).Run()
 }
 
 func effectiveCgroupParent(configured string) string {
