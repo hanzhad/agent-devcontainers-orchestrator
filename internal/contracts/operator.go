@@ -32,10 +32,16 @@ type RAMTelemetryV1 struct {
 
 // CacheTelemetryV1 reports shared cache volume and BuildKit usage vs configured limits.
 type CacheTelemetryV1 struct {
-	VolumesBytes       int64 `json:"volumes_bytes"`
-	VolumesLimitBytes  int64 `json:"volumes_limit_bytes"`
-	BuildKitBytes      int64 `json:"buildkit_bytes"`
-	BuildKitLimitBytes int64 `json:"buildkit_limit_bytes"`
+	VolumesBytes             int64      `json:"volumes_bytes"`
+	VolumesLimitBytes        int64      `json:"volumes_limit_bytes"`
+	BuildKitBytes            int64      `json:"buildkit_bytes"`
+	BuildKitLimitBytes       int64      `json:"buildkit_limit_bytes"`
+	OrphanImagesPrunedLast   int        `json:"orphan_images_pruned_last,omitempty"`
+	OrphanVolumesPrunedLast  int        `json:"orphan_volumes_pruned_last,omitempty"`
+	OrphanImagesPrunedTotal  int64      `json:"orphan_images_pruned_total,omitempty"`
+	OrphanVolumesPrunedTotal int64      `json:"orphan_volumes_pruned_total,omitempty"`
+	LastOrphanGCAt           *time.Time `json:"last_orphan_gc_at,omitempty"`
+	LastOrphanGCError        string     `json:"last_orphan_gc_error,omitempty"`
 }
 
 // CleanerRunStatusV1 reports the latest execution status of a background cleaner.
@@ -102,10 +108,12 @@ type LogsResponseV1 struct {
 
 // CachePruneResponseV1 reports cache pruning progress and reclaimed bytes.
 type CachePruneResponseV1 struct {
-	Version        string `json:"version"`
-	Triggered      bool   `json:"triggered"`
-	Completed      bool   `json:"completed"`
-	ReclaimedBytes int64  `json:"reclaimed_bytes"`
+	Version              string `json:"version"`
+	Triggered            bool   `json:"triggered"`
+	Completed            bool   `json:"completed"`
+	ReclaimedBytes       int64  `json:"reclaimed_bytes"`
+	OrphanImagesRemoved  int    `json:"orphan_images_removed,omitempty"`
+	OrphanVolumesRemoved int    `json:"orphan_volumes_removed,omitempty"`
 }
 
 // QuotaResponseV1 returns the active holder quota map.
