@@ -56,13 +56,13 @@ func (m *mockClient) CallStream(_ context.Context, method string, req any, _, _ 
 func TestCatalogContractAndSchemas(t *testing.T) {
 	expected := []string{
 		"project_clone", "project_create", "project_sync", "set_remote", "init", "profile_init", "doctor",
-		"acquire", "resume", "status", "park", "release",
+		"acquire", "resume", "renew", "status", "park", "release",
 		"read", "glob", "grep", "diff", "get",
 		"write", "edit", "put", "exec",
 		"rescue_inspect", "rescue_annotate",
 	}
-	if len(expected) != 23 {
-		t.Fatalf("expected literal 23 actions, got %d", len(expected))
+	if len(expected) != 24 {
+		t.Fatalf("expected literal 24 actions, got %d", len(expected))
 	}
 
 	actions := Actions()

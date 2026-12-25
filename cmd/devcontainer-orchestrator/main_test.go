@@ -1681,8 +1681,8 @@ func TestDoctorChecks_ProfileBackedRepo(t *testing.T) {
 
 func TestContractParity_ActionSpecAndCLIFlags(t *testing.T) {
 	actions := agentapi.Actions()
-	if len(actions) != 23 {
-		t.Fatalf("expected 23 agent actions, got %d", len(actions))
+	if len(actions) != 24 {
+		t.Fatalf("expected 24 agent actions, got %d", len(actions))
 	}
 	if ro := agentapi.ActionsForMode(true); len(ro) != 8 {
 		t.Fatalf("expected 8 read-only agent actions, got %d", len(ro))
