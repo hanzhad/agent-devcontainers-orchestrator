@@ -626,6 +626,13 @@ func dispatchIPC(ctx context.Context, daemonCtx context.Context, h *DaemonHandle
 		}
 		return h.Lease.Park(ctx, in)
 
+	case contracts.MethodRenew:
+		var in contracts.RenewRequest
+		if err := unmarshal(&in); err != nil {
+			return nil, err
+		}
+		return h.Lease.Renew(ctx, in)
+
 	case contracts.MethodResume:
 		var in contracts.ResumeRequest
 		if err := unmarshal(&in); err != nil {

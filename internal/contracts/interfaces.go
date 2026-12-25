@@ -126,6 +126,7 @@ type LeaseManager interface {
 	Release(ctx context.Context, req ReleaseRequest) (*ReleaseResponse, error)
 	Park(ctx context.Context, req ParkRequest) (*ParkResponse, error)
 	Resume(ctx context.Context, req ResumeRequest) (*ResumeResponse, error)
+	Renew(ctx context.Context, req RenewRequest) (*RenewResponse, error)
 	Exec(ctx context.Context, req ExecRequest) (*ExecResponse, error)
 	LeaseCheck(ctx context.Context, req LeaseCheckRequest) (*LeaseCheckResponse, error)
 }

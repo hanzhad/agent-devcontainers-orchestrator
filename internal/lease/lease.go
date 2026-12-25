@@ -38,6 +38,10 @@ const (
 	defaultEphemeralIdleLimitSec   int64 = 900
 	defaultStandardParkedMaxAgeSec int64 = 259200
 	defaultMaxParkedSlots          int   = 16
+	defaultDedicatedMaxActive      int   = 2
+	defaultDedicatedMaxTotal       int   = 4
+	defaultDedicatedDefaultTTLSec  int64 = 86400
+	defaultDedicatedMaxTTLSec      int64 = 259200
 	defaultSlotMemoryBytes         int64 = 2 * 1024 * 1024 * 1024
 	defaultFastCleanInterval             = 30 * time.Second
 	defaultSlowCleanInterval             = 1 * time.Hour
@@ -135,6 +139,10 @@ type Dependencies struct {
 	EphemeralIdleLimitSec   int64
 	StandardParkedMaxAgeSec *int64
 	MaxParkedSlots          *int
+	DedicatedMaxActive      *int
+	DedicatedMaxTotal       *int
+	DedicatedDefaultTTLSec  *int64
+	DedicatedMaxTTLSec      *int64
 	ConfigLoader            contracts.ConfigLoader
 	Validator             contracts.ConfigValidator
 	ProjectMgr            contracts.ProjectManager
@@ -170,14 +178,20 @@ type Manager struct {
 	ephemeralIdleLimitSec   int64
 	standardParkedMaxAgeSec int64
 	maxParkedSlots          int
+	dedicatedMaxActive      int
+	dedicatedMaxTotal       int
+	dedicatedDefaultTTLSec  int64
+	dedicatedMaxTTLSec      int64
 	fastInterval            time.Duration
 	slowInterval            time.Duration
 
-	mu             sync.Mutex
-	slots          map[string]*contracts.LeaseRecord
-	leaseTokens    map[string]internalLeaseToken
-	wakingProfiles map[string]*contracts.ProjectProfile
-	activeExecs    map[string]int
+	mu                sync.Mutex
+	slots             map[string]*contracts.LeaseRecord
+	leaseTokens       map[string]internalLeaseToken
+	wakingProfiles    map[string]*contracts.ProjectProfile
+	resumingDedicated map[string]bool
+	parkingSlots      map[string]bool
+	activeExecs       map[string]int
 	execQueueDepth int
 	paused         bool
 	quotas         map[string]int
@@ -238,6 +252,22 @@ func New(deps Dependencies) *Manager {
 	if deps.MaxParkedSlots != nil && *deps.MaxParkedSlots >= 0 {
 		maxParkedSlots = *deps.MaxParkedSlots
 	}
+	dedMaxActive := defaultDedicatedMaxActive
+	if deps.DedicatedMaxActive != nil && *deps.DedicatedMaxActive >= 0 {
+		dedMaxActive = *deps.DedicatedMaxActive
+	}
+	dedMaxTotal := defaultDedicatedMaxTotal
+	if deps.DedicatedMaxTotal != nil && *deps.DedicatedMaxTotal >= 0 {
+		dedMaxTotal = *deps.DedicatedMaxTotal
+	}
+	dedDefaultTTLSec := defaultDedicatedDefaultTTLSec
+	if deps.DedicatedDefaultTTLSec != nil && *deps.DedicatedDefaultTTLSec >= 0 {
+		dedDefaultTTLSec = *deps.DedicatedDefaultTTLSec
+	}
+	dedMaxTTLSec := defaultDedicatedMaxTTLSec
+	if deps.DedicatedMaxTTLSec != nil && *deps.DedicatedMaxTTLSec >= 0 {
+		dedMaxTTLSec = *deps.DedicatedMaxTTLSec
+	}
 
 	m := &Manager{
 		deps:                    deps,
@@ -246,12 +276,18 @@ func New(deps Dependencies) *Manager {
 		ephemeralIdleLimitSec:   deps.EphemeralIdleLimitSec,
 		standardParkedMaxAgeSec: stdParkedMaxAgeSec,
 		maxParkedSlots:          maxParkedSlots,
+		dedicatedMaxActive:      dedMaxActive,
+		dedicatedMaxTotal:       dedMaxTotal,
+		dedicatedDefaultTTLSec:  dedDefaultTTLSec,
+		dedicatedMaxTTLSec:      dedMaxTTLSec,
 		fastInterval:            fastInt,
 		slowInterval:            slowInt,
-		slots:                 make(map[string]*contracts.LeaseRecord),
-		leaseTokens:           make(map[string]internalLeaseToken),
-		wakingProfiles:        make(map[string]*contracts.ProjectProfile),
-		activeExecs:           make(map[string]int),
+		slots:                   make(map[string]*contracts.LeaseRecord),
+		leaseTokens:             make(map[string]internalLeaseToken),
+		wakingProfiles:          make(map[string]*contracts.ProjectProfile),
+		resumingDedicated:       make(map[string]bool),
+		parkingSlots:            make(map[string]bool),
+		activeExecs:             make(map[string]int),
 		quotas:                make(map[string]int),
 		waiters:               make(map[uint64]chan struct{}),
 	}
@@ -430,7 +466,7 @@ func (m *Manager) ReconcileStartup(ctx context.Context) error {
 				}
 
 			case contracts.SlotStateEvicting:
-				if !rec.Ephemeral {
+				if rec.IsDedicated() || !rec.IsEphemeral() {
 					// Recover crashed evicting non-ephemeral slot to parked without deleting volume.
 					stopCtx, cancel := context.WithTimeout(ctx, archiveFailedStopTimeout)
 					_ = m.stopSlotContainers(stopCtx, &rec)
@@ -509,6 +545,18 @@ func (m *Manager) ReconcileStartup(ctx context.Context) error {
 		}
 	}
 
+	if m.deps.Scheduler != nil {
+		m.mu.Lock()
+		activeDedicated := make(map[string]int64)
+		for _, rec := range m.slots {
+			if rec != nil && rec.IsDedicated() && contracts.IsDedicatedActiveState(rec.State) {
+				activeDedicated[rec.SlotID] = rec.RAMPeakBytes
+			}
+		}
+		m.mu.Unlock()
+		m.deps.Scheduler.ReconcileDedicated(activeDedicated)
+	}
+
 	return nil
 }
 
@@ -560,7 +608,25 @@ func (m *Manager) Acquire(ctx context.Context, req contracts.AcquireRequest) (*c
 		return nil, contracts.NewError(contracts.ErrInvalidArgument, "either project, inline_json, or devcontainer_files is required")
 	}
 
-	ephemeral := req.Ephemeral || !hasProject
+	slotClass, err := contracts.ResolveAcquireSlotClass(req.SlotClass, req.Ephemeral, hasProject)
+	if err != nil {
+		return nil, err
+	}
+	ephemeral := slotClass == contracts.SlotClassEphemeral
+	isDedicated := slotClass == contracts.SlotClassDedicated
+	var (
+		dedicatedTTLSec   int64
+		dedicatedNoAutoPk bool
+	)
+	if !isDedicated && req.TTLSec != nil {
+		return nil, contracts.NewError(contracts.ErrInvalidArgument, "ttl_sec is only supported for dedicated slots")
+	}
+	if isDedicated {
+		dedicatedTTLSec, dedicatedNoAutoPk, err = contracts.ValidateDedicatedTTL(req.TTLSec, m.dedicatedDefaultTTLSec, m.dedicatedMaxTTLSec)
+		if err != nil {
+			return nil, err
+		}
+	}
 
 	var (
 		projectKey         string
@@ -767,8 +833,8 @@ func (m *Manager) Acquire(ctx context.Context, req contracts.AcquireRequest) (*c
 
 	allowedHosts := mergeUniqueStrings(baseDomains, req.AllowHosts)
 
-	// Warm clean slot reuse when neither --fresh-db, --refresh, nor inline mode is requested.
-	if !req.FreshDB && !req.Refresh && !isInline {
+	// Warm clean slot reuse when neither dedicated, --fresh-db, --refresh, nor inline mode is requested.
+	if !isDedicated && !req.FreshDB && !req.Refresh && !isInline {
 		if reusedResp, ok, err := m.tryReuseWarmSlot(ctx, projectKey, holder, req, allowedHosts, devcontainerSource, devcontainerSHA, differsFromRemote); err != nil {
 			return nil, err
 		} else if ok {
@@ -784,7 +850,7 @@ func (m *Manager) Acquire(ctx context.Context, req contracts.AcquireRequest) (*c
 		idleLimit = m.ephemeralIdleLimitSec
 	}
 
-	slotID, rec, err := m.reserveSlotWithQuotaWait(ctx, holder, req, projectKey, projectLabel, repoRoot, mainRepoName, ephemeral, idleLimit, peakBytes, isInline, devcontainerSource, devcontainerSHA, differsFromRemote, allowedHosts, dataVolumes)
+	slotID, rec, err := m.reserveSlotWithQuotaWaitForClass(ctx, holder, req, projectKey, projectLabel, repoRoot, mainRepoName, slotClass, ephemeral, dedicatedTTLSec, dedicatedNoAutoPk, idleLimit, peakBytes, isInline, devcontainerSource, devcontainerSHA, differsFromRemote, allowedHosts, dataVolumes)
 	if err != nil {
 		return nil, err
 	}
@@ -822,6 +888,9 @@ func (m *Manager) Acquire(ctx context.Context, req contracts.AcquireRequest) (*c
 		m.mu.Unlock()
 
 		m.removeLeaseFile(slotID)
+		if rec.IsDedicated() && m.deps.Scheduler != nil {
+			m.deps.Scheduler.ReleaseDedicated(slotID)
+		}
 		m.notifyWaiters()
 
 		if ctx.Err() != nil {
@@ -1108,6 +1177,14 @@ func (m *Manager) Acquire(ctx context.Context, req contracts.AcquireRequest) (*c
 	rec.SessionSHA256 = hashSessionID(req.SessionID)
 	rec.RootSessionSHA256 = hashSessionID(req.RootSessionID)
 	rec.LastActivityAt = now
+	if isDedicated {
+		if dedicatedNoAutoPk || dedicatedTTLSec == 0 {
+			rec.ExpiresAt = nil
+		} else {
+			exp := now.Add(time.Duration(dedicatedTTLSec) * time.Second)
+			rec.ExpiresAt = &exp
+		}
+	}
 	*cur = *rec
 	m.leaseTokens[slotID] = internalLeaseToken{
 		token:         leaseToken,
@@ -1136,6 +1213,9 @@ func (m *Manager) tryReuseWarmSlotOnce(ctx context.Context, projectKey, holder s
 	m.mu.Lock()
 	var candidate *contracts.LeaseRecord
 	for _, s := range m.slots {
+		if s.IsDedicated() || !contracts.ValidSlotClass(s.EffectiveClass()) {
+			continue
+		}
 		if tried[s.SlotID] || s.State != contracts.SlotStateParked || s.ProjectKey != projectKey || ((s.Profile != nil || ((len(s.Repos) != 0 || strings.TrimSpace(s.RepoRoot) != "") && m.deps.Auth != nil)) && req.Profile == nil) {
 			continue
 		}
@@ -1335,6 +1415,21 @@ func (m *Manager) checkActiveSlotBaseRefConflict(ctx context.Context, slotID, ba
 	return nil
 }
 
+func (m *Manager) countDedicatedLocked() (active int, total int) {
+	for _, rec := range m.slots {
+		if rec == nil || !rec.IsDedicated() {
+			continue
+		}
+		if contracts.IsDedicatedTotalState(rec.State) {
+			total++
+		}
+		if contracts.IsDedicatedActiveState(rec.State) || (rec.State == contracts.SlotStateParked && m.resumingDedicated[rec.SlotID]) {
+			active++
+		}
+	}
+	return active, total
+}
+
 func (m *Manager) reserveSlotWithQuotaWait(
 	ctx context.Context,
 	holder string,
@@ -1347,6 +1442,29 @@ func (m *Manager) reserveSlotWithQuotaWait(
 	differsFromRemote *bool,
 	allowedHosts, dataVolumes []string,
 ) (string, *contracts.LeaseRecord, error) {
+	slotClass := contracts.SlotClassStandard
+	if ephemeral {
+		slotClass = contracts.SlotClassEphemeral
+	}
+	return m.reserveSlotWithQuotaWaitForClass(ctx, holder, req, projectKey, projectLabel, repoRoot, mainRepoName, slotClass, ephemeral, 0, false, idleLimit, peakBytes, isInline, devcontainerSource, devcontainerSHA, differsFromRemote, allowedHosts, dataVolumes)
+}
+
+func (m *Manager) reserveSlotWithQuotaWaitForClass(
+	ctx context.Context,
+	holder string,
+	req contracts.AcquireRequest,
+	projectKey, projectLabel, repoRoot, mainRepoName string,
+	slotClass contracts.SlotClass,
+	ephemeral bool,
+	dedicatedTTLSec int64,
+	dedicatedNoAutoPk bool,
+	idleLimit, peakBytes int64,
+	isInline bool,
+	devcontainerSource, devcontainerSHA string,
+	differsFromRemote *bool,
+	allowedHosts, dataVolumes []string,
+) (string, *contracts.LeaseRecord, error) {
+	isDedicated := slotClass == contracts.SlotClassDedicated
 	var deadline time.Time
 	hasTimeout := req.TimeoutSec != 0
 	if hasTimeout {
@@ -1368,55 +1486,95 @@ func (m *Manager) reserveSlotWithQuotaWait(
 		}
 
 		quotaPrefix, quotaErr := m.checkHolderQuotaLocked(holder)
-		if quotaErr == nil {
+		var dedicatedLimitErr error
+		if isDedicated {
+			activeCount, totalCount := m.countDedicatedLocked()
+			if totalCount >= m.dedicatedMaxTotal {
+				dedicatedLimitErr = contracts.NewError(
+					contracts.ErrQuotaExceeded,
+					fmt.Sprintf("dedicated total slot limit (%d) reached", m.dedicatedMaxTotal),
+				).WithRetryable(true)
+			} else if activeCount >= m.dedicatedMaxActive {
+				dedicatedLimitErr = contracts.NewError(
+					contracts.ErrQuotaExceeded,
+					fmt.Sprintf("dedicated active slot limit (%d) reached", m.dedicatedMaxActive),
+				).WithRetryable(true)
+			}
+		}
+
+		if quotaErr == nil && dedicatedLimitErr == nil {
 			slotID := strings.TrimSpace(req.SlotID)
 			if slotID == "" {
 				slotID = "slot-" + randHex6()
 			}
-			now := time.Now().UTC()
-			rec := &contracts.LeaseRecord{
-				SlotID:             slotID,
-				ProjectKey:         projectKey,
-				ProjectLabel:       projectLabel,
-				RepoRoot:           repoRoot,
-				MainRepoName:       mainRepoName,
-				State:              contracts.SlotStateCreating,
-				Holder:             holder,
-				Ephemeral:          ephemeral,
-				IdleLimitSec:       idleLimit,
-				CreatedAt:          now,
-				LastActivityAt:     now,
-				InlineConfig:       isInline,
-				InlineConfigJSON:   req.InlineJSON,
-				DevcontainerSource: devcontainerSource,
-				DevcontainerSHA256: devcontainerSHA,
-				DiffersFromRemote:  copyBoolPtr(differsFromRemote),
-				AllowedHosts:       append([]string(nil), allowedHosts...),
-				DataVolumes:        append([]string(nil), dataVolumes...),
-				WorkspaceVolume:    "ado-ws-" + slotID,
-				NetworkName:        "ado-net-" + slotID,
-				RAMPeakBytes:       peakBytes,
-				RAMLimitBytes:      peakBytes,
-				Profile:            copyProjectProfile(req.Profile),
+			if isDedicated && m.deps.Scheduler != nil {
+				if ramErr := m.deps.Scheduler.ReserveDedicated(slotID, peakBytes); ramErr != nil {
+					if ee, ok := contracts.AsEngineError(ramErr); !ok || !ee.Retryable {
+						m.mu.Unlock()
+						return "", nil, ramErr
+					}
+					dedicatedLimitErr = ramErr
+				}
 			}
-			m.slots[slotID] = rec
-			_ = m.persistLease(rec)
-			cp := *rec
-			cp.DiffersFromRemote = copyBoolPtr(rec.DiffersFromRemote)
-			m.mu.Unlock()
-			return slotID, &cp, nil
+			if dedicatedLimitErr == nil {
+				now := time.Now().UTC()
+				var expiresAt *time.Time
+				if isDedicated && !dedicatedNoAutoPk && dedicatedTTLSec > 0 {
+					exp := now.Add(time.Duration(dedicatedTTLSec) * time.Second)
+					expiresAt = &exp
+				}
+				rec := &contracts.LeaseRecord{
+					SlotID:             slotID,
+					ProjectKey:         projectKey,
+					ProjectLabel:       projectLabel,
+					RepoRoot:           repoRoot,
+					MainRepoName:       mainRepoName,
+					State:              contracts.SlotStateCreating,
+					Holder:             holder,
+					Ephemeral:          ephemeral,
+					SlotClass:          slotClass,
+					IdleLimitSec:       idleLimit,
+					CreatedAt:          now,
+					LastActivityAt:     now,
+					ExpiresAt:          expiresAt,
+					InlineConfig:       isInline,
+					InlineConfigJSON:   req.InlineJSON,
+					DevcontainerSource: devcontainerSource,
+					DevcontainerSHA256: devcontainerSHA,
+					DiffersFromRemote:  copyBoolPtr(differsFromRemote),
+					AllowedHosts:       append([]string(nil), allowedHosts...),
+					DataVolumes:        append([]string(nil), dataVolumes...),
+					WorkspaceVolume:    "ado-ws-" + slotID,
+					NetworkName:        "ado-net-" + slotID,
+					RAMPeakBytes:       peakBytes,
+					RAMLimitBytes:      peakBytes,
+					Profile:            copyProjectProfile(req.Profile),
+				}
+				m.slots[slotID] = rec
+				_ = m.persistLease(rec)
+				cp := *rec
+				cp.DiffersFromRemote = copyBoolPtr(rec.DiffersFromRemote)
+				cp.ExpiresAt = copyTimePtr(rec.ExpiresAt)
+				m.mu.Unlock()
+				return slotID, &cp, nil
+			}
 		}
 
-		// Try evicting an unclaimed or expired slot before rejecting/waiting.
-		evictTarget := m.popEvictableSlotLocked()
-		if evictTarget != nil {
-			m.mu.Unlock()
-			_ = m.evictClaimedSlot(ctx, evictTarget)
-			continue
+		// Try evicting an unclaimed or expired non-dedicated slot before rejecting/waiting on holder quota.
+		if quotaErr != nil {
+			evictTarget := m.popEvictableSlotLocked()
+			if evictTarget != nil {
+				m.mu.Unlock()
+				_ = m.evictClaimedSlot(ctx, evictTarget)
+				continue
+			}
 		}
 
 		if !req.Wait {
 			m.mu.Unlock()
+			if dedicatedLimitErr != nil {
+				return "", nil, dedicatedLimitErr
+			}
 			return "", nil, contracts.NewError(
 				contracts.ErrQuotaExceeded,
 				fmt.Sprintf("holder quota exceeded for prefix %q", quotaPrefix),
@@ -1438,17 +1596,27 @@ func (m *Manager) reserveSlotWithQuotaWait(
 			timer = time.NewTimer(rem)
 			timerC = timer.C
 		}
+		fallbackTick := time.NewTicker(time.Second)
 
 		select {
 		case <-ch:
+			fallbackTick.Stop()
+			if timer != nil {
+				timer.Stop()
+			}
+			m.removeWaiter(waitID)
+		case <-fallbackTick.C:
+			fallbackTick.Stop()
 			if timer != nil {
 				timer.Stop()
 			}
 			m.removeWaiter(waitID)
 		case <-timerC:
+			fallbackTick.Stop()
 			m.removeWaiter(waitID)
 			return "", nil, contracts.NewError(contracts.ErrTimeout, "timed out waiting for slot quota")
 		case <-ctx.Done():
+			fallbackTick.Stop()
 			if timer != nil {
 				timer.Stop()
 			}
@@ -1485,7 +1653,7 @@ func (m *Manager) Release(ctx context.Context, req contracts.ReleaseRequest) (*c
 	cp.Repos = append([]contracts.RepoStatus(nil), rec.Repos...)
 	m.mu.Unlock()
 
-	if !req.Discard && !cp.Ephemeral && m.deps.GitOps != nil && len(cp.Repos) != 0 {
+	if !req.Discard && !cp.IsEphemeral() && m.deps.GitOps != nil && len(cp.Repos) != 0 {
 		var gitToken string
 		needsRemoteToken := false
 		for _, r := range cp.Repos {
@@ -1550,6 +1718,9 @@ func (m *Manager) Release(ctx context.Context, req contracts.ReleaseRequest) (*c
 	}
 	m.mu.Unlock()
 	m.removeLeaseFile(req.SlotID)
+	if cp.IsDedicated() && m.deps.Scheduler != nil {
+		m.deps.Scheduler.ReleaseDedicated(req.SlotID)
+	}
 	m.notifyWaiters()
 
 	return &contracts.ReleaseResponse{
@@ -1585,10 +1756,12 @@ func (m *Manager) Park(ctx context.Context, req contracts.ParkRequest) (*contrac
 	}
 	snap := *rec
 	m.activeExecs[req.SlotID]++
+	m.parkingSlots[req.SlotID] = true
 	m.mu.Unlock()
 
 	defer func() {
 		m.mu.Lock()
+		delete(m.parkingSlots, req.SlotID)
 		if m.activeExecs[req.SlotID] <= 1 {
 			delete(m.activeExecs, req.SlotID)
 		} else {
@@ -1602,13 +1775,15 @@ func (m *Manager) Park(ctx context.Context, req contracts.ParkRequest) (*contrac
 	}
 
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	cur, ok := m.slots[req.SlotID]
 	if !ok {
+		m.mu.Unlock()
 		return nil, contracts.NewError(contracts.ErrSlotNotFound, fmt.Sprintf("slot %q not found", req.SlotID))
 	}
 	if !contracts.CanTransition(cur.State, contracts.SlotStateParked) {
-		return nil, contracts.NewError(contracts.ErrInvalidState, fmt.Sprintf("cannot park slot in state %s", cur.State))
+		state := cur.State
+		m.mu.Unlock()
+		return nil, contracts.NewError(contracts.ErrInvalidState, fmt.Sprintf("cannot park slot in state %s", state))
 	}
 	now := time.Now().UTC()
 	cur.State = contracts.SlotStateParked
@@ -1617,11 +1792,81 @@ func (m *Manager) Park(ctx context.Context, req contracts.ParkRequest) (*contrac
 	cur.LastActivityAt = now
 	delete(m.leaseTokens, cur.SlotID)
 	if err := m.persistLease(cur); err != nil {
+		m.mu.Unlock()
 		return nil, err
 	}
-	return &contracts.ParkResponse{
+	wasDedicated := cur.IsDedicated()
+	resp := &contracts.ParkResponse{
 		SlotID: cur.SlotID,
 		State:  cur.State,
+	}
+	m.mu.Unlock()
+
+	if wasDedicated && m.deps.Scheduler != nil {
+		m.deps.Scheduler.ReleaseDedicated(resp.SlotID)
+	}
+	m.notifyWaiters()
+	return resp, nil
+}
+
+// Renew extends the TTL expiration of an active dedicated slot.
+func (m *Manager) Renew(_ context.Context, req contracts.RenewRequest) (*contracts.RenewResponse, error) {
+	slotID := strings.TrimSpace(req.SlotID)
+	if slotID == "" {
+		return nil, contracts.NewError(contracts.ErrInvalidArgument, "slot_id is required")
+	}
+	holder := normalizeHolder(req.Holder)
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rec, ok := m.slots[slotID]
+	if !ok {
+		return nil, contracts.NewError(contracts.ErrSlotNotFound, fmt.Sprintf("slot %q not found", slotID))
+	}
+	if !rec.IsDedicated() {
+		return nil, contracts.NewError(contracts.ErrInvalidArgument, fmt.Sprintf("slot %q is class %q; renew is only supported for dedicated slots", slotID, rec.EffectiveClass()))
+	}
+	if err := m.authorizeLifecycleLocked(rec, holder, req.SessionID, req.RootSessionID, req.Takeover, req.Operator); err != nil {
+		return nil, err
+	}
+	if rec.State == contracts.SlotStateParked {
+		return nil, contracts.NewError(contracts.ErrInvalidState, fmt.Sprintf("slot %q is parked; cannot renew", slotID)).
+			WithHint("Call resume (with optional ttl_sec) to reactivate a parked dedicated slot.")
+	}
+	if rec.State != contracts.SlotStateActive {
+		return nil, contracts.NewError(contracts.ErrInvalidState, fmt.Sprintf("slot %q cannot be renewed in state %s", slotID, rec.State))
+	}
+	if m.parkingSlots[slotID] {
+		return nil, contracts.NewError(contracts.ErrSlotBusy, fmt.Sprintf("slot %q is currently parking; cannot renew", slotID)).
+			WithHint("Wait for park to complete, then call resume (with optional ttl_sec).")
+	}
+	effectiveTTLSec, disableAutoPark, err := contracts.ValidateDedicatedTTL(req.TTLSec, m.dedicatedDefaultTTLSec, m.dedicatedMaxTTLSec)
+	if err != nil {
+		return nil, err
+	}
+
+	prevExpiresAt := copyTimePtr(rec.ExpiresAt)
+	prevLastActivity := rec.LastActivityAt
+	now := time.Now().UTC()
+	if disableAutoPark || effectiveTTLSec == 0 {
+		rec.ExpiresAt = nil
+	} else {
+		exp := now.Add(time.Duration(effectiveTTLSec) * time.Second)
+		rec.ExpiresAt = &exp
+	}
+	rec.LastActivityAt = now
+
+	if err := m.persistLease(rec); err != nil {
+		rec.ExpiresAt = prevExpiresAt
+		rec.LastActivityAt = prevLastActivity
+		return nil, err
+	}
+
+	return &contracts.RenewResponse{
+		SlotID:    rec.SlotID,
+		State:     rec.State,
+		SlotClass: rec.EffectiveClass(),
+		ExpiresAt: copyTimePtr(rec.ExpiresAt),
 	}, nil
 }
 
@@ -1664,11 +1909,51 @@ func (m *Manager) Resume(ctx context.Context, req contracts.ResumeRequest) (*con
 			m.mu.Unlock()
 			return nil, err
 		}
+		if !matched.IsDedicated() && req.TTLSec != nil {
+			m.mu.Unlock()
+			return nil, contracts.NewError(contracts.ErrInvalidArgument, "ttl_sec is only supported for dedicated slots")
+		}
+		var (
+			resumeUpdateTTL   bool
+			resumeTTLSec      int64
+			resumeNoAutoPark  bool
+			reservedDedicated bool
+		)
+		if matched.IsDedicated() {
+			nowCheck := time.Now().UTC()
+			resumeUpdateTTL = req.TTLSec != nil || (matched.ExpiresAt != nil && !nowCheck.Before(*matched.ExpiresAt))
+			if resumeUpdateTTL {
+				var ttlErr error
+				resumeTTLSec, resumeNoAutoPark, ttlErr = contracts.ValidateDedicatedTTL(req.TTLSec, m.dedicatedDefaultTTLSec, m.dedicatedMaxTTLSec)
+				if ttlErr != nil {
+					m.mu.Unlock()
+					return nil, ttlErr
+				}
+			}
+		}
 		newSessHash := hashSessionID(req.SessionID)
 		sessionChanging := newSessHash != "" && !constantTimeHexEqual(newSessHash, matched.SessionSHA256)
 		if (req.Takeover || sessionChanging) && m.activeExecs[matched.SlotID] != 0 {
 			m.mu.Unlock()
 			return nil, contracts.NewError(contracts.ErrSlotBusy, fmt.Sprintf("slot %q has active foreground exec commands", matched.SlotID))
+		}
+		if matched.IsDedicated() && matched.State == contracts.SlotStateParked {
+			activeCount, _ := m.countDedicatedLocked()
+			if activeCount >= m.dedicatedMaxActive {
+				m.mu.Unlock()
+				return nil, contracts.NewError(
+					contracts.ErrQuotaExceeded,
+					fmt.Sprintf("dedicated active slot limit (%d) reached", m.dedicatedMaxActive),
+				).WithRetryable(true)
+			}
+			if m.deps.Scheduler != nil {
+				if ramErr := m.deps.Scheduler.ReserveDedicated(matched.SlotID, matched.RAMPeakBytes); ramErr != nil {
+					m.mu.Unlock()
+					return nil, ramErr
+				}
+				reservedDedicated = true
+			}
+			m.resumingDedicated[matched.SlotID] = true
 		}
 		snap := *matched
 		snap.AllowedHosts = append([]string(nil), matched.AllowedHosts...)
@@ -1676,18 +1961,24 @@ func (m *Manager) Resume(ctx context.Context, req contracts.ResumeRequest) (*con
 		snap.ForwardPorts = copyStringMap(matched.ForwardPorts)
 		snap.Repos = append([]contracts.RepoStatus(nil), matched.Repos...)
 		snap.Profile = copyProjectProfile(matched.Profile)
+		snap.ExpiresAt = copyTimePtr(matched.ExpiresAt)
 		m.activeExecs[matched.SlotID]++
 		m.mu.Unlock()
 
 		releaseActive := func() {
 			m.mu.Lock()
 			delete(m.wakingProfiles, snap.SlotID)
+			delete(m.resumingDedicated, snap.SlotID)
 			if m.activeExecs[snap.SlotID] <= 1 {
 				delete(m.activeExecs, snap.SlotID)
 			} else {
 				m.activeExecs[snap.SlotID]--
 			}
 			m.mu.Unlock()
+			if reservedDedicated && m.deps.Scheduler != nil {
+				m.deps.Scheduler.ReleaseDedicated(snap.SlotID)
+				m.notifyWaiters()
+			}
 		}
 
 		isRepoBacked, wasParked := strings.TrimSpace(snap.RepoRoot) != "" || len(snap.Repos) != 0, snap.State == contracts.SlotStateParked
@@ -1737,6 +2028,7 @@ func (m *Manager) Resume(ctx context.Context, req contracts.ResumeRequest) (*con
 
 		m.mu.Lock()
 		delete(m.wakingProfiles, snap.SlotID)
+		delete(m.resumingDedicated, snap.SlotID)
 		if m.activeExecs[snap.SlotID] <= 1 {
 			delete(m.activeExecs, snap.SlotID)
 		} else {
@@ -1745,6 +2037,10 @@ func (m *Manager) Resume(ctx context.Context, req contracts.ResumeRequest) (*con
 		cur, ok := m.slots[snap.SlotID]
 		if !ok {
 			m.mu.Unlock()
+			if reservedDedicated && m.deps.Scheduler != nil {
+				m.deps.Scheduler.ReleaseDedicated(snap.SlotID)
+				m.notifyWaiters()
+			}
 			return nil, contracts.NewError(contracts.ErrSlotNotFound, fmt.Sprintf("slot %q not found", snap.SlotID))
 		}
 		if cur.State == contracts.SlotStateParked && contracts.CanTransition(cur.State, contracts.SlotStateActive) {
@@ -1780,10 +2076,20 @@ func (m *Manager) Resume(ctx context.Context, req contracts.ResumeRequest) (*con
 			token:         leaseToken,
 			sessionSHA256: cur.SessionSHA256,
 		}
-		cur.LastActivityAt = time.Now().UTC()
+		resumeNow := time.Now().UTC()
+		cur.LastActivityAt = resumeNow
 		cur.ParkedAt = nil
 		cur.Reason = ""
+		if cur.IsDedicated() && resumeUpdateTTL {
+			if resumeNoAutoPark || resumeTTLSec == 0 {
+				cur.ExpiresAt = nil
+			} else {
+				exp := resumeNow.Add(time.Duration(resumeTTLSec) * time.Second)
+				cur.ExpiresAt = &exp
+			}
+		}
 		cp := *cur
+		cp.ExpiresAt = copyTimePtr(cur.ExpiresAt)
 		_ = m.persistLease(cur)
 		m.mu.Unlock()
 
@@ -2507,6 +2813,31 @@ func (m *Manager) MaxParkedSlots() int {
 	return m.maxParkedSlots
 }
 
+// DedicatedMaxActive returns the daemon-wide maximum number of active dedicated slots.
+func (m *Manager) DedicatedMaxActive() int {
+	return m.dedicatedMaxActive
+}
+
+// DedicatedMaxTotal returns the daemon-wide maximum number of total (active + parked) dedicated slots.
+func (m *Manager) DedicatedMaxTotal() int {
+	return m.dedicatedMaxTotal
+}
+
+// DedicatedDefaultTTLSec returns the default TTL in seconds for dedicated slots (0 disables auto-park).
+func (m *Manager) DedicatedDefaultTTLSec() int64 {
+	return m.dedicatedDefaultTTLSec
+}
+
+// DedicatedMaxTTLSec returns the maximum allowed TTL in seconds for dedicated slots (0 means unlimited).
+func (m *Manager) DedicatedMaxTTLSec() int64 {
+	return m.dedicatedMaxTTLSec
+}
+
+// NotifyWaiters wakes all callers waiting for slot or capacity availability.
+func (m *Manager) NotifyWaiters() {
+	m.notifyWaiters()
+}
+
 func isRepoDirty(r contracts.RepoStatus) bool {
 	return r.Mode == contracts.RepoModeRW &&
 		(r.Dirty || r.Untracked != 0 || r.Ahead != 0 ||
@@ -2535,7 +2866,13 @@ func isProtectedFailureReason(reason string) bool {
 }
 
 func isProtectedParkedRecord(rec *contracts.LeaseRecord) bool {
-	if rec == nil || rec.Ephemeral {
+	if rec == nil {
+		return false
+	}
+	if rec.IsDedicated() || !contracts.ValidSlotClass(rec.EffectiveClass()) {
+		return true
+	}
+	if rec.IsEphemeral() {
 		return false
 	}
 	return isRecordDirty(rec) || isProtectedFailureReason(rec.Reason)
@@ -2581,10 +2918,88 @@ func (m *Manager) RunFastCleanOnce(ctx context.Context) (int, error) {
 	}()
 
 	now := time.Now().UTC()
+	evicted := 0
+	var lastErr string
+
+	// Pass 1: active dedicated slots whose TTL has expired auto-park (never archive/delete, never check CPU/IdleLimitSec).
+	m.mu.Lock()
+	var ttlExpired []*contracts.LeaseRecord
+	for _, rec := range m.slots {
+		if !rec.IsDedicated() || rec.State != contracts.SlotStateActive || m.activeExecs[rec.SlotID] != 0 {
+			continue
+		}
+		if rec.ExpiresAt == nil || now.Before(*rec.ExpiresAt) {
+			continue
+		}
+		cp := *rec
+		cp.ParkedAt = copyTimePtr(rec.ParkedAt)
+		cp.ExpiresAt = copyTimePtr(rec.ExpiresAt)
+		ttlExpired = append(ttlExpired, &cp)
+	}
+	m.mu.Unlock()
+
+	for _, cand := range ttlExpired {
+		if ctx.Err() != nil {
+			break
+		}
+		m.mu.Lock()
+		cur, ok := m.slots[cand.SlotID]
+		if !ok || !cur.IsDedicated() || cur.State != contracts.SlotStateActive || m.activeExecs[cand.SlotID] != 0 {
+			m.mu.Unlock()
+			continue
+		}
+		if cur.ExpiresAt == nil || time.Now().UTC().Before(*cur.ExpiresAt) || !contracts.CanTransition(cur.State, contracts.SlotStateParked) {
+			m.mu.Unlock()
+			continue
+		}
+		m.activeExecs[cand.SlotID]++
+		m.parkingSlots[cand.SlotID] = true
+		snap := *cur
+		m.mu.Unlock()
+
+		stopErr := m.stopSlotContainers(ctx, &snap)
+		m.mu.Lock()
+		delete(m.parkingSlots, cand.SlotID)
+		if m.activeExecs[cand.SlotID] <= 1 {
+			delete(m.activeExecs, cand.SlotID)
+		} else {
+			m.activeExecs[cand.SlotID]--
+		}
+		if stopErr != nil {
+			m.mu.Unlock()
+			lastErr = stopErr.Error()
+			continue
+		}
+		parked := false
+		if cur2, exists := m.slots[cand.SlotID]; exists && cur2.IsDedicated() && contracts.CanTransition(cur2.State, contracts.SlotStateParked) {
+			parkNow := time.Now().UTC()
+			cur2.State = contracts.SlotStateParked
+			cur2.Reason = "ttl_expired"
+			cur2.ParkedAt = &parkNow
+			cur2.LastActivityAt = parkNow
+			delete(m.leaseTokens, cur2.SlotID)
+			if pErr := m.persistLease(cur2); pErr != nil {
+				fmt.Fprintf(os.Stderr, "lease warning: persistLease(%s) on ttl_expired park: %v\n", cur2.SlotID, pErr)
+				lastErr = pErr.Error()
+			}
+			parked = true
+		}
+		m.mu.Unlock()
+		if parked {
+			if m.deps.Scheduler != nil {
+				m.deps.Scheduler.ReleaseDedicated(cand.SlotID)
+			}
+			m.notifyWaiters()
+		}
+	}
+
 	m.mu.Lock()
 	var candidates []*contracts.LeaseRecord
 	for _, rec := range m.slots {
-		// Pass 2 inspects only active idle slots with 0 active execs.
+		// Pass 2 inspects only active non-dedicated idle slots with 0 active execs.
+		if rec.IsDedicated() || !contracts.ValidSlotClass(rec.EffectiveClass()) {
+			continue
+		}
 		if rec.State != contracts.SlotStateActive {
 			continue
 		}
@@ -2604,9 +3019,6 @@ func (m *Manager) RunFastCleanOnce(ctx context.Context) (int, error) {
 		candidates = append(candidates, &cp)
 	}
 	m.mu.Unlock()
-
-	evicted := 0
-	var lastErr string
 
 	// Pass 2: idle active slots.
 	for _, cand := range candidates {
@@ -2752,6 +3164,9 @@ func (m *Manager) RunFastCleanOnce(ctx context.Context) (int, error) {
 	var ageExpired []parkedCandidate
 	var remaining []parkedCandidate
 	for _, rec := range m.slots {
+		if rec.IsDedicated() || !contracts.ValidSlotClass(rec.EffectiveClass()) {
+			continue
+		}
 		if rec.State != contracts.SlotStateParked {
 			continue
 		}
@@ -2808,7 +3223,7 @@ func (m *Manager) RunFastCleanOnce(ctx context.Context) (int, error) {
 		// Re-verify under lock that slot is still parked and has activeExecs == 0.
 		m.mu.Lock()
 		cur, ok := m.slots[target.slotID]
-		if !ok || cur.State != contracts.SlotStateParked || m.activeExecs[target.slotID] != 0 {
+		if !ok || cur.IsDedicated() || !contracts.ValidSlotClass(cur.EffectiveClass()) || cur.State != contracts.SlotStateParked || m.activeExecs[target.slotID] != 0 {
 			m.mu.Unlock()
 			continue
 		}
@@ -2917,6 +3332,9 @@ func (m *Manager) archiveAndTeardown(ctx context.Context, snap *contracts.LeaseR
 	if snap == nil {
 		return nil
 	}
+	if snap.IsDedicated() || !contracts.ValidSlotClass(snap.EffectiveClass()) {
+		return contracts.NewError(contracts.ErrInvalidArgument, fmt.Sprintf("slot %q with class %q cannot be archived or evicted", snap.SlotID, snap.EffectiveClass()))
+	}
 	if !snap.Ephemeral && m.deps.Rescue != nil && len(snap.Repos) > 0 {
 		needsArchive := true
 		if m.deps.GitOps != nil {
@@ -2960,6 +3378,9 @@ func (m *Manager) popEvictableSlotLocked() *contracts.LeaseRecord {
 	now := time.Now().UTC()
 	var fallbackExpired *contracts.LeaseRecord
 	for _, rec := range m.slots {
+		if rec.IsDedicated() || !contracts.ValidSlotClass(rec.EffectiveClass()) {
+			continue
+		}
 		if (rec.State != contracts.SlotStateActive && rec.State != contracts.SlotStateParked) || m.activeExecs[rec.SlotID] != 0 {
 			continue
 		}
@@ -3598,6 +4019,8 @@ func buildAcquireResponse(rec *contracts.LeaseRecord, reused bool) *contracts.Ac
 		Holder:             rec.Holder,
 		State:              rec.State,
 		Ephemeral:          rec.Ephemeral,
+		SlotClass:          rec.EffectiveClass(),
+		ExpiresAt:          copyTimePtr(rec.ExpiresAt),
 		Reused:             reused,
 		DevcontainerSource: rec.DevcontainerSource,
 		DevcontainerSHA256: rec.DevcontainerSHA256,
