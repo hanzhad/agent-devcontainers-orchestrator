@@ -263,6 +263,14 @@ var (
 		Type:        ParamString,
 		Description: "Optional remote branch name (without origin/ prefix) to inspect read-only when slot_id is '@main'",
 	}
+	paramTTLSec = ParamSpec{
+		Name:        "ttl_sec",
+		CLIFlag:     "ttl",
+		CLIAliases:  []string{"ttl-sec"},
+		Type:        ParamInt,
+		Duration:    true,
+		Description: "Optional TTL in seconds for dedicated slots",
+	}
 )
 
 func profileAuthParamSpecs(requireAuth bool) []ParamSpec {
@@ -366,6 +374,8 @@ var catalog = []ActionSpec{
 			{Name: "slot_id", CLIFlag: "slot", CLIAliases: []string{"slot-id"}, Type: ParamString, Description: "Optional specific slot ID to acquire or reuse"},
 			{Name: "base_ref", CLIFlag: "base-ref", Type: ParamString, Description: "Optional remote branch name (without origin/ prefix) to check out as the slot base instead of the default branch"},
 			{Name: "ephemeral", CLIFlag: "ephemeral", Type: ParamBool, Description: "Use 15m idle limit and skip rescue archive on release/reap"},
+			{Name: "slot_class", CLIFlag: "slot-class", Type: ParamString, Enum: []string{"standard", "ephemeral", "dedicated"}, Description: "Slot lifecycle class: 'standard', 'ephemeral', or 'dedicated'"},
+			paramTTLSec,
 			{Name: "wait", CLIFlag: "wait", Type: ParamBool, Description: "Wait on holder quota notification channel until timeout_sec"},
 			{Name: "timeout_sec", CLIFlag: "timeout", CLIAliases: []string{"timeout-sec"}, Type: ParamInt, Duration: true, Description: "Maximum seconds to wait when wait=true"},
 			{Name: "fresh_db", CLIFlag: "fresh-db", Type: ParamBool, Description: "Reset customizations.agentDevcontainer.dataVolumes"},
@@ -391,6 +401,21 @@ var catalog = []ActionSpec{
 			paramRootSessionID,
 			{Name: "takeover", CLIFlag: "takeover", Type: ParamBool, Description: "Take over a slot from another session when no exec is running"},
 			{Name: "allow_hosts", CLIFlag: "allow-host", CLIAliases: []string{"allow-hosts"}, Type: ParamStringSlice, Description: "Extra egress domains allowed for this lease"},
+			paramTTLSec,
+		},
+	},
+	{
+		Name:              "renew",
+		Access:            AccessLifecycle,
+		Description:       "Extend the TTL of an active dedicated slot.",
+		SupportsStdinJSON: true,
+		Params: []ParamSpec{
+			paramSlotID,
+			{Name: "holder", CLIFlag: "holder", Type: ParamString, Description: "Owning holder identifier"},
+			paramSessionID,
+			paramRootSessionID,
+			{Name: "takeover", CLIFlag: "takeover", Type: ParamBool, Description: "Allow renewing another session's idle dedicated slot"},
+			paramTTLSec,
 		},
 	},
 	{

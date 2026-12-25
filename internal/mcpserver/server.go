@@ -19,6 +19,7 @@ var mcpInstructions string
 
 type Options struct {
 	ReadOnly                                               bool
+	AllowDedicated                                         bool
 	HolderPrefix, WorkspaceRoot, ServerName, ServerVersion string
 }
 
@@ -125,7 +126,7 @@ func (s *Server) handle(ctx context.Context, req rpcReq) rpcResp {
 
 func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMessage) map[string]any {
 	res, err := agentapi.ExecuteWithOptions(ctx, s.client, name, rawArgs, agentapi.ExecOptions{
-		ReadOnly: s.opts.ReadOnly, HolderPrefix: s.opts.HolderPrefix, WorkspaceRoot: s.opts.WorkspaceRoot,
+		ReadOnly: s.opts.ReadOnly, AllowDedicated: s.opts.AllowDedicated, HolderPrefix: s.opts.HolderPrefix, WorkspaceRoot: s.opts.WorkspaceRoot,
 	})
 	if err == nil {
 		if b, mErr := json.MarshalIndent(res, "", "  "); mErr == nil {
