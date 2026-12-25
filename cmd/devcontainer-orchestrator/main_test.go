@@ -40,6 +40,7 @@ type fakeLeaseMgr struct {
 	lastAcquire    contracts.AcquireRequest
 	lastRelease    contracts.ReleaseRequest
 	lastExec       contracts.ExecRequest
+	lastRenew      contracts.RenewRequest
 	lastLeaseCheck contracts.LeaseCheckRequest
 }
 
@@ -79,6 +80,11 @@ func (f *fakeLeaseMgr) Resume(_ context.Context, req contracts.ResumeRequest) (*
 	return &contracts.ResumeResponse{
 		AcquireResponse: contracts.AcquireResponse{SlotID: req.Target, Holder: req.Holder, State: contracts.SlotStateActive},
 	}, nil
+}
+
+func (f *fakeLeaseMgr) Renew(_ context.Context, req contracts.RenewRequest) (*contracts.RenewResponse, error) {
+	f.lastRenew = req
+	return &contracts.RenewResponse{SlotID: req.SlotID, State: contracts.SlotStateActive, SlotClass: contracts.SlotClassDedicated}, nil
 }
 
 func (f *fakeLeaseMgr) Exec(_ context.Context, req contracts.ExecRequest) (*contracts.ExecResponse, error) {

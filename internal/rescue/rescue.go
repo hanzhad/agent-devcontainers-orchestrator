@@ -122,6 +122,9 @@ func (m *Manager) ArchiveSlot(ctx context.Context, lease *contracts.LeaseRecord)
 	if lease == nil || strings.TrimSpace(lease.SlotID) == "" {
 		return nil, contracts.NewError(contracts.ErrInvalidArgument, "valid lease with slot_id is required")
 	}
+	if lease.IsDedicated() {
+		return nil, contracts.NewError(contracts.ErrInvalidArgument, "dedicated slots cannot be archived")
+	}
 	if strings.TrimSpace(m.stateDir) == "" {
 		return nil, contracts.NewError(contracts.ErrInvalidArgument, "StateDir is required for rescue archives")
 	}

@@ -11,6 +11,7 @@ const (
 	MethodRelease            = "release"
 	MethodPark               = "park"
 	MethodResume             = "resume"
+	MethodRenew              = "renew"
 	MethodExec               = "exec"
 	MethodFS                 = "fs"
 	MethodLeaseCheck         = "lease_check"
@@ -69,6 +70,8 @@ type AcquireRequest struct {
 	SlotID            string                `json:"slot_id,omitempty"`
 	BaseRef           string                `json:"base_ref,omitempty"`
 	Ephemeral         bool                  `json:"ephemeral,omitempty"`
+	SlotClass         SlotClass             `json:"slot_class,omitempty"`
+	TTLSec            *int64                `json:"ttl_sec,omitempty"`
 	Wait              bool                  `json:"wait,omitempty"`
 	TimeoutSec        int64                 `json:"timeout_sec,omitempty"`
 	FreshDB           bool                  `json:"fresh_db,omitempty"`
@@ -92,6 +95,8 @@ type AcquireResponse struct {
 	Holder             string            `json:"holder"`
 	State              SlotState         `json:"state"`
 	Ephemeral          bool              `json:"ephemeral"`
+	SlotClass          SlotClass         `json:"slot_class,omitempty"`
+	ExpiresAt          *time.Time        `json:"expires_at,omitempty"`
 	Reused             bool              `json:"reused"`
 	DevcontainerSource string            `json:"devcontainer_source"`
 	DevcontainerSHA256 string            `json:"devcontainer_sha256"`
@@ -148,6 +153,7 @@ type ResumeRequest struct {
 	RootSessionID string                `json:"root_session_id,omitempty"`
 	Takeover      bool                  `json:"takeover,omitempty"`
 	AllowHosts    []string              `json:"allow_hosts,omitempty"`
+	TTLSec        *int64                `json:"ttl_sec,omitempty"`
 	Operator      bool                  `json:"operator,omitempty"`
 	Profile       *ProjectProfile       `json:"profile,omitempty"`
 	Credentials   *EphemeralCredentials `json:"credentials,omitempty"`
@@ -157,6 +163,25 @@ type ResumeRequest struct {
 type ResumeResponse struct {
 	AcquireResponse
 	RestoredFrom string `json:"restored_from,omitempty"`
+}
+
+// RenewRequest requests extending the TTL of an active dedicated slot.
+type RenewRequest struct {
+	SlotID        string `json:"slot_id"`
+	Holder        string `json:"holder,omitempty"`
+	SessionID     string `json:"session_id,omitempty"`
+	RootSessionID string `json:"root_session_id,omitempty"`
+	Takeover      bool   `json:"takeover,omitempty"`
+	TTLSec        *int64 `json:"ttl_sec,omitempty"`
+	Operator      bool   `json:"operator,omitempty"`
+}
+
+// RenewResponse reports the updated TTL expiration of an active dedicated slot.
+type RenewResponse struct {
+	SlotID    string     `json:"slot_id"`
+	State     SlotState  `json:"state"`
+	SlotClass SlotClass  `json:"slot_class"`
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
 }
 
 // ExecRequest requests running a command inside an active slot via the Admission Queue.
