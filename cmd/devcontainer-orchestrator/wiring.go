@@ -113,6 +113,35 @@ func loadDaemonRuntimeConfig() (*daemonRuntimeConfig, error) {
 		return nil, err
 	}
 	cfg.MaxParkedSlots = &maxParkedSlots
+
+	dedMaxActive, err := envNonNegativeIntOrDefault("DEDICATED_MAX_ACTIVE", 2)
+	if err != nil {
+		return nil, err
+	}
+	cfg.DedicatedMaxActive = &dedMaxActive
+	dedMaxTotal, err := envNonNegativeIntOrDefault("DEDICATED_MAX_TOTAL", 4)
+	if err != nil {
+		return nil, err
+	}
+	cfg.DedicatedMaxTotal = &dedMaxTotal
+	dedMaxRAM, err := envNonNegativeInt64OrDefault("DEDICATED_MAX_RAM_BYTES", 0)
+	if err != nil {
+		return nil, err
+	}
+	cfg.DedicatedMaxRAMBytes = &dedMaxRAM
+	dedDefaultTTL, err := envNonNegativeInt64OrDefault("DEDICATED_DEFAULT_TTL_SEC", 86400)
+	if err != nil {
+		return nil, err
+	}
+	cfg.DedicatedDefaultTTLSec = &dedDefaultTTL
+	dedMaxTTL, err := envNonNegativeInt64OrDefault("DEDICATED_MAX_TTL_SEC", 259200)
+	if err != nil {
+		return nil, err
+	}
+	cfg.DedicatedMaxTTLSec = &dedMaxTTL
+	if _, _, err := contracts.ValidateDedicatedTTL(nil, dedDefaultTTL, dedMaxTTL); err != nil {
+		return nil, err
+	}
 	return &cfg, nil
 }
 
@@ -127,10 +156,15 @@ func buildDaemonHandlers(cfg daemonRuntimeConfig) (*DaemonHandlers, error) {
 	}
 	cgroupRoot, defaultCgroupParent := resolvePoolCgroupConfig(cfg.CgroupParent, dockerCgroupDriver)
 
+	var dedMaxRAM int64
+	if cfg.DedicatedMaxRAMBytes != nil {
+		dedMaxRAM = *cfg.DedicatedMaxRAMBytes
+	}
 	ramSched := scheduler.New(scheduler.Config{
-		PoolLimitBytes: cfg.PoolRAMLimitBytes,
-		PoolCPULimit:   cfg.PoolCPULimit,
-		CgroupRoot:     cgroupRoot,
+		PoolLimitBytes:       cfg.PoolRAMLimitBytes,
+		DedicatedMaxRAMBytes: dedMaxRAM,
+		PoolCPULimit:         cfg.PoolCPULimit,
+		CgroupRoot:           cgroupRoot,
 	})
 	if err := ramSched.EnsurePoolCgroup(context.Background()); err != nil {
 		_, _ = os.Stderr.WriteString("daemon warning: EnsurePoolCgroup: " + err.Error() + "\n")
@@ -214,6 +248,9 @@ func buildDaemonHandlers(cfg daemonRuntimeConfig) (*DaemonHandlers, error) {
 		GitOps:                gitMgr,
 		Rescue:                rescueMgr,
 	})
+	if notifier, ok := any(leaseMgr).(interface{ NotifyWaiters() }); ok {
+		ramSched.SetOnCapacityChange(notifier.NotifyWaiters)
+	}
 	cacheMgr.SetProtectedSlotsProvider(func(_ context.Context) (map[string]struct{}, error) {
 		return leaseMgr.ProtectedSlotIDs(), nil
 	})
@@ -236,8 +273,14 @@ func buildDaemonHandlers(cfg daemonRuntimeConfig) (*DaemonHandlers, error) {
 		Rescue:                rescueMgr,
 		Auth:                  authMgr,
 		ContainerRAM:          dcContainerRAMReader{dc: dcRunner, cgroupRoot: ramSched.CgroupRoot()},
-		IdleLimitSec:          cfg.IdleLimitSec,
-		EphemeralIdleLimitSec: cfg.EphemeralIdleLimitSec,
+		IdleLimitSec:            cfg.IdleLimitSec,
+		EphemeralIdleLimitSec:   cfg.EphemeralIdleLimitSec,
+		StandardParkedMaxAgeSec: derefInt64(cfg.StandardParkedMaxAgeSec),
+		MaxParkedSlots:          derefInt(cfg.MaxParkedSlots),
+		DedicatedMaxActive:      derefInt(cfg.DedicatedMaxActive),
+		DedicatedMaxTotal:       derefInt(cfg.DedicatedMaxTotal),
+		DedicatedDefaultTTLSec:  derefInt64(cfg.DedicatedDefaultTTLSec),
+		DedicatedMaxTTLSec:      derefInt64(cfg.DedicatedMaxTTLSec),
 	})
 
 	return &DaemonHandlers{
@@ -284,6 +327,20 @@ func resolvePoolCgroupConfig(configuredParent, dockerCgroupDriver string) (cgrou
 		return "/sys/fs/cgroup/agent-devcontainer.slice", "agent-devcontainer.slice"
 	}
 	return scheduler.DefaultCgroupRoot, "/agent-devcontainer"
+}
+
+func derefInt(p *int) int {
+	if p == nil {
+		return 0
+	}
+	return *p
+}
+
+func derefInt64(p *int64) int64 {
+	if p == nil {
+		return 0
+	}
+	return *p
 }
 
 func envOrDefault(key, def string) string {

@@ -10,9 +10,12 @@ type PoolStatusV1 struct {
 	Version               string               `json:"version"`
 	Paused                bool                 `json:"paused"`
 	Quiescing             bool                 `json:"quiescing,omitempty"`
-	IdleLimitSec          int64                `json:"idle_limit_sec"`
-	EphemeralIdleLimitSec int64                `json:"ephemeral_idle_limit_sec"`
-	PoolCPULimit          float64              `json:"pool_cpu_limit"`
+	IdleLimitSec            int64                 `json:"idle_limit_sec"`
+	EphemeralIdleLimitSec   int64                 `json:"ephemeral_idle_limit_sec"`
+	StandardParkedMaxAgeSec int64                 `json:"standard_parked_max_age_sec,omitempty"`
+	MaxParkedSlots          int                   `json:"max_parked_slots,omitempty"`
+	Dedicated               *DedicatedTelemetryV1 `json:"dedicated,omitempty"`
+	PoolCPULimit            float64               `json:"pool_cpu_limit"`
 	RAM                   RAMTelemetryV1       `json:"ram"`
 	ExecQueueDepth        int                  `json:"exec_queue_depth"`
 	Caches                CacheTelemetryV1     `json:"caches"`
@@ -24,10 +27,24 @@ type PoolStatusV1 struct {
 
 // RAMTelemetryV1 reports pool memory budget, live cgroups usage, and MemoryHigh threshold.
 type RAMTelemetryV1 struct {
-	PoolLimitBytes    int64 `json:"pool_limit_bytes"`
-	PoolUsedBytes     int64 `json:"pool_used_bytes"`
-	MemoryHighBytes   int64 `json:"memory_high_bytes"`
-	AdmittedPeakBytes int64 `json:"admitted_peak_bytes"`
+	PoolLimitBytes         int64 `json:"pool_limit_bytes"`
+	PoolUsedBytes          int64 `json:"pool_used_bytes"`
+	MemoryHighBytes        int64 `json:"memory_high_bytes"`
+	AdmittedPeakBytes      int64 `json:"admitted_peak_bytes"`
+	DedicatedReservedBytes int64 `json:"dedicated_reserved_bytes,omitempty"`
+	DedicatedMaxRAMBytes   int64 `json:"dedicated_max_ram_bytes,omitempty"`
+}
+
+// DedicatedTelemetryV1 reports dedicated slot counts, limits, RAM budget, and TTL policy.
+type DedicatedTelemetryV1 struct {
+	ActiveCount      int   `json:"active_count"`
+	TotalCount       int   `json:"total_count"`
+	MaxActive        int   `json:"max_active"`
+	MaxTotal         int   `json:"max_total"`
+	ReservedRAMBytes int64 `json:"reserved_ram_bytes"`
+	MaxRAMBytes      int64 `json:"max_ram_bytes"`
+	DefaultTTLSec    int64 `json:"default_ttl_sec"`
+	MaxTTLSec        int64 `json:"max_ttl_sec"`
 }
 
 // CacheTelemetryV1 reports shared cache volume and BuildKit usage vs configured limits.
@@ -68,8 +85,11 @@ type SlotTelemetryV1 struct {
 	Holder          string            `json:"holder,omitempty"`
 	SessionSHA256   string            `json:"session_sha256,omitempty"`
 	Ephemeral       bool              `json:"ephemeral"`
+	SlotClass       SlotClass         `json:"slot_class,omitempty"`
 	CreatedAt       time.Time         `json:"created_at"`
 	LastActivityAt  time.Time         `json:"last_activity_at"`
+	ParkedAt        *time.Time        `json:"parked_at,omitempty"`
+	ExpiresAt       *time.Time        `json:"expires_at,omitempty"`
 	LeaseAgeSec     int64             `json:"lease_age_sec"`
 	Branch          string            `json:"branch,omitempty"`
 	Branches        map[string]string `json:"branches,omitempty"`

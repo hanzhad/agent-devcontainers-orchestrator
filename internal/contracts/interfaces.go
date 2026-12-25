@@ -40,6 +40,11 @@ type RAMScheduler interface {
 	ValidateSlotCPU(cpus float64) error
 	PoolCPULimit() float64
 	AdmitExec(ctx context.Context, slotID string, peakBytes int64) (release func(), err error)
+	ReserveDedicated(slotID string, peakBytes int64) error
+	ReleaseDedicated(slotID string)
+	ReconcileDedicated(active map[string]int64)
+	DedicatedReservedBytes() int64
+	DedicatedMaxRAMBytes() int64
 	Snapshot(ctx context.Context) (RAMTelemetryV1, int, error)
 }
 

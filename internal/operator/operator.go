@@ -95,9 +95,15 @@ type Dependencies struct {
 	Auth                  AuthReader
 	Logs                  LogsReader
 	ContainerRAM          ContainerRAMReader
-	IdleLimitSec          int64
-	EphemeralIdleLimitSec int64
-	Now                   func() time.Time
+	IdleLimitSec            int64
+	EphemeralIdleLimitSec   int64
+	StandardParkedMaxAgeSec int64
+	MaxParkedSlots          int
+	DedicatedMaxActive      int
+	DedicatedMaxTotal       int
+	DedicatedDefaultTTLSec  int64
+	DedicatedMaxTTLSec      int64
+	Now                     func() time.Time
 }
 
 // Service implements contracts.OperatorService returning versioned v1 JSON telemetry and controls.
@@ -171,7 +177,22 @@ func (s *Service) PoolStatusFiltered(ctx context.Context, req contracts.StatusRe
 	if slotFilter != "" {
 		slots := []contracts.SlotTelemetryV1{}
 		projects := []contracts.ProjectTelemetryV1{}
+		dedicatedTel := s.buildDedicatedTelemetry(0, 0, ramTel)
 		if s.deps.Lease != nil {
+			allLeases, lErr := s.deps.Lease.ListLeases(ctx)
+			if lErr != nil {
+				return nil, lErr
+			}
+			for _, l := range allLeases {
+				if l.IsDedicated() {
+					if contracts.IsDedicatedActiveState(l.State) {
+						dedicatedTel.ActiveCount++
+					}
+					if contracts.IsDedicatedTotalState(l.State) {
+						dedicatedTel.TotalCount++
+					}
+				}
+			}
 			lease, err := s.deps.Lease.GetLease(ctx, slotFilter)
 			if err != nil {
 				if !contracts.IsCode(err, contracts.ErrSlotNotFound) {
@@ -203,18 +224,21 @@ func (s *Service) PoolStatusFiltered(ctx context.Context, req contracts.StatusRe
 		}
 
 		return &contracts.PoolStatusV1{
-			Version:               contracts.OperatorAPIVersion,
-			Paused:                paused,
-			IdleLimitSec:          s.deps.IdleLimitSec,
-			EphemeralIdleLimitSec: s.deps.EphemeralIdleLimitSec,
-			PoolCPULimit:          poolCPULimit,
-			RAM:                   ramTel,
-			ExecQueueDepth:        execQueueDepth,
-			Caches:                cacheTel,
-			Cleaners:              cleaners,
-			HolderQuotas:          quotas,
-			Slots:                 slots,
-			Projects:              projects,
+			Version:                 contracts.OperatorAPIVersion,
+			Paused:                  paused,
+			IdleLimitSec:            s.deps.IdleLimitSec,
+			EphemeralIdleLimitSec:   s.deps.EphemeralIdleLimitSec,
+			StandardParkedMaxAgeSec: s.deps.StandardParkedMaxAgeSec,
+			MaxParkedSlots:          s.deps.MaxParkedSlots,
+			Dedicated:               dedicatedTel,
+			PoolCPULimit:            poolCPULimit,
+			RAM:                     ramTel,
+			ExecQueueDepth:          execQueueDepth,
+			Caches:                  cacheTel,
+			Cleaners:                cleaners,
+			HolderQuotas:            quotas,
+			Slots:                   slots,
+			Projects:                projects,
 		}, nil
 	}
 
@@ -230,8 +254,18 @@ func (s *Service) PoolStatusFiltered(ctx context.Context, req contracts.StatusRe
 	projMap := s.loadRegisteredProjects()
 	projLeaseProfiles := make(map[string]contracts.LeaseRecord)
 	slots := make([]contracts.SlotTelemetryV1, 0, len(leases))
+	dedicatedActive := 0
+	dedicatedTotal := 0
 
 	for _, l := range leases {
+		if l.IsDedicated() {
+			if contracts.IsDedicatedActiveState(l.State) {
+				dedicatedActive++
+			}
+			if contracts.IsDedicatedTotalState(l.State) {
+				dedicatedTotal++
+			}
+		}
 		if l.ProjectKey != "" {
 			p := projMap[l.ProjectKey]
 			if p.ProjectKey == "" {
@@ -301,19 +335,35 @@ func (s *Service) PoolStatusFiltered(ctx context.Context, req contracts.StatusRe
 	})
 
 	return &contracts.PoolStatusV1{
-		Version:               contracts.OperatorAPIVersion,
-		Paused:                paused,
-		IdleLimitSec:          s.deps.IdleLimitSec,
-		EphemeralIdleLimitSec: s.deps.EphemeralIdleLimitSec,
-		PoolCPULimit:          poolCPULimit,
-		RAM:                   ramTel,
-		ExecQueueDepth:        execQueueDepth,
-		Caches:                cacheTel,
-		Cleaners:              cleaners,
-		HolderQuotas:          quotas,
-		Slots:                 slots,
-		Projects:              projects,
+		Version:                 contracts.OperatorAPIVersion,
+		Paused:                  paused,
+		IdleLimitSec:            s.deps.IdleLimitSec,
+		EphemeralIdleLimitSec:   s.deps.EphemeralIdleLimitSec,
+		StandardParkedMaxAgeSec: s.deps.StandardParkedMaxAgeSec,
+		MaxParkedSlots:          s.deps.MaxParkedSlots,
+		Dedicated:               s.buildDedicatedTelemetry(dedicatedActive, dedicatedTotal, ramTel),
+		PoolCPULimit:            poolCPULimit,
+		RAM:                     ramTel,
+		ExecQueueDepth:          execQueueDepth,
+		Caches:                  cacheTel,
+		Cleaners:                cleaners,
+		HolderQuotas:            quotas,
+		Slots:                   slots,
+		Projects:                projects,
 	}, nil
+}
+
+func (s *Service) buildDedicatedTelemetry(activeCount, totalCount int, ramTel contracts.RAMTelemetryV1) *contracts.DedicatedTelemetryV1 {
+	return &contracts.DedicatedTelemetryV1{
+		ActiveCount:      activeCount,
+		TotalCount:       totalCount,
+		MaxActive:        s.deps.DedicatedMaxActive,
+		MaxTotal:         s.deps.DedicatedMaxTotal,
+		ReservedRAMBytes: ramTel.DedicatedReservedBytes,
+		MaxRAMBytes:      ramTel.DedicatedMaxRAMBytes,
+		DefaultTTLSec:    s.deps.DedicatedDefaultTTLSec,
+		MaxTTLSec:        s.deps.DedicatedMaxTTLSec,
+	}
 }
 
 func (s *Service) buildSlotTelemetry(ctx context.Context, l contracts.LeaseRecord, now time.Time) contracts.SlotTelemetryV1 {
@@ -354,8 +404,11 @@ func (s *Service) buildSlotTelemetry(ctx context.Context, l contracts.LeaseRecor
 		Holder:               l.Holder,
 		SessionSHA256:        l.SessionSHA256,
 		Ephemeral:            l.Ephemeral,
+		SlotClass:            l.EffectiveClass(),
 		CreatedAt:            l.CreatedAt,
 		LastActivityAt:       l.LastActivityAt,
+		ParkedAt:             copyTimePtr(l.ParkedAt),
+		ExpiresAt:            copyTimePtr(l.ExpiresAt),
 		LeaseAgeSec:          ageSec,
 		Branch:               primaryBranch,
 		Branches:             branches,
@@ -570,6 +623,14 @@ func matchesProjectFilter(l contracts.LeaseRecord, filter string) bool {
 		return true
 	}
 	return l.ProjectKey == f || l.ProjectLabel == f || l.RepoRoot == f
+}
+
+func copyTimePtr(t *time.Time) *time.Time {
+	if t == nil {
+		return nil
+	}
+	cp := *t
+	return &cp
 }
 
 func copyStringMap(in map[string]string) map[string]string {

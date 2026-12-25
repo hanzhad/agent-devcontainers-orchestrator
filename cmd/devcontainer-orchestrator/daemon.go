@@ -356,6 +356,11 @@ type daemonRuntimeConfig struct {
 	EphemeralIdleLimitSec   int64
 	StandardParkedMaxAgeSec *int64
 	MaxParkedSlots          *int
+	DedicatedMaxActive      *int
+	DedicatedMaxTotal       *int
+	DedicatedMaxRAMBytes    *int64
+	DedicatedDefaultTTLSec  *int64
+	DedicatedMaxTTLSec      *int64
 	GitHubAPIBaseURL        string
 }
 
