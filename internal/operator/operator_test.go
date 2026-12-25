@@ -82,6 +82,11 @@ func (mockRAM) ValidateSlotPeak(int64) error                             { retur
 func (mockRAM) ValidateSlotCPU(float64) error                            { return nil }
 func (mockRAM) PoolCPULimit() float64                                    { return 10 }
 func (mockRAM) AdmitExec(context.Context, string, int64) (func(), error) { return func() {}, nil }
+func (mockRAM) ReserveDedicated(string, int64) error { return nil }
+func (mockRAM) ReleaseDedicated(string)              {}
+func (mockRAM) ReconcileDedicated(map[string]int64)  {}
+func (mockRAM) DedicatedReservedBytes() int64        { return 0 }
+func (mockRAM) DedicatedMaxRAMBytes() int64          { return 0 }
 func (mockRAM) Snapshot(context.Context) (contracts.RAMTelemetryV1, int, error) {
 	return contracts.RAMTelemetryV1{
 		PoolLimitBytes:    16 << 30,
