@@ -125,36 +125,33 @@ func (m *Manager) ArchiveSlot(ctx context.Context, lease *contracts.LeaseRecord)
 	if lease.IsDedicated() {
 		return nil, contracts.NewError(contracts.ErrInvalidArgument, "dedicated slots cannot be archived")
 	}
+	if len(lease.Repos) == 0 {
+		return nil, contracts.NewError(contracts.ErrInvalidArgument, "lease must contain at least one repo to archive")
+	}
 	if strings.TrimSpace(m.stateDir) == "" {
 		return nil, contracts.NewError(contracts.ErrInvalidArgument, "StateDir is required for rescue archives")
 	}
 
+	rescueRoot := filepath.Join(m.stateDir, "rescue")
+	if err := os.MkdirAll(rescueRoot, 0o700); err != nil {
+		return nil, contracts.WrapError(contracts.ErrInternal, "create rescue root directory", err)
+	}
+
 	archiveID := fmt.Sprintf("%s-%s-%s", time.Now().UTC().Format("20060102T150405"), sanitizeSegment(lease.SlotID), randHex4())
-	archiveDir := filepath.Join(m.stateDir, "rescue", archiveID)
-	if err := os.MkdirAll(archiveDir, 0o700); err != nil {
-		return nil, contracts.WrapError(contracts.ErrInternal, "create rescue archive directory", err)
+	stagingDir := filepath.Join(rescueRoot, ".staging-"+archiveID)
+	archiveDir := filepath.Join(rescueRoot, archiveID)
+	if err := os.MkdirAll(stagingDir, 0o700); err != nil {
+		return nil, contracts.WrapError(contracts.ErrInternal, "create rescue staging directory", err)
 	}
 
 	cleanupOnErr := true
 	defer func() {
 		if cleanupOnErr {
-			_ = os.RemoveAll(archiveDir)
+			_ = os.RemoveAll(stagingDir)
 		}
 	}()
 
 	repos := lease.Repos
-	if len(repos) == 0 {
-		mainName := strings.TrimSpace(lease.MainRepoName)
-		if mainName == "" {
-			mainName = "workspace"
-		}
-		repos = []contracts.RepoStatus{{
-			Name: mainName,
-			Path: "/workspaces/" + mainName,
-			Mode: contracts.RepoModeRW,
-		}}
-	}
-
 	var allFiles []string
 	var primaryBranch string
 	bundleHasher := sha256.New()
@@ -166,9 +163,9 @@ func (m *Manager) ArchiveSlot(ctx context.Context, lease *contracts.LeaseRecord)
 		if primaryBranch == "" && repo.Branch != "" {
 			primaryBranch = repo.Branch
 		}
-		repoOutDir := archiveDir
+		repoOutDir := stagingDir
 		if i > 0 && repo.Name != lease.MainRepoName {
-			repoOutDir = filepath.Join(archiveDir, "repos", sanitizeSegment(repo.Name))
+			repoOutDir = filepath.Join(stagingDir, "repos", sanitizeSegment(repo.Name))
 			if err := os.MkdirAll(repoOutDir, 0o700); err != nil {
 				return nil, contracts.WrapError(contracts.ErrInternal, "create sub-repo rescue directory", err)
 			}
@@ -182,21 +179,26 @@ func (m *Manager) ArchiveSlot(ctx context.Context, lease *contracts.LeaseRecord)
 			primaryBranch = branch
 		}
 
-		if err := os.WriteFile(filepath.Join(repoOutDir, "commits.bundle"), bundleBytes, 0o600); err != nil {
+		if err := writeFileSync(filepath.Join(repoOutDir, "commits.bundle"), bundleBytes, 0o600); err != nil {
 			return nil, contracts.WrapError(contracts.ErrInternal, "write commits.bundle", err)
 		}
-		if err := os.WriteFile(filepath.Join(repoOutDir, "changes.patch"), patchBytes, 0o600); err != nil {
+		if err := writeFileSync(filepath.Join(repoOutDir, "changes.patch"), patchBytes, 0o600); err != nil {
 			return nil, contracts.WrapError(contracts.ErrInternal, "write changes.patch", err)
 		}
-		if err := os.WriteFile(filepath.Join(repoOutDir, "new-files.tar"), tarBytes, 0o600); err != nil {
+		if err := writeFileSync(filepath.Join(repoOutDir, "new-files.tar"), tarBytes, 0o600); err != nil {
 			return nil, contracts.WrapError(contracts.ErrInternal, "write new-files.tar", err)
+		}
+		if repoOutDir != stagingDir {
+			if err := fsyncDir(repoOutDir); err != nil {
+				return nil, contracts.WrapError(contracts.ErrInternal, "fsync sub-repo rescue directory", err)
+			}
 		}
 
 		bundleHasher.Write(bundleBytes)
 		bundleHasher.Write(patchBytes)
 		bundleHasher.Write(tarBytes)
 		for _, f := range files {
-			if repoOutDir == archiveDir {
+			if repoOutDir == stagingDir {
 				allFiles = append(allFiles, f)
 			} else {
 				allFiles = append(allFiles, path.Join(repo.Name, f))
@@ -226,8 +228,18 @@ func (m *Manager) ArchiveSlot(ctx context.Context, lease *contracts.LeaseRecord)
 		ArchiveDir:   archiveDir,
 	}
 
-	if err := writeMetaAtomic(filepath.Join(archiveDir, "meta.json"), &meta); err != nil {
+	// Write meta.json last inside the staging directory with final ArchiveDir.
+	if err := writeMetaAtomic(filepath.Join(stagingDir, "meta.json"), &meta); err != nil {
 		return nil, err
+	}
+	if err := fsyncDir(stagingDir); err != nil {
+		return nil, contracts.WrapError(contracts.ErrInternal, "fsync rescue staging directory", err)
+	}
+	if err := os.Rename(stagingDir, archiveDir); err != nil {
+		return nil, contracts.WrapError(contracts.ErrInternal, "rename rescue staging directory", err)
+	}
+	if err := fsyncDir(rescueRoot); err != nil {
+		return nil, contracts.WrapError(contracts.ErrInternal, "fsync rescue root directory", err)
 	}
 
 	cleanupOnErr = false
@@ -502,7 +514,7 @@ func (m *Manager) List(_ context.Context, projectKey string) ([]contracts.Rescue
 	filter := strings.TrimSpace(projectKey)
 	out := make([]contracts.RescueMetadata, 0, len(entries))
 	for _, ent := range entries {
-		if !ent.IsDir() {
+		if !ent.IsDir() || strings.HasPrefix(ent.Name(), ".staging-") {
 			continue
 		}
 		meta, err := readMeta(filepath.Join(rescueRoot, ent.Name(), "meta.json"))
@@ -585,11 +597,46 @@ func (m *Manager) Annotate(_ context.Context, req contracts.RescueAnnotateReques
 	return meta, nil
 }
 
+// CleanupStagingDirs removes orphaned .staging-* directories under STATE_DIR/rescue/.
+// Intended to be called once at daemon startup before IPC/cleaners start.
+func (m *Manager) CleanupStagingDirs() error {
+	if strings.TrimSpace(m.stateDir) == "" {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	rescueRoot := filepath.Join(m.stateDir, "rescue")
+	entries, err := os.ReadDir(rescueRoot)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return contracts.WrapError(contracts.ErrInternal, "read rescue directory for staging cleanup", err)
+	}
+	var errs []error
+	for _, ent := range entries {
+		if !ent.IsDir() || !strings.HasPrefix(ent.Name(), ".staging-") {
+			continue
+		}
+		if err := os.RemoveAll(filepath.Join(rescueRoot, ent.Name())); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if len(errs) > 0 {
+		return contracts.WrapError(contracts.ErrInternal, "remove orphaned staging directories", errors.Join(errs...))
+	}
+	return nil
+}
+
 // Purge deletes a rescue archive after review or delivery verification.
 func (m *Manager) Purge(_ context.Context, req contracts.RescuePurgeRequest) error {
 	if err := validateArchiveID(req.ArchiveID); err != nil {
 		return err
 	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
 	archiveDir := filepath.Join(m.stateDir, "rescue", req.ArchiveID)
 	if _, err := os.Stat(archiveDir); err != nil {
 		if os.IsNotExist(err) {
@@ -641,17 +688,25 @@ func (m *Manager) RunSlowClean(ctx context.Context) (int, error) {
 		}
 
 		now := time.Now().UTC()
+		m.mu.Lock()
+		archiveDir := filepath.Join(m.stateDir, "rescue", meta.ArchiveID)
+		if _, statErr := os.Stat(archiveDir); os.IsNotExist(statErr) {
+			m.mu.Unlock()
+			continue
+		}
 		if delivered {
-			archiveDir := filepath.Join(m.stateDir, "rescue", meta.ArchiveID)
 			if err := os.RemoveAll(archiveDir); err == nil {
 				cleaned++
 			}
 		} else {
-			meta.VerifiedDelivered = false
-			meta.LastVerifiedAt = &now
-			metaPath := filepath.Join(m.stateDir, "rescue", meta.ArchiveID, "meta.json")
-			_ = writeMetaAtomic(metaPath, &meta)
+			metaPath := filepath.Join(archiveDir, "meta.json")
+			if diskMeta, readErr := readMeta(metaPath); readErr == nil {
+				diskMeta.VerifiedDelivered = false
+				diskMeta.LastVerifiedAt = &now
+				_ = writeMetaAtomic(metaPath, diskMeta)
+			}
 		}
+		m.mu.Unlock()
 	}
 	return cleaned, nil
 }
@@ -903,34 +958,94 @@ func parseGitHubOwnerRepo(remoteURL string) (owner, repo string, ok bool) {
 }
 
 func (m *Manager) captureRepoFromSlot(ctx context.Context, slotID, repoPath string) (bundleBytes, patchBytes, tarBytes []byte, files []string, branch string, err error) {
-	metaScript := fmt.Sprintf(`p=%s
-git -c safe.directory=* -C "$p" rev-parse --abbrev-ref HEAD 2>/dev/null || echo ""`, shellQuote(repoPath))
-	brOut, _, _ := m.execInSlot(ctx, slotID, nil, nil, metaScript)
-	branch = strings.TrimSpace(brOut)
+	probeScript := fmt.Sprintf(`set -eu
+p=%s
+if ! git -c safe.directory=* -C "$p" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  echo "not a git worktree: $p" >&2
+  exit 1
+fi
+if git -c safe.directory=* -C "$p" rev-parse --verify HEAD >/dev/null 2>&1; then
+  echo "HAS_HEAD=1"
+  git -c safe.directory=* -C "$p" rev-parse --abbrev-ref HEAD 2>/dev/null || true
+else
+  echo "HAS_HEAD=0"
+  git -c safe.directory=* -C "$p" symbolic-ref --short HEAD 2>/dev/null || true
+fi`, shellQuote(repoPath))
+	probeOut, probeStderr, pErr := m.execInSlot(ctx, slotID, nil, nil, probeScript)
+	if pErr != nil {
+		return nil, nil, nil, nil, "", contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("probe git worktree %s (%s)", repoPath, strings.TrimSpace(probeStderr)), pErr)
+	}
 
-	bundleOut, _, bErr := m.execInSlot(ctx, slotID, nil, nil,
-		fmt.Sprintf("p=%s; if git -c 'safe.directory=*' -C \"$p\" rev-parse --verify HEAD >/dev/null 2>&1; then git -c 'safe.directory=*' -C \"$p\" bundle create - --all 2>/dev/null; fi", shellQuote(repoPath)))
-	if bErr == nil {
+	var hasHEAD bool
+	sawSentinel := false
+	for _, rawLine := range strings.Split(strings.ReplaceAll(probeOut, "\r\n", "\n"), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		if !sawSentinel {
+			switch line {
+			case "HAS_HEAD=1":
+				hasHEAD = true
+				sawSentinel = true
+			case "HAS_HEAD=0":
+				hasHEAD = false
+				sawSentinel = true
+			default:
+				return nil, nil, nil, nil, "", contracts.NewError(contracts.ErrInternal, fmt.Sprintf("missing HAS_HEAD sentinel probing %s: %q", repoPath, line))
+			}
+			continue
+		}
+		if branch == "" {
+			branch = line
+		}
+	}
+	if !sawSentinel {
+		return nil, nil, nil, nil, "", contracts.NewError(contracts.ErrInternal, fmt.Sprintf("missing HAS_HEAD sentinel probing %s", repoPath))
+	}
+
+	if hasHEAD {
+		bundleOut, bundleStderr, bErr := m.execInSlot(ctx, slotID, nil, nil,
+			fmt.Sprintf("set -e; p=%s; git -c safe.directory=* -C \"$p\" bundle create - --all", shellQuote(repoPath)))
+		if bErr != nil {
+			return nil, nil, nil, nil, "", contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("create git bundle for %s (%s)", repoPath, strings.TrimSpace(bundleStderr)), bErr)
+		}
+		if len(bundleOut) == 0 {
+			return nil, nil, nil, nil, "", contracts.NewError(contracts.ErrInternal, fmt.Sprintf("empty git bundle for %s with HEAD present", repoPath))
+		}
 		bundleBytes = []byte(bundleOut)
 	}
 
-	patchOut, _, pErr := m.execInSlot(ctx, slotID, nil, nil,
-		fmt.Sprintf("p=%s; git -c 'safe.directory=*' -C \"$p\" diff HEAD 2>/dev/null || true", shellQuote(repoPath)))
-	if pErr == nil {
-		patchBytes = []byte(patchOut)
+	var patchScript string
+	if hasHEAD {
+		patchScript = fmt.Sprintf("set -e; p=%s; git -c safe.directory=* -C \"$p\" diff --binary HEAD", shellQuote(repoPath))
+	} else {
+		patchScript = fmt.Sprintf("set -e; p=%s; et=$(git -c safe.directory=* -C \"$p\" hash-object -t tree /dev/null); git -c safe.directory=* -C \"$p\" diff --binary \"$et\"", shellQuote(repoPath))
 	}
+	patchOut, patchStderr, dErr := m.execInSlot(ctx, slotID, nil, nil, patchScript)
+	if dErr != nil {
+		return nil, nil, nil, nil, "", contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("capture git diff for %s (%s)", repoPath, strings.TrimSpace(patchStderr)), dErr)
+	}
+	patchBytes = []byte(patchOut)
 
-	lsOut, _, lsErr := m.execInSlot(ctx, slotID, nil, nil,
-		fmt.Sprintf("p=%s; git -c 'safe.directory=*' -C \"$p\" ls-files --others --exclude-standard 2>/dev/null || true", shellQuote(repoPath)))
-	if lsErr == nil && strings.TrimSpace(lsOut) != "" {
-		for _, line := range strings.Split(strings.TrimSpace(lsOut), "\n") {
-			if trimmed := strings.TrimSpace(line); trimmed != "" {
-				files = append(files, trimmed)
+	lsOut, lsStderr, lsErr := m.execInSlot(ctx, slotID, nil, nil,
+		fmt.Sprintf("set -e; p=%s; git -c safe.directory=* -C \"$p\" ls-files --others --exclude-standard -z", shellQuote(repoPath)))
+	if lsErr != nil {
+		return nil, nil, nil, nil, "", contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("list untracked files for %s (%s)", repoPath, strings.TrimSpace(lsStderr)), lsErr)
+	}
+	rawLS := []byte(lsOut)
+	if len(rawLS) > 0 {
+		for _, entry := range bytes.Split(rawLS, []byte{0}) {
+			if len(entry) > 0 {
+				files = append(files, string(entry))
 			}
 		}
-		tarOut, _, tErr := m.execInSlot(ctx, slotID, nil, nil,
-			fmt.Sprintf("p=%s; git -c 'safe.directory=*' -C \"$p\" ls-files --others --exclude-standard -z | tar -C \"$p\" --null -T - -cf -", shellQuote(repoPath)))
-		if tErr == nil {
+		if len(files) > 0 {
+			tarOut, tarStderr, tErr := m.execInSlot(ctx, slotID, nil, rawLS,
+				fmt.Sprintf("set -e; p=%s; tar -C \"$p\" --null -T - -cf -", shellQuote(repoPath)))
+			if tErr != nil {
+				return nil, nil, nil, nil, "", contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("archive untracked files for %s (%s)", repoPath, strings.TrimSpace(tarStderr)), tErr)
+			}
 			tarBytes = []byte(tarOut)
 		}
 	}
@@ -989,6 +1104,35 @@ func readMeta(metaPath string) (*contracts.RescueMetadata, error) {
 	return &meta, nil
 }
 
+func writeFileSync(filePath string, data []byte, perm os.FileMode) error {
+	f, err := os.OpenFile(filePath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+func fsyncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	syncErr := d.Sync()
+	closeErr := d.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
+}
+
 func writeMetaAtomic(metaPath string, meta *contracts.RescueMetadata) error {
 	payload, err := json.MarshalIndent(meta, "", "  ")
 	if err != nil {
@@ -1014,11 +1158,18 @@ func writeMetaAtomic(metaPath string, meta *contracts.RescueMetadata) error {
 		_ = tmp.Close()
 		return contracts.WrapError(contracts.ErrInternal, "write rescue metadata", err)
 	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return contracts.WrapError(contracts.ErrInternal, "sync rescue metadata", err)
+	}
 	if err := tmp.Close(); err != nil {
 		return contracts.WrapError(contracts.ErrInternal, "close rescue metadata", err)
 	}
 	if err := os.Rename(tmpPath, metaPath); err != nil {
 		return contracts.WrapError(contracts.ErrInternal, "rename rescue metadata", err)
+	}
+	if err := fsyncDir(filepath.Dir(metaPath)); err != nil {
+		return contracts.WrapError(contracts.ErrInternal, "fsync rescue metadata directory", err)
 	}
 	cleanup = false
 	return nil
