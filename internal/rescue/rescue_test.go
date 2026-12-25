@@ -9,12 +9,14 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -468,6 +470,11 @@ func TestRescueSkipsGatewayContainerWithoutNegatedLabelFilter(t *testing.T) {
 						break
 					}
 				}
+				for i := 0; i+1 < len(args); i++ {
+					if args[i] == "-c" && strings.Contains(args[i+1], "HAS_HEAD=") {
+						return "HAS_HEAD=0\n", "", nil
+					}
+				}
 				return "", "", nil
 			}
 			return "", "", nil
@@ -750,6 +757,11 @@ func TestArchiveSlotPersistsProfileAndRunSlowCleanFileVsAppRAM(t *testing.T) {
 				if len(args) > 0 && args[0] == "ps" {
 					return "ctr-1\t\n", "", nil
 				}
+				for i := 0; i+1 < len(args); i++ {
+					if args[i] == "-c" && strings.Contains(args[i+1], "HAS_HEAD=") {
+						return "HAS_HEAD=0\n", "", nil
+					}
+				}
 				return "", "", nil
 			}
 			if name == "git" {
@@ -880,4 +892,459 @@ func TestArchiveSlotPersistsProfileAndRunSlowCleanFileVsAppRAM(t *testing.T) {
 			t.Fatalf("expected non-RAM archive %s preserved on disk, got %v", kept, err)
 		}
 	}
+}
+
+func TestArchiveSlotRejectsEmptyRepos(t *testing.T) {
+	ctx := context.Background()
+	stateDir := t.TempDir()
+	runnerCalled := false
+	mgr := rescue.New(rescue.Config{
+		StateDir: stateDir,
+		Runner: func(_ context.Context, _ string, _ []string, _ []byte, _ string, _ ...string) (string, string, error) {
+			runnerCalled = true
+			return "", "", nil
+		},
+	})
+
+	_, err := mgr.ArchiveSlot(ctx, &contracts.LeaseRecord{
+		SlotID:       "slot-empty-repos",
+		ProjectKey:   "k1",
+		ProjectLabel: "app",
+		MainRepoName: "app",
+		Repos:        nil,
+	})
+	if err == nil {
+		t.Fatal("expected ErrInvalidArgument when lease.Repos is empty")
+	}
+	var adoErr *contracts.EngineError
+	if !errors.As(err, &adoErr) || adoErr.Code != contracts.ErrInvalidArgument {
+		t.Fatalf("expected ErrInvalidArgument, got %v", err)
+	}
+	if runnerCalled {
+		t.Fatal("runner must not be called when lease.Repos is empty")
+	}
+	if entries, rErr := os.ReadDir(filepath.Join(stateDir, "rescue")); rErr == nil && len(entries) > 0 {
+		t.Fatalf("expected no rescue directories created, got %v", entries)
+	}
+}
+
+func TestArchiveSlotNoHEADStagedBinaryAndSpacedUntracked(t *testing.T) {
+	ctx := context.Background()
+	stateDir := t.TempDir()
+	sim := newSlotSim(t)
+
+	repoDir := filepath.Join(sim.root, "app")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, repoDir, "init", "-b", "main")
+	binData := []byte{0x00, 0x01, 0x02, 0xff, 0xfe, 0x10, 0x20}
+	if err := os.WriteFile(filepath.Join(repoDir, "blob.bin"), binData, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, repoDir, "add", "blob.bin")
+	if err := os.WriteFile(filepath.Join(repoDir, "staged.txt"), []byte("staged-v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, repoDir, "add", "staged.txt")
+	if err := os.WriteFile(filepath.Join(repoDir, "staged.txt"), []byte("staged-v1\nunstaged-v2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	spacedName := "my notes file.txt"
+	if err := os.WriteFile(filepath.Join(repoDir, spacedName), []byte("untracked content\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var sawTarStdin bool
+	var sawEmptyTreeDiff bool
+	var sawPipe bool
+	mgr := rescue.New(rescue.Config{
+		StateDir: stateDir,
+		Runner: func(ctx context.Context, dir string, env []string, stdin []byte, name string, args ...string) (string, string, error) {
+			if name == "docker" {
+				for i := 0; i+1 < len(args); i++ {
+					if args[i] == "-c" {
+						sc := args[i+1]
+						if strings.Contains(sc, "hash-object -t tree /dev/null") && strings.Contains(sc, "diff --binary") {
+							sawEmptyTreeDiff = true
+						}
+						if strings.Contains(sc, "tar -C") && strings.Contains(sc, "--null -T - -cf -") {
+							if strings.Contains(sc, "|") {
+								sawPipe = true
+							}
+							if bytes.Contains(stdin, []byte(spacedName+"\x00")) {
+								sawTarStdin = true
+							}
+						}
+					}
+				}
+			}
+			return sim.run(ctx, dir, env, stdin, name, args...)
+		},
+	})
+
+	meta, err := mgr.ArchiveSlot(ctx, &contracts.LeaseRecord{
+		SlotID:       "slot-nohead",
+		ProjectKey:   "k-nohead",
+		ProjectLabel: "app",
+		MainRepoName: "app",
+		Repos: []contracts.RepoStatus{{
+			Name:   "app",
+			Path:   "/workspaces/app",
+			Mode:   contracts.RepoModeRW,
+			Branch: "main",
+		}},
+	})
+	if err != nil {
+		t.Fatalf("ArchiveSlot(noHEAD) failed: %v", err)
+	}
+	if !sawEmptyTreeDiff {
+		t.Fatal("expected git diff --binary against empty tree when HEAD is absent")
+	}
+	if !sawTarStdin || sawPipe {
+		t.Fatalf("expected NUL-delimited ls-files bytes piped via Go stdin without POSIX pipe (sawTarStdin=%v sawPipe=%v)", sawTarStdin, sawPipe)
+	}
+	if strings.Contains(meta.ArchiveDir, ".staging-") {
+		t.Fatalf("meta.ArchiveDir must point to final archive dir, got %q", meta.ArchiveDir)
+	}
+	if rawMeta, err := os.ReadFile(filepath.Join(meta.ArchiveDir, "meta.json")); err != nil {
+		t.Fatalf("read final meta.json: %v", err)
+	} else {
+		var disk contracts.RescueMetadata
+		if err := json.Unmarshal(rawMeta, &disk); err != nil {
+			t.Fatalf("unmarshal meta.json: %v", err)
+		}
+		if disk.ArchiveDir != meta.ArchiveDir || strings.Contains(disk.ArchiveDir, ".staging-") {
+			t.Fatalf("disk meta.json ArchiveDir=%q want %q", disk.ArchiveDir, meta.ArchiveDir)
+		}
+	}
+	if rawBundle, err := os.ReadFile(filepath.Join(meta.ArchiveDir, "commits.bundle")); err != nil || len(rawBundle) != 0 {
+		t.Fatalf("expected empty commits.bundle when !hasHEAD, got len=%d err=%v", len(rawBundle), err)
+	}
+	rawPatch, err := os.ReadFile(filepath.Join(meta.ArchiveDir, "changes.patch"))
+	if err != nil || !strings.Contains(string(rawPatch), "GIT binary patch") || !strings.Contains(string(rawPatch), "unstaged-v2") {
+		t.Fatalf("expected GIT binary patch and unstaged-v2 edit in changes.patch, got err=%v patch=%q", err, string(rawPatch))
+	}
+	// Verify RestoreArchive applies the combined empty-tree patch cleanly onto a fresh unborn repo.
+	simRestore := newSlotSim(t)
+	restoreRepo := filepath.Join(simRestore.root, "app")
+	if err := os.MkdirAll(restoreRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, restoreRepo, "init", "-b", "main")
+	mgrRestore := rescue.New(rescue.Config{StateDir: stateDir, Runner: simRestore.run})
+	if _, err := mgrRestore.RestoreArchive(ctx, meta.ArchiveID, "slot-nohead-restore", ""); err != nil {
+		t.Fatalf("RestoreArchive(noHEAD) failed: %v", err)
+	}
+	gotStaged, err := os.ReadFile(filepath.Join(restoreRepo, "staged.txt"))
+	if err != nil || string(gotStaged) != "staged-v1\nunstaged-v2\n" {
+		t.Fatalf("restored staged.txt = %q (err=%v), want staged-v1+unstaged-v2", string(gotStaged), err)
+	}
+	gotBin, err := os.ReadFile(filepath.Join(restoreRepo, "blob.bin"))
+	if err != nil || !bytes.Equal(gotBin, binData) {
+		t.Fatalf("restored blob.bin mismatch (err=%v)", err)
+	}
+	insp, err := mgr.Inspect(ctx, meta.ArchiveID)
+	if err != nil {
+		t.Fatalf("Inspect failed: %v", err)
+	}
+	if len(insp.NewFiles) != 1 || insp.NewFiles[0] != spacedName {
+		t.Fatalf("expected untracked file %q in Inspect, got %v", spacedName, insp.NewFiles)
+	}
+}
+
+func TestArchiveSlotErrorPropagationAndNoFinalDir(t *testing.T) {
+	cases := []struct {
+		name      string
+		failMatch string
+		probeOut  string
+		emptyBun  bool
+	}{
+		{name: "probe error", failMatch: "HAS_HEAD="},
+		{name: "missing sentinel", probeOut: "unexpected output\n"},
+		{name: "bundle error", failMatch: "bundle create", probeOut: "HAS_HEAD=1\nmain\n"},
+		{name: "empty bundle with HEAD", probeOut: "HAS_HEAD=1\nmain\n", emptyBun: true},
+		{name: "diff error", failMatch: "diff --binary", probeOut: "HAS_HEAD=1\nmain\n"},
+		{name: "ls-files error", failMatch: "ls-files --others", probeOut: "HAS_HEAD=1\nmain\n"},
+		{name: "tar error", failMatch: "tar -C", probeOut: "HAS_HEAD=1\nmain\n"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stateDir := t.TempDir()
+			mgr := rescue.New(rescue.Config{
+				StateDir: stateDir,
+				Runner: func(_ context.Context, _ string, _ []string, _ []byte, name string, args ...string) (string, string, error) {
+					if name == "docker" && len(args) > 0 && args[0] == "ps" {
+						return "ctr-1\t\n", "", nil
+					}
+					var sc string
+					for i := 0; i+1 < len(args); i++ {
+						if args[i] == "-c" {
+							sc = args[i+1]
+						}
+					}
+					if tc.failMatch != "" && strings.Contains(sc, tc.failMatch) {
+						return "", "simulated failure", errors.New("boom")
+					}
+					if strings.Contains(sc, "HAS_HEAD=") {
+						return tc.probeOut, "", nil
+					}
+					if strings.Contains(sc, "bundle create") {
+						if tc.emptyBun {
+							return "", "", nil
+						}
+						return "BUNDLE_DATA", "", nil
+					}
+					if strings.Contains(sc, "ls-files --others") {
+						return "a.txt\x00", "", nil
+					}
+					return "", "", nil
+				},
+			})
+
+			_, err := mgr.ArchiveSlot(context.Background(), &contracts.LeaseRecord{
+				SlotID:       "slot-err",
+				ProjectKey:   "k-err",
+				ProjectLabel: "app",
+				MainRepoName: "app",
+				Repos: []contracts.RepoStatus{{
+					Name:   "app",
+					Path:   "/workspaces/app",
+					Mode:   contracts.RepoModeRW,
+					Branch: "main",
+				}},
+			})
+			if err == nil {
+				t.Fatalf("expected error for %q", tc.name)
+			}
+			entries, rErr := os.ReadDir(filepath.Join(stateDir, "rescue"))
+			if rErr != nil {
+				t.Fatalf("read rescue dir: %v", rErr)
+			}
+			if len(entries) != 0 {
+				t.Fatalf("expected no final or staging rescue dirs after error, got %v", entries)
+			}
+		})
+	}
+}
+
+func TestListAndCleanupStagingDirs(t *testing.T) {
+	ctx := context.Background()
+	stateDir := t.TempDir()
+	rescueRoot := filepath.Join(stateDir, "rescue")
+	stagingDir := filepath.Join(rescueRoot, ".staging-20261225T000000-slot1-abcd")
+	finalDir := filepath.Join(rescueRoot, "20261225T000001-slot2-ef01")
+	if err := os.MkdirAll(stagingDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(finalDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	_ = os.WriteFile(filepath.Join(stagingDir, "meta.json"), []byte(`{"archive_id":"20261225T000000-slot1-abcd","slot_id":"slot1","created_at":"`+now+`"}`), 0o600)
+	_ = os.WriteFile(filepath.Join(finalDir, "meta.json"), []byte(`{"archive_id":"20261225T000001-slot2-ef01","slot_id":"slot2","created_at":"`+now+`"}`), 0o600)
+
+	mgr := rescue.New(rescue.Config{StateDir: stateDir})
+
+	listed, err := mgr.List(ctx, "")
+	if err != nil {
+		t.Fatalf("List failed: %v", err)
+	}
+	if len(listed) != 1 || listed[0].ArchiveID != "20261225T000001-slot2-ef01" {
+		t.Fatalf("expected List to ignore .staging-*, got %+v", listed)
+	}
+
+	cleaned, err := mgr.RunSlowClean(ctx)
+	if err != nil || cleaned != 0 {
+		t.Fatalf("RunSlowClean got (%d, %v), want (0, nil)", cleaned, err)
+	}
+	if _, err := os.Stat(stagingDir); err != nil {
+		t.Fatalf("RunSlowClean must not touch .staging-*, got %v", err)
+	}
+
+	if err := mgr.CleanupStagingDirs(); err != nil {
+		t.Fatalf("CleanupStagingDirs failed: %v", err)
+	}
+	if _, err := os.Stat(stagingDir); !os.IsNotExist(err) {
+		t.Fatalf("expected staging dir removed, got err=%v", err)
+	}
+	if _, err := os.Stat(finalDir); err != nil {
+		t.Fatalf("expected final dir preserved, got err=%v", err)
+	}
+}
+
+func TestArchiveSlotOfflineWhenContainerStopped(t *testing.T) {
+	ctx := context.Background()
+	stateDir := t.TempDir()
+	sim := newSlotSim(t)
+	repoDir := filepath.Join(sim.root, "app")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, repoDir, "init", "-b", "main")
+	_ = os.WriteFile(filepath.Join(repoDir, "f.txt"), []byte("offline\n"), 0o644)
+	runGit(t, repoDir, "add", "f.txt")
+	runGit(t, repoDir, "commit", "-m", "offline commit")
+
+	var sawNetworkNone bool
+	mgr := rescue.New(rescue.Config{
+		StateDir: stateDir,
+		Runner: func(ctx context.Context, dir string, env []string, stdin []byte, name string, args ...string) (string, string, error) {
+			if name == "docker" && len(args) > 0 && args[0] == "ps" {
+				return "", "", nil
+			}
+			if name == "docker" && len(args) > 0 && args[0] == "run" {
+				for i := 0; i+1 < len(args); i++ {
+					if args[i] == "--network" && args[i+1] == "none" {
+						sawNetworkNone = true
+					}
+				}
+			}
+			return sim.run(ctx, dir, env, stdin, name, args...)
+		},
+	})
+
+	meta, err := mgr.ArchiveSlot(ctx, &contracts.LeaseRecord{
+		SlotID:       "slot-offline",
+		ProjectKey:   "k-off",
+		ProjectLabel: "app",
+		MainRepoName: "app",
+		Repos:        []contracts.RepoStatus{{Name: "app", Path: "/workspaces/app", Mode: contracts.RepoModeRW, Branch: "main"}},
+	})
+	if err != nil {
+		t.Fatalf("offline ArchiveSlot failed: %v", err)
+	}
+	if !sawNetworkNone {
+		t.Fatal("expected docker run --rm --network none for stopped container")
+	}
+	if meta.ArchiveDir == "" || strings.Contains(meta.ArchiveDir, ".staging-") {
+		t.Fatalf("unexpected ArchiveDir=%q", meta.ArchiveDir)
+	}
+}
+
+func TestConcurrentAnnotatePurgeAndRunSlowClean(t *testing.T) {
+	setup := func(t *testing.T) (context.Context, string, string, string, *rescue.Manager, chan struct{}, chan struct{}) {
+		t.Helper()
+		ctx := context.Background()
+		stateDir := t.TempDir()
+		rescueRoot := filepath.Join(stateDir, "rescue")
+		archID := "20261225T100000-slotc-9999"
+		archDir := filepath.Join(rescueRoot, archID)
+		if err := os.MkdirAll(archDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		now := time.Now().UTC().Format(time.RFC3339)
+		metaJSON := `{"archive_id":"` + archID + `","slot_id":"slotc","project_key":"kc","project_label":"app","main_repo_name":"app","created_at":"` + now + `","profile":{"version":1,"auth":"token","git_user_name":"Alice","git_user_email":"1+alice@users.noreply.github.com","secret_source":"ram","secret_key":"proj-conc","signing_source":"ram","signing_key":"proj-conc"},"repos":[{"name":"app","path":"/workspaces/app","mode":"rw","branch":"main","head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","has_remote":true,"remote_url":"https://example.invalid/acme/app.git"}]}`
+		if err := os.WriteFile(filepath.Join(archDir, "meta.json"), []byte(metaJSON), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		authMgr := auth.New(auth.Config{StateDir: stateDir, RuntimeDir: t.TempDir()})
+		if err := authMgr.UnlockRAM(ctx, contracts.SecretKindForge, "proj-conc", "ghp_concTestToken1234"); err != nil {
+			t.Fatal(err)
+		}
+
+		inVerify := make(chan struct{})
+		releaseVerify := make(chan struct{})
+		var once sync.Once
+		mgr := rescue.New(rescue.Config{
+			StateDir: stateDir,
+			Auth:     authMgr,
+			HTTPClient: &http.Client{
+				Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+					return nil, errors.New("offline")
+				}),
+			},
+			Runner: func(_ context.Context, _ string, _ []string, _ []byte, _ string, args ...string) (string, string, error) {
+				if len(args) > 0 && args[len(args)-1] == "--prune" {
+					once.Do(func() { close(inVerify) })
+					<-releaseVerify
+					return "", "fetch failed", errors.New("offline")
+				}
+				return "", "", nil
+			},
+		})
+		return ctx, stateDir, archID, archDir, mgr, inVerify, releaseVerify
+	}
+
+	t.Run("annotate preserved when RunSlowClean writes LastVerifiedAt", func(t *testing.T) {
+		ctx, _, archID, _, mgr, inVerify, releaseVerify := setup(t)
+
+		done := make(chan error, 1)
+		go func() {
+			cleaned, err := mgr.RunSlowClean(ctx)
+			if err != nil {
+				done <- err
+				return
+			}
+			if cleaned != 0 {
+				done <- errors.New("expected 0 cleaned when delivery check returns false")
+				return
+			}
+			done <- nil
+		}()
+
+		<-inVerify
+		if _, err := mgr.Annotate(ctx, contracts.RescueAnnotateRequest{
+			ArchiveID: archID,
+			Author:    "reviewer",
+			Note:      "keep-this-note",
+		}); err != nil {
+			close(releaseVerify)
+			t.Fatalf("Annotate failed: %v", err)
+		}
+		close(releaseVerify)
+		if err := <-done; err != nil {
+			t.Fatalf("RunSlowClean failed: %v", err)
+		}
+
+		insp, err := mgr.Inspect(ctx, archID)
+		if err != nil {
+			t.Fatalf("Inspect failed: %v", err)
+		}
+		if insp.Metadata.LastVerifiedAt == nil {
+			t.Fatal("expected RunSlowClean to update LastVerifiedAt under mutex")
+		}
+		if len(insp.Metadata.Annotations) != 1 || insp.Metadata.Annotations[0].Note != "keep-this-note" {
+			t.Fatalf("expected Annotate note preserved after RunSlowClean write, got %+v", insp.Metadata.Annotations)
+		}
+	})
+
+	t.Run("purge respected when RunSlowClean finishes verification", func(t *testing.T) {
+		ctx, _, archID, archDir, mgr, inVerify, releaseVerify := setup(t)
+
+		done := make(chan error, 1)
+		go func() {
+			cleaned, err := mgr.RunSlowClean(ctx)
+			if err != nil {
+				done <- err
+				return
+			}
+			if cleaned != 0 {
+				done <- errors.New("expected 0 cleaned for already-purged archive")
+				return
+			}
+			done <- nil
+		}()
+
+		<-inVerify
+		if err := mgr.Purge(ctx, contracts.RescuePurgeRequest{ArchiveID: archID}); err != nil {
+			close(releaseVerify)
+			t.Fatalf("Purge failed: %v", err)
+		}
+		close(releaseVerify)
+		if err := <-done; err != nil {
+			t.Fatalf("RunSlowClean failed: %v", err)
+		}
+
+		if _, err := os.Stat(archDir); !os.IsNotExist(err) {
+			t.Fatalf("expected purged archive dir to remain absent after RunSlowClean, got err=%v", err)
+		}
+	})
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
 }
