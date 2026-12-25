@@ -108,7 +108,7 @@ func dispatchADO(ctx context.Context, args []string, client contracts.EngineClie
 		mfs := flag.NewFlagSet("mcp", flag.ContinueOnError)
 		mfs.SetOutput(io.Discard)
 		bindClientFlags(mfs, &cfgFlag, &ov)
-		ro, rw, hp := mfs.Bool("ro", false, ""), mfs.Bool("rw", true, ""), mfs.String("holder-prefix", "", "")
+		ro, rw, hp, allowDedicated := mfs.Bool("ro", false, ""), mfs.Bool("rw", true, ""), mfs.String("holder-prefix", "", ""), mfs.Bool("allow-dedicated", false, "")
 		if err := mfs.Parse(subArgs); err != nil {
 			return 1, contracts.WrapError(contracts.ErrInvalidArgument, "parse mcp flags", err)
 		}
@@ -122,7 +122,7 @@ func dispatchADO(ctx context.Context, args []string, client contracts.EngineClie
 			}
 		}
 		return 0, mcpserver.New(mcpserver.Options{
-			ReadOnly: *ro || !*rw, HolderPrefix: *hp, WorkspaceRoot: resolved.WorkspaceRoot, ServerName: "ado", ServerVersion: version,
+			ReadOnly: *ro || !*rw, AllowDedicated: *allowDedicated, HolderPrefix: *hp, WorkspaceRoot: resolved.WorkspaceRoot, ServerName: "ado", ServerVersion: version,
 		}, client).ServeStdio(ctx, stdin, stdout)
 	}
 	cfgPath, resolved, err := resolveClientConfig(cfgFlag, ov)

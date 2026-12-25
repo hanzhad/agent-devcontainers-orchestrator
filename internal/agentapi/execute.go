@@ -15,9 +15,10 @@ import (
 
 // ExecOptions configures optional policy enforcement and local config scanning for ExecuteWithOptions.
 type ExecOptions struct {
-	ReadOnly      bool
-	HolderPrefix  string
-	WorkspaceRoot string
+	ReadOnly       bool
+	AllowDedicated bool
+	HolderPrefix   string
+	WorkspaceRoot  string
 }
 
 // AgentStatusResponse is the agent-safe projection of contracts.PoolStatusV1.
@@ -233,7 +234,23 @@ func ExecuteWithOptions(ctx context.Context, client contracts.EngineClient, acti
 		if strings.TrimSpace(req.Holder) == "" {
 			return nil, contracts.NewError(contracts.ErrInvalidArgument, "holder is required")
 		}
-		var err error
+		hasProject := strings.TrimSpace(req.Project) != ""
+		resolvedClass, err := contracts.ResolveAcquireSlotClass(req.SlotClass, req.Ephemeral, hasProject)
+		if err != nil {
+			return nil, err
+		}
+		if req.TTLSec != nil {
+			if *req.TTLSec < 0 {
+				return nil, contracts.NewError(contracts.ErrInvalidArgument, "ttl_sec must be non-negative")
+			}
+			if resolvedClass != contracts.SlotClassDedicated {
+				return nil, contracts.NewError(contracts.ErrInvalidArgument, "ttl_sec is only supported for dedicated slots")
+			}
+		}
+		if resolvedClass == contracts.SlotClassDedicated && !opts.AllowDedicated {
+			return nil, contracts.NewError(contracts.ErrHolderForbidden, "dedicated slots require --allow-dedicated on the MCP server").
+				WithHint("Start 'ado mcp --allow-dedicated' on an authorized host MCP session to acquire dedicated slots.")
+		}
 		if req.BaseRef, err = contracts.ValidateGitBranchRef("base_ref", req.BaseRef); err != nil {
 			return nil, err
 		}
@@ -263,6 +280,9 @@ func ExecuteWithOptions(ctx context.Context, client contracts.EngineClient, acti
 		if strings.TrimSpace(req.SlotID) == "" && strings.TrimSpace(req.Target) == "" {
 			return nil, contracts.NewError(contracts.ErrInvalidArgument, "slot_id or target is required")
 		}
+		if req.TTLSec != nil && *req.TTLSec < 0 {
+			return nil, contracts.NewError(contracts.ErrInvalidArgument, "ttl_sec must be non-negative")
+		}
 		target := strings.TrimSpace(req.SlotID)
 		if target == "" {
 			target = strings.TrimSpace(req.Target)
@@ -285,6 +305,42 @@ func ExecuteWithOptions(ctx context.Context, client contracts.EngineClient, acti
 		}
 		// Never expose lease_token to agent callers.
 		out.LeaseToken = ""
+		return out, nil
+
+	case "renew":
+		var req contracts.RenewRequest
+		if err := decodeStrictJSON(rawJSON, &req); err != nil {
+			return nil, err
+		}
+		if req.Operator {
+			return nil, contracts.NewError(contracts.ErrHolderForbidden, "operator flag is forbidden in agent mode")
+		}
+		req.Operator = false
+		if strings.TrimSpace(req.SlotID) == "" {
+			return nil, contracts.NewError(contracts.ErrInvalidArgument, "slot_id is required")
+		}
+		if req.TTLSec != nil && *req.TTLSec < 0 {
+			return nil, contracts.NewError(contracts.ErrInvalidArgument, "ttl_sec must be non-negative")
+		}
+		if holderPrefix != "" {
+			if !req.Takeover {
+				owner, err := verifySlotOwnership(ctx, client, holderPrefix, req.SlotID)
+				if err != nil {
+					return nil, err
+				}
+				if strings.TrimSpace(req.Holder) == "" {
+					req.Holder = owner
+				} else {
+					req.Holder = ApplyHolderPrefix(holderPrefix, req.Holder)
+				}
+			} else if strings.TrimSpace(req.Holder) != "" {
+				req.Holder = ApplyHolderPrefix(holderPrefix, req.Holder)
+			}
+		}
+		var out contracts.RenewResponse
+		if err := client.Call(ctx, contracts.MethodRenew, req, &out); err != nil {
+			return nil, err
+		}
 		return out, nil
 
 	case "park":

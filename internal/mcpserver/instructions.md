@@ -11,3 +11,4 @@
 9. On `ERR_RAM_LOCKED`, ask the user to run `devcontainer-orchestrator auth-unlock --key <key>`.
 10. On `ERR_IDENTITY_DRIFT`, push or discard unpushed commits from the previous author before calling `resume`.
 11. Use `read`/`edit`/`write`/`put`/`get` for files, `exec` for commands, and `park`/`release` when done.
+12. When `--allow-dedicated` is enabled on the MCP server, pass `slot_class="dedicated"` (with optional `ttl_sec`) on `acquire` for long-lived slots and call `renew` to extend an active dedicated slot's TTL.
