@@ -52,7 +52,7 @@ func CanTransition(from, to SlotState) bool {
 	case SlotStateReleasing:
 		return to == SlotStateRemoved
 	case SlotStateEvicting:
-		return to == SlotStateRemoved
+		return to == SlotStateRemoved || to == SlotStateParked
 	case SlotStateFailed:
 		return to == SlotStateRemoved
 	default:
@@ -374,6 +374,7 @@ type LeaseRecord struct {
 	IdleLimitSec       int64             `json:"idle_limit_sec"`
 	CreatedAt          time.Time         `json:"created_at"`
 	LastActivityAt     time.Time         `json:"last_activity_at"`
+	ParkedAt           *time.Time        `json:"parked_at,omitempty"`
 	InlineConfig       bool              `json:"inline_config,omitempty"`
 	InlineConfigJSON   string            `json:"inline_config_json,omitempty"`
 	DevcontainerSource string            `json:"devcontainer_source,omitempty"`
