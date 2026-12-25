@@ -30,12 +30,14 @@ const (
 
 // Config configures the 3-layer RAM scheduler.
 type Config struct {
-	PoolLimitBytes  int64
-	PoolCPULimit    float64
-	MemoryHighRatio float64
-	CgroupRoot      string
-	PollInterval    time.Duration
-	MemReader       MemReader
+	PoolLimitBytes       int64
+	DedicatedMaxRAMBytes int64
+	PoolCPULimit         float64
+	MemoryHighRatio      float64
+	CgroupRoot           string
+	PollInterval         time.Duration
+	MemReader            MemReader
+	OnCapacityChange     func()
 }
 
 // ParseCPULimit parses POOL_CPU_LIMIT into CPU cores (0 means unlimited).
@@ -67,9 +69,10 @@ type execWaiter struct {
 type Scheduler struct {
 	cfg Config
 
-	mu       sync.Mutex
-	admitted map[string]*slotReservation
-	waiters  []*execWaiter
+	mu        sync.Mutex
+	admitted  map[string]*slotReservation
+	dedicated map[string]int64
+	waiters   []*execWaiter
 }
 
 var _ contracts.RAMScheduler = (*Scheduler)(nil)
@@ -88,14 +91,129 @@ func New(cfg Config) *Scheduler {
 	if cfg.PoolLimitBytes <= 0 {
 		cfg.PoolLimitBytes = detectDefaultPoolLimitBytes(cfg.CgroupRoot)
 	}
+	if cfg.DedicatedMaxRAMBytes <= 0 {
+		cfg.DedicatedMaxRAMBytes = cfg.PoolLimitBytes / 2
+	}
 	if cfg.MemReader == nil {
 		cfg.MemReader = &cgroupMemReader{
 			cgroupRoot: cfg.CgroupRoot,
 		}
 	}
 	return &Scheduler{
-		cfg:      cfg,
-		admitted: make(map[string]*slotReservation),
+		cfg:       cfg,
+		admitted:  make(map[string]*slotReservation),
+		dedicated: make(map[string]int64),
+	}
+}
+
+// SetOnCapacityChange registers a callback invoked (outside locks) whenever reserved RAM is released.
+func (s *Scheduler) SetOnCapacityChange(fn func()) {
+	s.mu.Lock()
+	s.cfg.OnCapacityChange = fn
+	s.mu.Unlock()
+}
+
+// DedicatedMaxRAMBytes returns the configured RAM cap for dedicated slots (default 50% of pool limit).
+func (s *Scheduler) DedicatedMaxRAMBytes() int64 {
+	return s.cfg.DedicatedMaxRAMBytes
+}
+
+// DedicatedReservedBytes returns the total RAM currently reserved by dedicated slots.
+func (s *Scheduler) DedicatedReservedBytes() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.dedicatedReservedBytesLocked()
+}
+
+// ReserveDedicated reserves RAM for a dedicated slot against DedicatedMaxRAMBytes and PoolLimitBytes.
+func (s *Scheduler) ReserveDedicated(slotID string, peakBytes int64) error {
+	id := strings.TrimSpace(slotID)
+	if id == "" {
+		return contracts.NewError(contracts.ErrInvalidArgument, "slotID is required")
+	}
+	if peakBytes < 0 {
+		return contracts.NewError(contracts.ErrInvalidArgument, "dedicated slot peak memory must be non-negative")
+	}
+	if peakBytes > s.cfg.PoolLimitBytes {
+		return contracts.NewError(
+			contracts.ErrSlotExceedsPoolRAM,
+			fmt.Sprintf("dedicated slot peak memory (%d bytes) exceeds pool RAM limit (%d bytes)", peakBytes, s.cfg.PoolLimitBytes),
+		)
+	}
+	if s.cfg.DedicatedMaxRAMBytes > 0 && peakBytes > s.cfg.DedicatedMaxRAMBytes {
+		return contracts.NewError(
+			contracts.ErrSlotExceedsPoolRAM,
+			fmt.Sprintf("dedicated slot peak memory (%d bytes) exceeds DEDICATED_MAX_RAM_BYTES (%d bytes)", peakBytes, s.cfg.DedicatedMaxRAMBytes),
+		)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	prev := s.dedicated[id]
+	newTotal := s.dedicatedReservedBytesLocked() - prev + peakBytes
+	if s.cfg.DedicatedMaxRAMBytes > 0 && newTotal > s.cfg.DedicatedMaxRAMBytes {
+		err := contracts.NewError(
+			contracts.ErrQuotaExceeded,
+			fmt.Sprintf("dedicated RAM budget exceeded: %d > %d bytes", newTotal, s.cfg.DedicatedMaxRAMBytes),
+		)
+		err.Retryable = true
+		return err
+	}
+	admittedStandard := s.admittedStandardPeakBytesWithOverrideLocked(id, peakBytes)
+	if newTotal+admittedStandard > s.cfg.PoolLimitBytes {
+		err := contracts.NewError(
+			contracts.ErrQuotaExceeded,
+			fmt.Sprintf("pool RAM budget exceeded: dedicated (%d) + standard (%d) > %d bytes", newTotal, admittedStandard, s.cfg.PoolLimitBytes),
+		)
+		err.Retryable = true
+		return err
+	}
+	s.dedicated[id] = peakBytes
+	return nil
+}
+
+// ReleaseDedicated releases the RAM reservation for a dedicated slot and wakes waiters.
+func (s *Scheduler) ReleaseDedicated(slotID string) {
+	id := strings.TrimSpace(slotID)
+	s.mu.Lock()
+	_, ok := s.dedicated[id]
+	var cb func()
+	if ok {
+		delete(s.dedicated, id)
+		if len(s.waiters) > 0 {
+			signalWaiter(s.waiters[0])
+		}
+		cb = s.cfg.OnCapacityChange
+	}
+	s.mu.Unlock()
+	if ok && cb != nil {
+		cb()
+	}
+}
+
+// ReconcileDedicated replaces the dedicated reservation map with the supplied active slot snapshot.
+func (s *Scheduler) ReconcileDedicated(active map[string]int64) {
+	next := make(map[string]int64, len(active))
+	var nextTotal int64
+	for id, peak := range active {
+		trimmed := strings.TrimSpace(id)
+		if trimmed != "" && peak > 0 {
+			next[trimmed] = peak
+			nextTotal += peak
+		}
+	}
+	s.mu.Lock()
+	prevTotal := s.dedicatedReservedBytesLocked()
+	s.dedicated = next
+	decreased := nextTotal < prevTotal
+	if len(s.waiters) > 0 {
+		signalWaiter(s.waiters[0])
+	}
+	cb := s.cfg.OnCapacityChange
+	s.mu.Unlock()
+	if decreased && cb != nil {
+		cb()
 	}
 }
 
@@ -196,7 +314,7 @@ func (s *Scheduler) AdmitExec(ctx context.Context, slotID string, peakBytes int6
 		return s.makeRelease(slotID), nil
 	}
 
-	if len(s.waiters) == 0 && s.canAdmitLocked(ctx, peakBytes) {
+	if len(s.waiters) == 0 && s.canAdmitLocked(ctx, slotID, peakBytes) {
 		s.admitted[slotID] = &slotReservation{
 			peakBytes:  peakBytes,
 			activeRefs: 1,
@@ -242,7 +360,7 @@ func (s *Scheduler) AdmitExec(ctx context.Context, slotID string, peakBytes int6
 			s.mu.Unlock()
 			return s.makeRelease(slotID), nil
 		}
-		if len(s.waiters) > 0 && s.waiters[0] == w && s.canAdmitLocked(ctx, peakBytes) {
+		if len(s.waiters) > 0 && s.waiters[0] == w && s.canAdmitLocked(ctx, slotID, peakBytes) {
 			s.waiters = s.waiters[1:]
 			s.admitted[slotID] = &slotReservation{
 				peakBytes:  peakBytes,
@@ -271,10 +389,12 @@ func (s *Scheduler) Snapshot(ctx context.Context) (contracts.RAMTelemetryV1, int
 	}
 
 	return contracts.RAMTelemetryV1{
-		PoolLimitBytes:    s.cfg.PoolLimitBytes,
-		PoolUsedBytes:     effectiveUsed,
-		MemoryHighBytes:   s.memoryHighBytes(),
-		AdmittedPeakBytes: admittedPeak,
+		PoolLimitBytes:         s.cfg.PoolLimitBytes,
+		PoolUsedBytes:          effectiveUsed,
+		MemoryHighBytes:        s.memoryHighBytes(),
+		AdmittedPeakBytes:      admittedPeak,
+		DedicatedReservedBytes: s.dedicatedReservedBytesLocked(),
+		DedicatedMaxRAMBytes:   s.cfg.DedicatedMaxRAMBytes,
 	}, len(s.waiters), nil
 }
 
@@ -282,14 +402,43 @@ func (s *Scheduler) memoryHighBytes() int64 {
 	return int64(float64(s.cfg.PoolLimitBytes) * s.cfg.MemoryHighRatio)
 }
 
-func (s *Scheduler) admittedPeakBytesLocked() int64 {
+func (s *Scheduler) dedicatedReservedBytesLocked() int64 {
 	var total int64
-	for _, res := range s.admitted {
-		if res.activeRefs > 0 {
+	for _, peak := range s.dedicated {
+		total += peak
+	}
+	return total
+}
+
+func (s *Scheduler) admittedStandardPeakBytesLocked() int64 {
+	return s.admittedStandardPeakBytesWithOverrideLocked("", 0)
+}
+
+func (s *Scheduler) admittedStandardPeakBytesWithOverrideLocked(overrideID string, overridePeak int64) int64 {
+	var total int64
+	for id, res := range s.admitted {
+		if res.activeRefs <= 0 {
+			continue
+		}
+		if overrideID != "" && id == overrideID {
+			if res.peakBytes > overridePeak {
+				total += res.peakBytes - overridePeak
+			}
+			continue
+		}
+		if dedReserved, isDed := s.dedicated[id]; isDed {
+			if res.peakBytes > dedReserved {
+				total += res.peakBytes - dedReserved
+			}
+		} else {
 			total += res.peakBytes
 		}
 	}
 	return total
+}
+
+func (s *Scheduler) admittedPeakBytesLocked() int64 {
+	return s.dedicatedReservedBytesLocked() + s.admittedStandardPeakBytesLocked()
 }
 
 func (s *Scheduler) readLivePoolUsedLocked(ctx context.Context) int64 {
@@ -303,17 +452,19 @@ func (s *Scheduler) readLivePoolUsedLocked(ctx context.Context) int64 {
 	return used
 }
 
-func (s *Scheduler) effectiveUsedLocked(ctx context.Context) int64 {
-	admitted := s.admittedPeakBytesLocked()
-	live := s.readLivePoolUsedLocked(ctx)
-	if live > admitted {
-		return live
+func (s *Scheduler) canAdmitLocked(ctx context.Context, slotID string, peakBytes int64) bool {
+	dedicatedReserved := s.dedicatedReservedBytesLocked()
+	admittedStandard := s.admittedStandardPeakBytesLocked()
+	liveUsed := s.readLivePoolUsedLocked(ctx)
+	needed := peakBytes
+	if reserved, isDed := s.dedicated[slotID]; isDed {
+		needed = peakBytes - reserved
+		if needed < 0 {
+			needed = 0
+		}
 	}
-	return admitted
-}
-
-func (s *Scheduler) canAdmitLocked(ctx context.Context, peakBytes int64) bool {
-	return s.effectiveUsedLocked(ctx)+peakBytes <= s.cfg.PoolLimitBytes
+	return dedicatedReserved+admittedStandard+needed <= s.cfg.PoolLimitBytes &&
+		liveUsed+needed <= s.cfg.PoolLimitBytes
 }
 
 func (s *Scheduler) makeRelease(slotID string) func() {
@@ -321,18 +472,25 @@ func (s *Scheduler) makeRelease(slotID string) func() {
 	return func() {
 		once.Do(func() {
 			s.mu.Lock()
-			defer s.mu.Unlock()
-
 			res, ok := s.admitted[slotID]
 			if !ok {
+				s.mu.Unlock()
 				return
 			}
+			var cb func()
+			released := false
 			res.activeRefs--
 			if res.activeRefs <= 0 {
 				delete(s.admitted, slotID)
+				released = true
 				if len(s.waiters) > 0 {
 					signalWaiter(s.waiters[0])
 				}
+				cb = s.cfg.OnCapacityChange
+			}
+			s.mu.Unlock()
+			if released && cb != nil {
+				cb()
 			}
 		})
 	}

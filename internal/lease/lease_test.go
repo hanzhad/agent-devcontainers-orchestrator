@@ -187,6 +187,11 @@ func (s *fakeScheduler) AdmitExec(context.Context, string, int64) (func(), error
 	s.mu.Unlock()
 	return func() {}, nil
 }
+func (s *fakeScheduler) ReserveDedicated(string, int64) error { return nil }
+func (s *fakeScheduler) ReleaseDedicated(string)              {}
+func (s *fakeScheduler) ReconcileDedicated(map[string]int64)  {}
+func (s *fakeScheduler) DedicatedReservedBytes() int64        { return 0 }
+func (s *fakeScheduler) DedicatedMaxRAMBytes() int64          { return 0 }
 func (s *fakeScheduler) Snapshot(context.Context) (contracts.RAMTelemetryV1, int, error) {
 	return contracts.RAMTelemetryV1{}, 0, nil
 }

@@ -70,6 +70,98 @@ func (s SlotState) AllowsExecAndWrite() bool {
 	return s == SlotStateActive
 }
 
+// SlotClass identifies the lifecycle and capacity class of a slot.
+type SlotClass string
+
+const (
+	SlotClassStandard  SlotClass = "standard"
+	SlotClassEphemeral SlotClass = "ephemeral"
+	SlotClassDedicated SlotClass = "dedicated"
+)
+
+// ValidSlotClass reports whether c is a recognized SlotClass value.
+func ValidSlotClass(c SlotClass) bool {
+	switch c {
+	case SlotClassStandard, SlotClassEphemeral, SlotClassDedicated:
+		return true
+	default:
+		return false
+	}
+}
+
+// ResolveAcquireSlotClass resolves the canonical SlotClass for an acquire request.
+func ResolveAcquireSlotClass(raw SlotClass, ephemeral, hasProject bool) (SlotClass, error) {
+	c := SlotClass(strings.TrimSpace(string(raw)))
+	switch c {
+	case "":
+		if ephemeral || !hasProject {
+			return SlotClassEphemeral, nil
+		}
+		return SlotClassStandard, nil
+	case SlotClassDedicated, SlotClassStandard:
+		if ephemeral {
+			return "", NewError(ErrInvalidArgument, fmt.Sprintf("slot_class %q cannot be combined with ephemeral=true", c))
+		}
+		return c, nil
+	case SlotClassEphemeral:
+		return SlotClassEphemeral, nil
+	default:
+		return "", NewError(ErrInvalidArgument, fmt.Sprintf("invalid slot_class %q: must be standard, ephemeral, or dedicated", raw))
+	}
+}
+
+// ValidateDedicatedTTL validates an optional dedicated slot TTL against daemon defaults and caps.
+func ValidateDedicatedTTL(ttlSec *int64, defaultTTLSec, maxTTLSec int64) (effectiveTTLSec int64, disableAutoPark bool, err error) {
+	if defaultTTLSec < 0 || maxTTLSec < 0 {
+		return 0, false, NewError(ErrInvalidArgument, "dedicated TTL configuration must be non-negative")
+	}
+	if maxTTLSec > 0 && defaultTTLSec == 0 {
+		return 0, false, NewError(ErrInvalidArgument, "DEDICATED_DEFAULT_TTL_SEC cannot be 0 when DEDICATED_MAX_TTL_SEC > 0")
+	}
+	if ttlSec == nil {
+		if defaultTTLSec == 0 {
+			return 0, true, nil
+		}
+		if maxTTLSec > 0 && defaultTTLSec > maxTTLSec {
+			return 0, false, NewError(ErrInvalidArgument, fmt.Sprintf("default TTL %d exceeds max TTL %d", defaultTTLSec, maxTTLSec))
+		}
+		return defaultTTLSec, false, nil
+	}
+	v := *ttlSec
+	if v < 0 {
+		return 0, false, NewError(ErrInvalidArgument, "ttl_sec must be non-negative")
+	}
+	if v == 0 {
+		if maxTTLSec > 0 {
+			return 0, false, NewError(ErrInvalidArgument, "ttl_sec=0 is not allowed when DEDICATED_MAX_TTL_SEC > 0")
+		}
+		return 0, true, nil
+	}
+	if maxTTLSec > 0 && v > maxTTLSec {
+		return 0, false, NewError(ErrInvalidArgument, fmt.Sprintf("ttl_sec %d exceeds max TTL %d", v, maxTTLSec))
+	}
+	return v, false, nil
+}
+
+// IsDedicatedActiveState reports whether a dedicated slot in state s counts toward DEDICATED_MAX_ACTIVE.
+func IsDedicatedActiveState(s SlotState) bool {
+	return s == SlotStateCreating || s == SlotStateActive || s == SlotStateReleasing
+}
+
+// IsDedicatedTotalState reports whether a dedicated slot in state s counts toward DEDICATED_MAX_TOTAL.
+func IsDedicatedTotalState(s SlotState) bool {
+	return s == SlotStateCreating || s == SlotStateActive || s == SlotStateParked || s == SlotStateReleasing
+}
+
+// CanTransitionForClass checks state transitions with class-specific invariants.
+// Dedicated slots never transition into evicting.
+func CanTransitionForClass(class SlotClass, from, to SlotState) bool {
+	if (class == SlotClassDedicated || (class != "" && !ValidSlotClass(class))) && to == SlotStateEvicting {
+		return false
+	}
+	return CanTransition(from, to)
+}
+
 // RepoMode controls write permissions for a repository inside a slot.
 type RepoMode string
 
@@ -371,10 +463,12 @@ type LeaseRecord struct {
 	RootSessionSHA256  string            `json:"root_session_sha256,omitempty"`
 	LeaseTokenSHA256   string            `json:"lease_token_sha256,omitempty"`
 	Ephemeral          bool              `json:"ephemeral"`
+	SlotClass          SlotClass         `json:"slot_class,omitempty"`
 	IdleLimitSec       int64             `json:"idle_limit_sec"`
 	CreatedAt          time.Time         `json:"created_at"`
 	LastActivityAt     time.Time         `json:"last_activity_at"`
 	ParkedAt           *time.Time        `json:"parked_at,omitempty"`
+	ExpiresAt          *time.Time        `json:"expires_at,omitempty"`
 	InlineConfig       bool              `json:"inline_config,omitempty"`
 	InlineConfigJSON   string            `json:"inline_config_json,omitempty"`
 	DevcontainerSource string            `json:"devcontainer_source,omitempty"`
@@ -394,6 +488,28 @@ type LeaseRecord struct {
 	Repos              []RepoStatus      `json:"repos,omitempty"`
 	Profile            *ProjectProfile   `json:"profile,omitempty"`
 	Reason             string            `json:"reason,omitempty"`
+}
+
+// EffectiveClass returns the slot's canonical class.
+// Empty values fall back to Ephemeral/Standard for v1 compatibility; unknown non-empty values are returned verbatim (fail-closed).
+func (r LeaseRecord) EffectiveClass() SlotClass {
+	if r.SlotClass == "" {
+		if r.Ephemeral {
+			return SlotClassEphemeral
+		}
+		return SlotClassStandard
+	}
+	return r.SlotClass
+}
+
+// IsDedicated reports whether the lease belongs to the dedicated slot class.
+func (r LeaseRecord) IsDedicated() bool {
+	return r.EffectiveClass() == SlotClassDedicated
+}
+
+// IsEphemeral reports whether the lease belongs to the ephemeral slot class.
+func (r LeaseRecord) IsEphemeral() bool {
+	return r.EffectiveClass() == SlotClassEphemeral
 }
 
 // RescueAnnotation captures an operator or external LLM annotation attached to a rescue bundle.
