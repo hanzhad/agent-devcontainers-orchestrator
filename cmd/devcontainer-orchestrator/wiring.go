@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -101,6 +103,16 @@ func loadDaemonRuntimeConfig() (*daemonRuntimeConfig, error) {
 		}
 		cfg.PoolCPULimit = cpus
 	}
+	stdParkedMaxAge, err := envNonNegativeInt64OrDefault("STANDARD_PARKED_MAX_AGE_SEC", 259200)
+	if err != nil {
+		return nil, err
+	}
+	cfg.StandardParkedMaxAgeSec = &stdParkedMaxAge
+	maxParkedSlots, err := envNonNegativeIntOrDefault("MAX_PARKED_SLOTS", 16)
+	if err != nil {
+		return nil, err
+	}
+	cfg.MaxParkedSlots = &maxParkedSlots
 	return &cfg, nil
 }
 
@@ -183,13 +195,15 @@ func buildDaemonHandlers(cfg daemonRuntimeConfig) (*DaemonHandlers, error) {
 		GitOps:        gitMgr,
 	})
 	leaseMgr := lease.New(lease.Dependencies{
-		StateDir:              cfg.StateDir,
-		InstanceID:            instID,
-		DockerBin:             cfg.DockerBin,
-		CgroupParent:          cgroupParent,
-		IdleLimitSec:          cfg.IdleLimitSec,
-		EphemeralIdleLimitSec: cfg.EphemeralIdleLimitSec,
-		ConfigLoader:          cfgLoader,
+		StateDir:                cfg.StateDir,
+		InstanceID:              instID,
+		DockerBin:               cfg.DockerBin,
+		CgroupParent:            cgroupParent,
+		IdleLimitSec:            cfg.IdleLimitSec,
+		EphemeralIdleLimitSec:   cfg.EphemeralIdleLimitSec,
+		StandardParkedMaxAgeSec: cfg.StandardParkedMaxAgeSec,
+		MaxParkedSlots:          cfg.MaxParkedSlots,
+		ConfigLoader:            cfgLoader,
 		Validator:             cfgVal,
 		ProjectMgr:            projMgr,
 		Scheduler:             ramSched,
@@ -295,6 +309,33 @@ func envInt64OrDefault(key string, def int64) int64 {
 		}
 	}
 	return def
+}
+
+func envNonNegativeInt64OrDefault(key string, def int64) (int64, error) {
+	raw, ok := os.LookupEnv(key)
+	if !ok {
+		return def, nil
+	}
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return def, nil
+	}
+	parsed, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || parsed < 0 {
+		return 0, contracts.NewError(contracts.ErrInvalidArgument, fmt.Sprintf("invalid %s %q: must be a non-negative integer", key, raw))
+	}
+	return parsed, nil
+}
+
+func envNonNegativeIntOrDefault(key string, def int) (int, error) {
+	v, err := envNonNegativeInt64OrDefault(key, int64(def))
+	if err != nil {
+		return 0, err
+	}
+	if v > math.MaxInt {
+		return 0, contracts.NewError(contracts.ErrInvalidArgument, fmt.Sprintf("invalid %s %d: overflows int", key, v))
+	}
+	return int(v), nil
 }
 
 type dcContainerRAMReader struct {

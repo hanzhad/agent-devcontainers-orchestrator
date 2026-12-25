@@ -34,12 +34,15 @@ import (
 )
 
 const (
-	defaultIdleLimitSec          int64 = 7200
-	defaultEphemeralIdleLimitSec int64 = 900
-	defaultSlotMemoryBytes       int64 = 2 * 1024 * 1024 * 1024
-	defaultFastCleanInterval           = 30 * time.Second
-	defaultSlowCleanInterval           = 1 * time.Hour
-	fastCleanCPUTreshold               = 5.0
+	defaultIdleLimitSec            int64 = 7200
+	defaultEphemeralIdleLimitSec   int64 = 900
+	defaultStandardParkedMaxAgeSec int64 = 259200
+	defaultMaxParkedSlots          int   = 16
+	defaultSlotMemoryBytes         int64 = 2 * 1024 * 1024 * 1024
+	defaultFastCleanInterval             = 30 * time.Second
+	defaultSlowCleanInterval             = 1 * time.Hour
+	archiveFailedStopTimeout             = 15 * time.Second
+	fastCleanCPUTreshold                 = 5.0
 )
 
 // LabeledContainer describes a Docker container carrying agent-devcontainer labels.
@@ -126,11 +129,13 @@ type instanceIDSetter interface {
 
 // Dependencies wires all orchestrator subsystems into the Lease Manager.
 type Dependencies struct {
-	StateDir              string
-	InstanceID            string
-	IdleLimitSec          int64
-	EphemeralIdleLimitSec int64
-	ConfigLoader          contracts.ConfigLoader
+	StateDir                string
+	InstanceID              string
+	IdleLimitSec            int64
+	EphemeralIdleLimitSec   int64
+	StandardParkedMaxAgeSec *int64
+	MaxParkedSlots          *int
+	ConfigLoader            contracts.ConfigLoader
 	Validator             contracts.ConfigValidator
 	ProjectMgr            contracts.ProjectManager
 	Scheduler             contracts.RAMScheduler
@@ -159,12 +164,14 @@ type internalLeaseToken struct {
 
 // Manager implements contracts.LeaseManager and exposes telemetry and operator controls.
 type Manager struct {
-	deps                  Dependencies
-	instanceID            string
-	idleLimitSec          int64
-	ephemeralIdleLimitSec int64
-	fastInterval          time.Duration
-	slowInterval          time.Duration
+	deps                    Dependencies
+	instanceID              string
+	idleLimitSec            int64
+	ephemeralIdleLimitSec   int64
+	standardParkedMaxAgeSec int64
+	maxParkedSlots          int
+	fastInterval            time.Duration
+	slowInterval            time.Duration
 
 	mu             sync.Mutex
 	slots          map[string]*contracts.LeaseRecord
@@ -223,14 +230,24 @@ func New(deps Dependencies) *Manager {
 	if slowInt <= 0 {
 		slowInt = defaultSlowCleanInterval
 	}
+	stdParkedMaxAgeSec := defaultStandardParkedMaxAgeSec
+	if deps.StandardParkedMaxAgeSec != nil && *deps.StandardParkedMaxAgeSec >= 0 {
+		stdParkedMaxAgeSec = *deps.StandardParkedMaxAgeSec
+	}
+	maxParkedSlots := defaultMaxParkedSlots
+	if deps.MaxParkedSlots != nil && *deps.MaxParkedSlots >= 0 {
+		maxParkedSlots = *deps.MaxParkedSlots
+	}
 
 	m := &Manager{
-		deps:                  deps,
-		instanceID:            instID,
-		idleLimitSec:          deps.IdleLimitSec,
-		ephemeralIdleLimitSec: deps.EphemeralIdleLimitSec,
-		fastInterval:          fastInt,
-		slowInterval:          slowInt,
+		deps:                    deps,
+		instanceID:              instID,
+		idleLimitSec:            deps.IdleLimitSec,
+		ephemeralIdleLimitSec:   deps.EphemeralIdleLimitSec,
+		standardParkedMaxAgeSec: stdParkedMaxAgeSec,
+		maxParkedSlots:          maxParkedSlots,
+		fastInterval:            fastInt,
+		slowInterval:            slowInt,
 		slots:                 make(map[string]*contracts.LeaseRecord),
 		leaseTokens:           make(map[string]internalLeaseToken),
 		wakingProfiles:        make(map[string]*contracts.ProjectProfile),
@@ -320,7 +337,7 @@ func (m *Manager) ReconcileStartup(ctx context.Context) error {
 			switch rec.State {
 			case contracts.SlotStateActive, contracts.SlotStateParked:
 				exists := true
-				if rec.State == contracts.SlotStateActive && rec.PrimaryContainerID != "" && m.deps.DockerInspect != nil {
+				if rec.PrimaryContainerID != "" && m.deps.DockerInspect != nil {
 					ex, exErr := m.deps.DockerInspect.ContainerExists(ctx, rec.PrimaryContainerID)
 					if exErr == nil {
 						exists = ex
@@ -354,7 +371,9 @@ func (m *Manager) ReconcileStartup(ctx context.Context) error {
 					m.mu.Lock()
 					m.slots[rec.SlotID] = &rec
 					m.mu.Unlock()
-					_ = m.persistLease(&rec)
+					if pErr := m.persistLease(&rec); pErr != nil {
+						fmt.Fprintf(os.Stderr, "lease warning: persistLease(%s) in ReconcileStartup: %v\n", rec.SlotID, pErr)
+					}
 					if rec.State == contracts.SlotStateActive {
 						m.syncGatewayGitPolicy(ctx, rec.SlotID, rec.Profile, rec.Repos)
 					} else {
@@ -370,8 +389,35 @@ func (m *Manager) ReconcileStartup(ctx context.Context) error {
 					if rec.GatewayContainerID != "" {
 						liveContainers[rec.GatewayContainerID] = true
 					}
+				} else if isProtectedParkedRecord(&rec) {
+					// Protect dirty or failure/recovery-marked non-ephemeral slots (both active and parked)
+					// whose container vanished: never delete their workspace volume; transition/keep parked and mark live.
+					m.clearSlotCredentials(rec.SlotID)
+					if rec.State != contracts.SlotStateParked && contracts.CanTransition(rec.State, contracts.SlotStateParked) {
+						rec.State = contracts.SlotStateParked
+					}
+					if rec.Reason != "archive_failed" {
+						rec.Reason = "container_vanished"
+					}
+					if rec.ParkedAt == nil {
+						now := time.Now().UTC()
+						rec.ParkedAt = &now
+					}
+					m.mu.Lock()
+					m.slots[rec.SlotID] = &rec
+					m.mu.Unlock()
+					if pErr := m.persistLease(&rec); pErr != nil {
+						fmt.Fprintf(os.Stderr, "lease warning: persistLease(%s) on container_vanished: %v\n", rec.SlotID, pErr)
+					}
+					liveSlotIDs[rec.SlotID] = true
+					if rec.NetworkName != "" {
+						liveNetworks[rec.NetworkName] = true
+					}
+					if rec.GatewayContainerID != "" {
+						liveContainers[rec.GatewayContainerID] = true
+					}
 				} else {
-					// Vanished container: transition to evicting -> removed and clean residual resources.
+					// Vanished container on clean or ephemeral slot: transition to evicting -> removed and clean residual resources.
 					if contracts.CanTransition(rec.State, contracts.SlotStateEvicting) {
 						rec.State = contracts.SlotStateEvicting
 						_ = m.persistLease(&rec)
@@ -383,8 +429,41 @@ func (m *Manager) ReconcileStartup(ctx context.Context) error {
 					_ = os.Remove(leasePath)
 				}
 
+			case contracts.SlotStateEvicting:
+				if !rec.Ephemeral {
+					// Recover crashed evicting non-ephemeral slot to parked without deleting volume.
+					stopCtx, cancel := context.WithTimeout(ctx, archiveFailedStopTimeout)
+					_ = m.stopSlotContainers(stopCtx, &rec)
+					cancel()
+					m.clearSlotCredentials(rec.SlotID)
+					if contracts.CanTransition(rec.State, contracts.SlotStateParked) {
+						rec.State = contracts.SlotStateParked
+					}
+					rec.Reason = "evict_interrupted"
+					if rec.ParkedAt == nil {
+						now := time.Now().UTC()
+						rec.ParkedAt = &now
+					}
+					m.mu.Lock()
+					m.slots[rec.SlotID] = &rec
+					m.mu.Unlock()
+					if pErr := m.persistLease(&rec); pErr != nil {
+						fmt.Fprintf(os.Stderr, "lease warning: persistLease(%s) on evict_interrupted: %v\n", rec.SlotID, pErr)
+					}
+					liveSlotIDs[rec.SlotID] = true
+					if rec.NetworkName != "" {
+						liveNetworks[rec.NetworkName] = true
+					}
+					if rec.GatewayContainerID != "" {
+						liveContainers[rec.GatewayContainerID] = true
+					}
+				} else {
+					m.cleanupSlotResources(ctx, &rec, true)
+					_ = os.Remove(leasePath)
+				}
+
 			default:
-				// Stale creating, failed, releasing, evicting, or removed lease from previous crash.
+				// Stale creating, failed, releasing, or removed lease from previous crash.
 				m.cleanupSlotResources(ctx, &rec, true)
 				_ = os.Remove(leasePath)
 			}
@@ -1216,6 +1295,7 @@ func (m *Manager) tryReuseWarmSlotOnce(ctx context.Context, projectKey, holder s
 		sessionSHA256: cur.SessionSHA256,
 	}
 	cur.LastActivityAt = time.Now().UTC()
+	cur.ParkedAt = nil
 	cur.Repos = candidate.Repos
 	cur.Reason = ""
 	cp := *cur
@@ -1331,7 +1411,7 @@ func (m *Manager) reserveSlotWithQuotaWait(
 		evictTarget := m.popEvictableSlotLocked()
 		if evictTarget != nil {
 			m.mu.Unlock()
-			m.evictClaimedSlot(ctx, evictTarget)
+			_ = m.evictClaimedSlot(ctx, evictTarget)
 			continue
 		}
 
@@ -1530,9 +1610,11 @@ func (m *Manager) Park(ctx context.Context, req contracts.ParkRequest) (*contrac
 	if !contracts.CanTransition(cur.State, contracts.SlotStateParked) {
 		return nil, contracts.NewError(contracts.ErrInvalidState, fmt.Sprintf("cannot park slot in state %s", cur.State))
 	}
+	now := time.Now().UTC()
 	cur.State = contracts.SlotStateParked
 	cur.Reason = req.Reason
-	cur.LastActivityAt = time.Now().UTC()
+	cur.ParkedAt = &now
+	cur.LastActivityAt = now
 	delete(m.leaseTokens, cur.SlotID)
 	if err := m.persistLease(cur); err != nil {
 		return nil, err
@@ -1699,6 +1781,7 @@ func (m *Manager) Resume(ctx context.Context, req contracts.ResumeRequest) (*con
 			sessionSHA256: cur.SessionSHA256,
 		}
 		cur.LastActivityAt = time.Now().UTC()
+		cur.ParkedAt = nil
 		cur.Reason = ""
 		cp := *cur
 		_ = m.persistLease(cur)
@@ -2257,6 +2340,7 @@ func (m *Manager) GetSlot(slotID string) (*contracts.LeaseRecord, bool) {
 		return nil, false
 	}
 	cp := *rec
+	cp.ParkedAt = copyTimePtr(rec.ParkedAt)
 	cp.DiffersFromRemote = copyBoolPtr(rec.DiffersFromRemote)
 	cp.AllowedHosts = append([]string(nil), rec.AllowedHosts...)
 	cp.DataVolumes = append([]string(nil), rec.DataVolumes...)
@@ -2272,7 +2356,9 @@ func (m *Manager) TouchActivity(slotID string) {
 	defer m.mu.Unlock()
 	if rec, ok := m.slots[slotID]; ok {
 		rec.LastActivityAt = time.Now().UTC()
-		_ = m.persistLease(rec)
+		if err := m.persistLease(rec); err != nil {
+			fmt.Fprintf(os.Stderr, "lease warning: persistLease(%s) in TouchActivity: %v\n", slotID, err)
+		}
 	}
 }
 
@@ -2411,8 +2497,76 @@ func (m *Manager) EphemeralIdleLimitSec() int64 {
 	return m.ephemeralIdleLimitSec
 }
 
-// RunFastCleanOnce inspects active slots for idleness, checks CPU <= 5% and 0 active execs,
-// archives non-ephemeral dirty slots via Rescue.ArchiveSlot, and tears down evicted slots.
+// StandardParkedMaxAgeSec returns the configured max age in seconds for parked standard slots (0 disables).
+func (m *Manager) StandardParkedMaxAgeSec() int64 {
+	return m.standardParkedMaxAgeSec
+}
+
+// MaxParkedSlots returns the configured max parked slot count before Pass 3 cleanup (0 disables).
+func (m *Manager) MaxParkedSlots() int {
+	return m.maxParkedSlots
+}
+
+func isRepoDirty(r contracts.RepoStatus) bool {
+	return r.Mode == contracts.RepoModeRW &&
+		(r.Dirty || r.Untracked != 0 || r.Ahead != 0 ||
+			(!r.HasRemote && (!r.Delivered || (r.Branch != "" && r.Branch != "main"))))
+}
+
+func isRecordDirty(rec *contracts.LeaseRecord) bool {
+	if rec == nil {
+		return false
+	}
+	for _, r := range rec.Repos {
+		if isRepoDirty(r) {
+			return true
+		}
+	}
+	return false
+}
+
+func isProtectedFailureReason(reason string) bool {
+	switch reason {
+	case "archive_failed", "container_vanished", "evict_interrupted":
+		return true
+	default:
+		return false
+	}
+}
+
+func isProtectedParkedRecord(rec *contracts.LeaseRecord) bool {
+	if rec == nil || rec.Ephemeral {
+		return false
+	}
+	return isRecordDirty(rec) || isProtectedFailureReason(rec.Reason)
+}
+
+func parkedSince(rec *contracts.LeaseRecord) time.Time {
+	if rec == nil {
+		return time.Time{}
+	}
+	if rec.ParkedAt != nil && !rec.ParkedAt.IsZero() {
+		return *rec.ParkedAt
+	}
+	if !rec.LastActivityAt.IsZero() {
+		return rec.LastActivityAt
+	}
+	return rec.CreatedAt
+}
+
+func copyTimePtr(t *time.Time) *time.Time {
+	if t == nil {
+		return nil
+	}
+	cp := *t
+	return &cp
+}
+
+// RunFastCleanOnce runs two cleanup passes:
+//   - Pass 2: inspects idle active slots (CPU <= 5% and 0 active execs); evicts clean or ephemeral slots,
+//     and parks dirty non-ephemeral standard slots with ParkedAt set.
+//   - Pass 3: enforces STANDARD_PARKED_MAX_AGE_SEC and MAX_PARKED_SLOTS on parked slots,
+//     re-verifying activeExecs == 0 under lock and prioritizing clean slots before dirty slots.
 func (m *Manager) RunFastCleanOnce(ctx context.Context) (int, error) {
 	m.cleanerMu.Lock()
 	m.cleaners.Fast.Running = true
@@ -2430,7 +2584,7 @@ func (m *Manager) RunFastCleanOnce(ctx context.Context) (int, error) {
 	m.mu.Lock()
 	var candidates []*contracts.LeaseRecord
 	for _, rec := range m.slots {
-		// Fast clean skips creating, releasing, evicting, parked, failed, removed.
+		// Pass 2 inspects only active idle slots with 0 active execs.
 		if rec.State != contracts.SlotStateActive {
 			continue
 		}
@@ -2445,6 +2599,7 @@ func (m *Manager) RunFastCleanOnce(ctx context.Context) (int, error) {
 			continue
 		}
 		cp := *rec
+		cp.ParkedAt = copyTimePtr(rec.ParkedAt)
 		cp.Repos = append([]contracts.RepoStatus(nil), rec.Repos...)
 		candidates = append(candidates, &cp)
 	}
@@ -2453,6 +2608,7 @@ func (m *Manager) RunFastCleanOnce(ctx context.Context) (int, error) {
 	evicted := 0
 	var lastErr string
 
+	// Pass 2: idle active slots.
 	for _, cand := range candidates {
 		if ctx.Err() != nil {
 			break
@@ -2466,7 +2622,69 @@ func (m *Manager) RunFastCleanOnce(ctx context.Context) (int, error) {
 			}
 		}
 
-		// Re-verify under lock that slot is still active, idle, and has 0 active execs.
+		// Re-inspect Git cleanliness for non-ephemeral repo-backed slots before deciding evict vs park.
+		dirty := false
+		if !cand.Ephemeral {
+			dirty = isRecordDirty(cand)
+			if len(cand.Repos) > 0 && m.deps.GitOps != nil {
+				inspected, inspErr := m.deps.GitOps.InspectSlotRepos(contracts.WithRemoteUser(ctx, cand.RemoteUser), cand.SlotID, cand.Repos, "")
+				if inspErr == nil {
+					cand.Repos = inspected
+					dirty = isRecordDirty(cand)
+				} else {
+					// Fail-closed: treat non-ephemeral repo-backed slot as dirty when inspection fails.
+					dirty = true
+				}
+			}
+		}
+
+		if cand.Ephemeral || !dirty {
+			// Clean or ephemeral: evict.
+			m.mu.Lock()
+			cur, ok := m.slots[cand.SlotID]
+			if !ok || cur.State != contracts.SlotStateActive || m.activeExecs[cand.SlotID] != 0 {
+				m.mu.Unlock()
+				continue
+			}
+			limit := cur.IdleLimitSec
+			if limit <= 0 {
+				limit = m.idleLimitSec
+			}
+			if time.Since(cur.LastActivityAt) <= time.Duration(limit)*time.Second {
+				m.mu.Unlock()
+				continue
+			}
+			if !contracts.CanTransition(cur.State, contracts.SlotStateEvicting) {
+				m.mu.Unlock()
+				continue
+			}
+			cur.State = contracts.SlotStateEvicting
+			if len(cand.Repos) > 0 {
+				cur.Repos = append([]contracts.RepoStatus(nil), cand.Repos...)
+			}
+			if pErr := m.persistLease(cur); pErr != nil {
+				fmt.Fprintf(os.Stderr, "lease warning: persistLease(%s) in RunFastCleanOnce pass 2: %v\n", cur.SlotID, pErr)
+				lastErr = pErr.Error()
+			}
+			snap := *cur
+			snap.ParkedAt = copyTimePtr(cur.ParkedAt)
+			snap.Repos = append([]contracts.RepoStatus(nil), cur.Repos...)
+			m.mu.Unlock()
+
+			m.clearSlotCredentials(snap.SlotID)
+			if err := m.archiveAndTeardown(ctx, &snap); err != nil {
+				lastErr = err.Error()
+				if pErr := m.rollbackEvictingToParked(snap.SlotID, snap.Repos, "archive_failed"); pErr != nil {
+					lastErr = pErr.Error()
+				}
+				continue
+			}
+			m.finalizeEvictedSlot(snap.SlotID)
+			evicted++
+			continue
+		}
+
+		// Dirty non-ephemeral standard slot: park with ParkedAt instead of deleting.
 		m.mu.Lock()
 		cur, ok := m.slots[cand.SlotID]
 		if !ok || cur.State != contracts.SlotStateActive || m.activeExecs[cand.SlotID] != 0 {
@@ -2481,32 +2699,142 @@ func (m *Manager) RunFastCleanOnce(ctx context.Context) (int, error) {
 			m.mu.Unlock()
 			continue
 		}
+		if !contracts.CanTransition(cur.State, contracts.SlotStateParked) {
+			m.mu.Unlock()
+			continue
+		}
+		m.activeExecs[cand.SlotID]++
+		snap := *cur
+		snap.ParkedAt = copyTimePtr(cur.ParkedAt)
+		snap.Repos = append([]contracts.RepoStatus(nil), cur.Repos...)
+		m.mu.Unlock()
+
+		stopErr := m.stopSlotContainers(ctx, &snap)
+		m.mu.Lock()
+		if m.activeExecs[cand.SlotID] <= 1 {
+			delete(m.activeExecs, cand.SlotID)
+		} else {
+			m.activeExecs[cand.SlotID]--
+		}
+		if stopErr != nil {
+			m.mu.Unlock()
+			lastErr = stopErr.Error()
+			continue
+		}
+		if cur2, exists := m.slots[cand.SlotID]; exists && contracts.CanTransition(cur2.State, contracts.SlotStateParked) {
+			parkNow := time.Now().UTC()
+			cur2.State = contracts.SlotStateParked
+			cur2.Reason = "idle_dirty"
+			cur2.ParkedAt = &parkNow
+			cur2.LastActivityAt = parkNow
+			if len(cand.Repos) > 0 {
+				cur2.Repos = append([]contracts.RepoStatus(nil), cand.Repos...)
+			}
+			delete(m.leaseTokens, cur2.SlotID)
+			if pErr := m.persistLease(cur2); pErr != nil {
+				fmt.Fprintf(os.Stderr, "lease warning: persistLease(%s) on idle park: %v\n", cur2.SlotID, pErr)
+				lastErr = pErr.Error()
+			}
+		}
+		m.mu.Unlock()
+		m.notifyWaiters()
+	}
+
+	// Pass 3: enforce STANDARD_PARKED_MAX_AGE_SEC and MAX_PARKED_SLOTS on parked slots.
+	type parkedCandidate struct {
+		slotID string
+		dirty  bool
+		since  time.Time
+	}
+	pass3Now := time.Now().UTC()
+	m.mu.Lock()
+	totalParked := 0
+	var ageExpired []parkedCandidate
+	var remaining []parkedCandidate
+	for _, rec := range m.slots {
+		if rec.State != contracts.SlotStateParked {
+			continue
+		}
+		totalParked++
+		if m.activeExecs[rec.SlotID] != 0 {
+			continue
+		}
+		since := parkedSince(rec)
+		cand := parkedCandidate{
+			slotID: rec.SlotID,
+			dirty:  isProtectedParkedRecord(rec),
+			since:  since,
+		}
+		if m.standardParkedMaxAgeSec > 0 && pass3Now.Sub(since) > time.Duration(m.standardParkedMaxAgeSec)*time.Second {
+			ageExpired = append(ageExpired, cand)
+		} else {
+			remaining = append(remaining, cand)
+		}
+	}
+	m.mu.Unlock()
+
+	sortParked := func(list []parkedCandidate) {
+		sort.Slice(list, func(i, j int) bool {
+			if list[i].dirty != list[j].dirty {
+				return !list[i].dirty // clean before dirty
+			}
+			if !list[i].since.Equal(list[j].since) {
+				return list[i].since.Before(list[j].since) // oldest first
+			}
+			return list[i].slotID < list[j].slotID
+		})
+	}
+	sortParked(ageExpired)
+	sortParked(remaining)
+
+	pass3Targets := make([]parkedCandidate, 0, len(ageExpired))
+	pass3Targets = append(pass3Targets, ageExpired...)
+	if m.maxParkedSlots > 0 {
+		remainingAfterAge := totalParked - len(ageExpired)
+		if remainingAfterAge > m.maxParkedSlots {
+			excess := remainingAfterAge - m.maxParkedSlots
+			if excess > len(remaining) {
+				excess = len(remaining)
+			}
+			pass3Targets = append(pass3Targets, remaining[:excess]...)
+		}
+	}
+	sortParked(pass3Targets)
+
+	for _, target := range pass3Targets {
+		if ctx.Err() != nil {
+			break
+		}
+		// Re-verify under lock that slot is still parked and has activeExecs == 0.
+		m.mu.Lock()
+		cur, ok := m.slots[target.slotID]
+		if !ok || cur.State != contracts.SlotStateParked || m.activeExecs[target.slotID] != 0 {
+			m.mu.Unlock()
+			continue
+		}
 		if !contracts.CanTransition(cur.State, contracts.SlotStateEvicting) {
 			m.mu.Unlock()
 			continue
 		}
 		cur.State = contracts.SlotStateEvicting
-		_ = m.persistLease(cur)
+		if pErr := m.persistLease(cur); pErr != nil {
+			fmt.Fprintf(os.Stderr, "lease warning: persistLease(%s) in RunFastCleanOnce pass 3: %v\n", cur.SlotID, pErr)
+			lastErr = pErr.Error()
+		}
 		snap := *cur
+		snap.ParkedAt = copyTimePtr(cur.ParkedAt)
 		snap.Repos = append([]contracts.RepoStatus(nil), cur.Repos...)
 		m.mu.Unlock()
 
 		m.clearSlotCredentials(snap.SlotID)
 		if err := m.archiveAndTeardown(ctx, &snap); err != nil {
 			lastErr = err.Error()
-		}
-
-		m.mu.Lock()
-		if cur2, exists := m.slots[snap.SlotID]; exists {
-			if contracts.CanTransition(cur2.State, contracts.SlotStateRemoved) {
-				cur2.State = contracts.SlotStateRemoved
+			if pErr := m.rollbackEvictingToParked(snap.SlotID, snap.Repos, "archive_failed"); pErr != nil {
+				lastErr = pErr.Error()
 			}
-			delete(m.slots, snap.SlotID)
-			delete(m.leaseTokens, snap.SlotID)
+			continue
 		}
-		m.mu.Unlock()
-		m.removeLeaseFile(snap.SlotID)
-		m.notifyWaiters()
+		m.finalizeEvictedSlot(snap.SlotID)
 		evicted++
 	}
 
@@ -2544,50 +2872,88 @@ func (m *Manager) RunSlowCleanOnce(ctx context.Context) (int, error) {
 	return cleaned, err
 }
 
+func (m *Manager) rollbackEvictingToParked(slotID string, repos []contracts.RepoStatus, reason string) error {
+	now := time.Now().UTC()
+	m.mu.Lock()
+	cur, exists := m.slots[slotID]
+	if !exists {
+		m.mu.Unlock()
+		return nil
+	}
+	if contracts.CanTransition(cur.State, contracts.SlotStateParked) {
+		cur.State = contracts.SlotStateParked
+	}
+	cur.Reason = reason
+	cur.ParkedAt = &now
+	cur.LastActivityAt = now
+	if len(repos) > 0 {
+		cur.Repos = append([]contracts.RepoStatus(nil), repos...)
+	}
+	delete(m.leaseTokens, slotID)
+	persistErr := m.persistLease(cur)
+	m.mu.Unlock()
+	if persistErr != nil {
+		fmt.Fprintf(os.Stderr, "lease warning: persistLease(%s) on rollback to parked: %v\n", slotID, persistErr)
+	}
+	m.notifyWaiters()
+	return persistErr
+}
+
+func (m *Manager) finalizeEvictedSlot(slotID string) {
+	m.mu.Lock()
+	if cur, exists := m.slots[slotID]; exists {
+		if contracts.CanTransition(cur.State, contracts.SlotStateRemoved) {
+			cur.State = contracts.SlotStateRemoved
+		}
+		delete(m.slots, slotID)
+		delete(m.leaseTokens, slotID)
+	}
+	m.mu.Unlock()
+	m.removeLeaseFile(slotID)
+	m.notifyWaiters()
+}
+
 func (m *Manager) archiveAndTeardown(ctx context.Context, snap *contracts.LeaseRecord) error {
-	var archiveErr error
-	if !snap.Ephemeral && m.deps.Rescue != nil {
+	if snap == nil {
+		return nil
+	}
+	if !snap.Ephemeral && m.deps.Rescue != nil && len(snap.Repos) > 0 {
 		needsArchive := true
-		if m.deps.GitOps != nil && len(snap.Repos) != 0 {
+		if m.deps.GitOps != nil {
 			inspected, err := m.deps.GitOps.InspectSlotRepos(contracts.WithRemoteUser(ctx, snap.RemoteUser), snap.SlotID, snap.Repos, "")
 			if err == nil {
 				snap.Repos = inspected
-				dirty := false
-				for _, r := range inspected {
-					if r.Mode == contracts.RepoModeRW && (r.Dirty || r.Untracked != 0 || r.Ahead != 0 || (!r.HasRemote && (!r.Delivered || (r.Branch != "" && r.Branch != "main")))) {
-						dirty = true
-						break
-					}
-				}
-				needsArchive = dirty
+				needsArchive = isRecordDirty(snap)
 			}
 		}
 		if needsArchive {
 			if _, err := m.deps.Rescue.ArchiveSlot(ctx, snap); err != nil {
-				archiveErr = err
+				// Never delete volume or lease on ArchiveSlot error: stop containers (15s timeout) and return error.
+				stopCtx, cancel := context.WithTimeout(context.Background(), archiveFailedStopTimeout)
+				_ = m.stopSlotContainers(stopCtx, snap)
+				cancel()
+				return err
 			}
 		}
 	}
 	m.cleanupSlotResources(ctx, snap, true)
-	return archiveErr
+	return nil
 }
 
-func (m *Manager) evictClaimedSlot(ctx context.Context, target *contracts.LeaseRecord) {
-	if target != nil {
-		m.clearSlotCredentials(target.SlotID)
+func (m *Manager) evictClaimedSlot(ctx context.Context, target *contracts.LeaseRecord) error {
+	if target == nil {
+		return nil
 	}
-	_ = m.archiveAndTeardown(ctx, target)
-	m.mu.Lock()
-	if cur, ok := m.slots[target.SlotID]; ok {
-		if contracts.CanTransition(cur.State, contracts.SlotStateRemoved) {
-			cur.State = contracts.SlotStateRemoved
+	m.clearSlotCredentials(target.SlotID)
+	if err := m.archiveAndTeardown(ctx, target); err != nil {
+		persistErr := m.rollbackEvictingToParked(target.SlotID, target.Repos, "archive_failed")
+		if persistErr != nil {
+			return fmt.Errorf("%w (rollback persistLease: %v)", err, persistErr)
 		}
-		delete(m.slots, target.SlotID)
-		delete(m.leaseTokens, target.SlotID)
+		return err
 	}
-	m.mu.Unlock()
-	m.removeLeaseFile(target.SlotID)
-	m.notifyWaiters()
+	m.finalizeEvictedSlot(target.SlotID)
+	return nil
 }
 
 func (m *Manager) popEvictableSlotLocked() *contracts.LeaseRecord {
@@ -2597,11 +2963,19 @@ func (m *Manager) popEvictableSlotLocked() *contracts.LeaseRecord {
 		if (rec.State != contracts.SlotStateActive && rec.State != contracts.SlotStateParked) || m.activeExecs[rec.SlotID] != 0 {
 			continue
 		}
+		// Protect dirty and failure/recovery-marked non-ephemeral parked slots from quota eviction.
+		if rec.State == contracts.SlotStateParked && isProtectedParkedRecord(rec) {
+			continue
+		}
 		if rec.Holder == "" {
 			if contracts.CanTransition(rec.State, contracts.SlotStateEvicting) {
 				rec.State = contracts.SlotStateEvicting
-				_ = m.persistLease(rec)
+				if pErr := m.persistLease(rec); pErr != nil {
+					fmt.Fprintf(os.Stderr, "lease warning: persistLease(%s) in popEvictableSlotLocked: %v\n", rec.SlotID, pErr)
+				}
 				cp := *rec
+				cp.ParkedAt = copyTimePtr(rec.ParkedAt)
+				cp.Repos = append([]contracts.RepoStatus(nil), rec.Repos...)
 				return &cp
 			}
 		}
@@ -2617,8 +2991,12 @@ func (m *Manager) popEvictableSlotLocked() *contracts.LeaseRecord {
 	}
 	if fallbackExpired != nil && contracts.CanTransition(fallbackExpired.State, contracts.SlotStateEvicting) {
 		fallbackExpired.State = contracts.SlotStateEvicting
-		_ = m.persistLease(fallbackExpired)
+		if pErr := m.persistLease(fallbackExpired); pErr != nil {
+			fmt.Fprintf(os.Stderr, "lease warning: persistLease(%s) in popEvictableSlotLocked: %v\n", fallbackExpired.SlotID, pErr)
+		}
 		cp := *fallbackExpired
+		cp.ParkedAt = copyTimePtr(fallbackExpired.ParkedAt)
+		cp.Repos = append([]contracts.RepoStatus(nil), fallbackExpired.Repos...)
 		return &cp
 	}
 	return nil

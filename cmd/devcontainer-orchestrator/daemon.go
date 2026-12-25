@@ -352,9 +352,11 @@ type daemonRuntimeConfig struct {
 	PoolCPULimit          float64
 	CacheMaxGB            float64
 	BuildKitMaxGB         float64
-	IdleLimitSec          int64
-	EphemeralIdleLimitSec int64
-	GitHubAPIBaseURL      string
+	IdleLimitSec            int64
+	EphemeralIdleLimitSec   int64
+	StandardParkedMaxAgeSec *int64
+	MaxParkedSlots          *int
+	GitHubAPIBaseURL        string
 }
 
 func runDaemon(ctx context.Context, args []string) error {
@@ -432,24 +434,6 @@ func runDaemonWithHandlers(ctx context.Context, socketPath string, handlers *Dae
 				case <-ticker.C:
 					discoverProjectCacheVolumes(ctx, handlers)
 					handlers.Cache.TriggerAsync(ctx)
-				}
-			}
-		}()
-	}
-	if handlers.Rescue != nil {
-		bgWG.Add(1)
-		go func() {
-			defer bgWG.Done()
-			ticker := time.NewTicker(1 * time.Hour)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case <-ticker.C:
-					if _, rErr := handlers.Rescue.RunSlowClean(ctx); rErr != nil {
-						fmt.Fprintf(os.Stderr, "daemon warning: RunSlowClean: %v\n", rErr)
-					}
 				}
 			}
 		}()

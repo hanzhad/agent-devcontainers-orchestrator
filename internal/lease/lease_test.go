@@ -835,8 +835,9 @@ func TestFastCleanRaceSafetyAndCPUGuard(t *testing.T) {
 	if _, ok := mgr.GetSlot(acqCPU.SlotID); !ok {
 		t.Fatal("high-CPU slot must not be evicted")
 	}
-	if len(rescueMgr.archived) != 1 || rescueMgr.archived[0] != "idle" {
-		t.Fatalf("expected idle non-ephemeral slot archived, got %v", rescueMgr.archived)
+	// Non-ephemeral slot with len(Repos)==0 must never invoke Rescue.ArchiveSlot.
+	if len(rescueMgr.archived) != 0 {
+		t.Fatalf("expected no archive when len(Repos)==0, got %v", rescueMgr.archived)
 	}
 
 	// Start and cleanly stop background cleaners.
@@ -1084,17 +1085,19 @@ func TestGate2LeaseFixes_CgroupSchedulerLeaseCheckAndPureLocalArchive(t *testing
 	rescueMgr := &fakeRescue{}
 	pm := project.NewManager(projectsRoot, stateDir)
 
+	parkedMaxAge := int64(1)
 	mgr := lease.New(lease.Dependencies{
-		StateDir:     stateDir,
-		IdleLimitSec: 1,
-		CgroupParent: "/agent-devcontainer",
-		ProjectMgr:   pm,
-		Scheduler:    sched,
-		Gateway:      &fakeGateway{},
-		Devcontainer: &fakeDevcontainer{},
-		Auth:         nil,
-		GitOps:       &fakeGitOpsLocalBranch{},
-		Rescue:       rescueMgr,
+		StateDir:                stateDir,
+		IdleLimitSec:            1,
+		StandardParkedMaxAgeSec: &parkedMaxAge,
+		CgroupParent:            "/agent-devcontainer",
+		ProjectMgr:              pm,
+		Scheduler:               sched,
+		Gateway:                 &fakeGateway{},
+		Devcontainer:            &fakeDevcontainer{},
+		Auth:                    nil,
+		GitOps:                  &fakeGitOpsLocalBranch{},
+		Rescue:                  rescueMgr,
 	})
 
 	_, err := mgr.Acquire(ctx, contracts.AcquireRequest{
@@ -1130,14 +1133,24 @@ func TestGate2LeaseFixes_CgroupSchedulerLeaseCheckAndPureLocalArchive(t *testing
 		t.Fatalf("expected LeaseCheck with project label 'demo' to succeed, got (%+v, %v)", chk, err)
 	}
 
-	// FastClean archives pure-local repo on non-main branch even when Ahead==0 and Dirty==false.
+	// FastClean Pass 2 parks dirty pure-local non-main branch slot with ParkedAt,
+	// then Pass 3 archives and evicts it once StandardParkedMaxAgeSec elapses.
 	time.Sleep(1100 * time.Millisecond)
 	evicted, err := mgr.RunFastCleanOnce(ctx)
+	if err != nil || evicted != 0 {
+		t.Fatalf("expected Pass 2 to park dirty pure-local slot (evicted=0), got evicted=%d err=%v", evicted, err)
+	}
+	parkedRec, ok := mgr.GetSlot("slot-g2")
+	if !ok || parkedRec.State != contracts.SlotStateParked || parkedRec.ParkedAt == nil {
+		t.Fatalf("expected slot-g2 parked with ParkedAt set, got ok=%v rec=%+v", ok, parkedRec)
+	}
+	time.Sleep(1100 * time.Millisecond)
+	evicted, err = mgr.RunFastCleanOnce(ctx)
 	if err != nil || evicted != 1 {
-		t.Fatalf("expected 1 evicted slot, got evicted=%d err=%v", evicted, err)
+		t.Fatalf("expected Pass 3 to evict aged parked slot, got evicted=%d err=%v", evicted, err)
 	}
 	if len(rescueMgr.archived) != 1 || rescueMgr.archived[0] != "slot-g2" {
-		t.Fatalf("expected pure-local branch slot archived on FastClean, got %v", rescueMgr.archived)
+		t.Fatalf("expected pure-local branch slot archived on FastClean Pass 3, got %v", rescueMgr.archived)
 	}
 }
 
