@@ -98,6 +98,10 @@ func (f *quiesceFakeLeaseMgr) Exec(ctx context.Context, req contracts.ExecReques
 	}, nil
 }
 
+func (f *quiesceFakeLeaseMgr) Renew(_ context.Context, req contracts.RenewRequest) (*contracts.RenewResponse, error) {
+	return &contracts.RenewResponse{SlotID: req.SlotID, State: contracts.SlotStateActive, SlotClass: contracts.SlotClassDedicated}, nil
+}
+
 func (f *quiesceFakeLeaseMgr) LeaseCheck(_ context.Context, req contracts.LeaseCheckRequest) (*contracts.LeaseCheckResponse, error) {
 	f.checkCalls.Add(1)
 	return &contracts.LeaseCheckResponse{

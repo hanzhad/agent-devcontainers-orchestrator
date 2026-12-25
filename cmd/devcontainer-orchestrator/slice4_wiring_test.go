@@ -75,6 +75,11 @@ func (f *recordingLeaseMgr) Resume(_ context.Context, req contracts.ResumeReques
 	}, nil
 }
 
+func (f *recordingLeaseMgr) Renew(_ context.Context, req contracts.RenewRequest) (*contracts.RenewResponse, error) {
+	f.record("renew")
+	return &contracts.RenewResponse{SlotID: req.SlotID, State: contracts.SlotStateActive, SlotClass: contracts.SlotClassDedicated}, nil
+}
+
 func (f *recordingLeaseMgr) Exec(_ context.Context, req contracts.ExecRequest) (*contracts.ExecResponse, error) {
 	return &contracts.ExecResponse{SlotID: req.SlotID}, nil
 }
