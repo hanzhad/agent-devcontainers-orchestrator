@@ -310,7 +310,7 @@ func TestProxyAllowlistControlAndForwarder(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go serveTCPForwarder(ctx, fwdLn, strings.TrimPrefix(backend.URL, "http://"))
+	go serveTCPForwarder(ctx, fwdLn, strings.TrimPrefix(backend.URL, "http://"), nil)
 
 	resp, err := http.Get("http://" + fwdLn.Addr().String())
 	if err != nil {

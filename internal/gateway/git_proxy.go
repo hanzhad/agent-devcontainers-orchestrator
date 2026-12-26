@@ -121,9 +121,10 @@ type gitReverseProxy struct {
 	transport       http.RoundTripper
 	apiTransport    http.RoundTripper
 	lookup          func(ctx context.Context, host string) ([]net.IPAddr, error)
+	activity        *activityTracker
 }
 
-func newGitReverseProxy(cfg ProxyConfig, policy *gitPolicyStore, lookup func(ctx context.Context, host string) ([]net.IPAddr, error)) (*gitReverseProxy, error) {
+func newGitReverseProxy(cfg ProxyConfig, policy *gitPolicyStore, lookup func(ctx context.Context, host string) ([]net.IPAddr, error), activity *activityTracker) (*gitReverseProxy, error) {
 	rawBase := strings.TrimRight(strings.TrimSpace(cfg.GitUpstreamBaseURL), "/")
 	if rawBase == "" {
 		rawBase = defaultGitUpstreamBaseURL
@@ -174,6 +175,7 @@ func newGitReverseProxy(cfg ProxyConfig, policy *gitPolicyStore, lookup func(ctx
 		transport:       tr,
 		apiTransport:    apiTr,
 		lookup:          lookup,
+		activity:        activity,
 	}, nil
 }
 
@@ -236,6 +238,7 @@ func (p *gitReverseProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	targetRepo := owner + "/" + strings.TrimSuffix(repo, ".git")
+	p.activity.RecordRequest()
 	token, err := p.tokenFetcher(r.Context(), targetRepo)
 	if err != nil {
 		http.Error(w, "git authentication failed: "+redactSecret(err.Error(), token), http.StatusBadGateway)
@@ -430,6 +433,7 @@ func (p *gitReverseProxy) serveGitHubAPI(w http.ResponseWriter, r *http.Request)
 	if route.isRepoScoped {
 		targetRepo = route.owner + "/" + strings.TrimSuffix(route.repo, ".git")
 	}
+	p.activity.RecordRequest()
 	token, err := p.tokenFetcher(r.Context(), targetRepo)
 	if err != nil {
 		writeAPIErrorJSON(w, http.StatusBadGateway, "github API authentication failed: "+redactSecret(err.Error(), token))

@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/hanzhad/agent-devcontainers-orchestrator/internal/contracts"
 )
@@ -333,13 +334,15 @@ func (m *Manager) StartGateway(ctx context.Context, slotID string, allowedDomain
 	containerAllowlistPath := "/run/gateway/allowed_hosts.json"
 	containerGitPolicyPath := "/run/gateway/" + gitPolicyFileName
 	containerTokenSockPath := "/run/gateway-auth/" + tokenSocketFileName
+	var containerAuthDir string
 	if gwDir != "" {
 		mountSrc, containerDir := m.resolveGatewayMountDir(ctx, gwDir, "/run/gateway")
 		containerAllowlistPath = path.Join(containerDir, "allowed_hosts.json")
 		containerGitPolicyPath = path.Join(containerDir, gitPolicyFileName)
 		args = append(args, "-v", fmt.Sprintf("%s:/run/gateway:ro", mountSrc))
 
-		authMountSrc, containerAuthDir := m.resolveGatewayMountDir(ctx, authDir, "/run/gateway-auth")
+		var authMountSrc string
+		authMountSrc, containerAuthDir = m.resolveGatewayMountDir(ctx, authDir, "/run/gateway-auth")
 		containerTokenSockPath = path.Join(containerAuthDir, tokenSocketFileName)
 		args = append(args, "-v", fmt.Sprintf("%s:/run/gateway-auth:rw", authMountSrc))
 	}
@@ -363,6 +366,9 @@ func (m *Manager) StartGateway(ctx context.Context, slotID string, allowedDomain
 			"--git-policy-file", containerGitPolicyPath,
 			"--git-token-socket", containerTokenSockPath,
 		)
+	}
+	if authDir != "" {
+		args = append(args, "--activity-file", path.Join(containerAuthDir, activityFileName))
 	}
 	for _, fp := range forwardPorts {
 		if fp.Port > 0 && fp.Port <= 65535 {
@@ -433,6 +439,9 @@ func (m *Manager) PauseGateway(ctx context.Context, slotID string) error {
 		return contracts.NewError(contracts.ErrInvalidArgument, "slotID is required")
 	}
 	m.StopTokenBroker(slotID)
+	if m.cfg.StateDir != "" {
+		_ = os.Remove(filepath.Join(m.cfg.StateDir, "gateway", slotID, "auth", activityFileName))
+	}
 	gwName := ContainerName(slotID)
 	netName := NetworkName(slotID)
 	if _, stderr, err := m.cfg.Runner.Run(ctx, m.cfg.DockerBin, "stop", gwName); err != nil {
@@ -582,6 +591,27 @@ func (m *Manager) StopGateway(ctx context.Context, slotID string) error {
 		_ = os.RemoveAll(filepath.Join(m.cfg.StateDir, "gateway", slotID))
 	}
 	return nil
+}
+
+// LastGatewayActivity returns the last allowed gateway traffic timestamp for slotID.
+func (m *Manager) LastGatewayActivity(slotID string) (time.Time, bool) {
+	if strings.TrimSpace(slotID) == "" || m.cfg.StateDir == "" {
+		return time.Time{}, false
+	}
+	actPath := filepath.Join(m.cfg.StateDir, "gateway", slotID, "auth", activityFileName)
+	raw, err := os.ReadFile(actPath)
+	if err != nil {
+		return time.Time{}, false
+	}
+	s := strings.TrimSpace(string(raw))
+	if s == "" {
+		return time.Time{}, false
+	}
+	ns, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || ns <= 0 {
+		return time.Time{}, false
+	}
+	return time.Unix(0, ns).UTC(), true
 }
 
 // InspectPorts queries Docker for ephemeral host ports bound to the slot gateway.

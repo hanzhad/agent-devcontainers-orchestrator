@@ -469,6 +469,7 @@ type LeaseRecord struct {
 	LastActivityAt     time.Time         `json:"last_activity_at"`
 	ParkedAt           *time.Time        `json:"parked_at,omitempty"`
 	ExpiresAt          *time.Time        `json:"expires_at,omitempty"`
+	TTLSec             int64             `json:"ttl_sec,omitempty"`
 	InlineConfig       bool              `json:"inline_config,omitempty"`
 	InlineConfigJSON   string            `json:"inline_config_json,omitempty"`
 	DevcontainerSource string            `json:"devcontainer_source,omitempty"`

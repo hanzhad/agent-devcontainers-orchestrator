@@ -76,6 +76,10 @@ type slotImageCleaner interface {
 	RemoveSlotImages(ctx context.Context, slotID string) error
 }
 
+type gatewayActivityReader interface {
+	LastGatewayActivity(slotID string) (time.Time, bool)
+}
+
 // ContainerInspector queries and removes Docker resources during startup reconciliation and Fast clean.
 type ContainerInspector interface {
 	ContainerExists(ctx context.Context, containerID string) (bool, error)
@@ -1518,8 +1522,10 @@ func (m *Manager) reserveSlotWithQuotaWaitForClass(
 			}
 			if dedicatedLimitErr == nil {
 				now := time.Now().UTC()
+				var ttlSec int64
 				var expiresAt *time.Time
 				if isDedicated && !dedicatedNoAutoPk && dedicatedTTLSec > 0 {
+					ttlSec = dedicatedTTLSec
 					exp := now.Add(time.Duration(dedicatedTTLSec) * time.Second)
 					expiresAt = &exp
 				}
@@ -1537,6 +1543,7 @@ func (m *Manager) reserveSlotWithQuotaWaitForClass(
 					CreatedAt:          now,
 					LastActivityAt:     now,
 					ExpiresAt:          expiresAt,
+					TTLSec:             ttlSec,
 					InlineConfig:       isInline,
 					InlineConfigJSON:   req.InlineJSON,
 					DevcontainerSource: devcontainerSource,
@@ -1845,18 +1852,22 @@ func (m *Manager) Renew(_ context.Context, req contracts.RenewRequest) (*contrac
 		return nil, err
 	}
 
+	prevTTLSec := rec.TTLSec
 	prevExpiresAt := copyTimePtr(rec.ExpiresAt)
 	prevLastActivity := rec.LastActivityAt
 	now := time.Now().UTC()
 	if disableAutoPark || effectiveTTLSec == 0 {
+		rec.TTLSec = 0
 		rec.ExpiresAt = nil
 	} else {
+		rec.TTLSec = effectiveTTLSec
 		exp := now.Add(time.Duration(effectiveTTLSec) * time.Second)
 		rec.ExpiresAt = &exp
 	}
 	rec.LastActivityAt = now
 
 	if err := m.persistLease(rec); err != nil {
+		rec.TTLSec = prevTTLSec
 		rec.ExpiresAt = prevExpiresAt
 		rec.LastActivityAt = prevLastActivity
 		return nil, err
@@ -1915,19 +1926,25 @@ func (m *Manager) Resume(ctx context.Context, req contracts.ResumeRequest) (*con
 		}
 		var (
 			resumeUpdateTTL   bool
+			resumeExplicitTTL bool
 			resumeTTLSec      int64
 			resumeNoAutoPark  bool
 			reservedDedicated bool
 		)
 		if matched.IsDedicated() {
-			nowCheck := time.Now().UTC()
-			resumeUpdateTTL = req.TTLSec != nil || (matched.ExpiresAt != nil && !nowCheck.Before(*matched.ExpiresAt))
-			if resumeUpdateTTL {
+			if req.TTLSec != nil {
 				var ttlErr error
 				resumeTTLSec, resumeNoAutoPark, ttlErr = contracts.ValidateDedicatedTTL(req.TTLSec, m.dedicatedDefaultTTLSec, m.dedicatedMaxTTLSec)
 				if ttlErr != nil {
 					m.mu.Unlock()
 					return nil, ttlErr
+				}
+				resumeUpdateTTL = true
+				resumeExplicitTTL = true
+			} else if matched.ExpiresAt != nil {
+				resumeTTLSec = m.dedicatedTTLForRecord(matched)
+				if resumeTTLSec > 0 {
+					resumeUpdateTTL = true
 				}
 			}
 		}
@@ -2081,11 +2098,17 @@ func (m *Manager) Resume(ctx context.Context, req contracts.ResumeRequest) (*con
 		cur.ParkedAt = nil
 		cur.Reason = ""
 		if cur.IsDedicated() && resumeUpdateTTL {
-			if resumeNoAutoPark || resumeTTLSec == 0 {
-				cur.ExpiresAt = nil
-			} else {
-				exp := resumeNow.Add(time.Duration(resumeTTLSec) * time.Second)
-				cur.ExpiresAt = &exp
+			if resumeExplicitTTL {
+				if resumeNoAutoPark || resumeTTLSec == 0 {
+					cur.TTLSec = 0
+					cur.ExpiresAt = nil
+				} else {
+					cur.TTLSec = resumeTTLSec
+					exp := resumeNow.Add(time.Duration(resumeTTLSec) * time.Second)
+					cur.ExpiresAt = &exp
+				}
+			} else if cur.ExpiresAt != nil {
+				m.slideDedicatedTTLLocked(cur, resumeNow)
 			}
 		}
 		cp := *cur
@@ -2235,14 +2258,18 @@ func (m *Manager) Exec(ctx context.Context, req contracts.ExecRequest) (*contrac
 	copiedRepos := append([]contracts.RepoStatus(nil), rec.Repos...)
 	mainRepoName := rec.MainRepoName
 	hasRepoRoot := strings.TrimSpace(rec.RepoRoot) != ""
-	rec.LastActivityAt = time.Now().UTC()
+	execStartNow := time.Now().UTC()
+	rec.LastActivityAt = execStartNow
+	m.slideDedicatedTTLLocked(rec, execStartNow)
 	m.activeExecs[req.SlotID]++
 	m.mu.Unlock()
 
 	defer func() {
 		m.mu.Lock()
 		if cur, exists := m.slots[req.SlotID]; exists {
-			cur.LastActivityAt = time.Now().UTC()
+			execEndNow := time.Now().UTC()
+			cur.LastActivityAt = execEndNow
+			m.slideDedicatedTTLLocked(cur, execEndNow)
 			_ = m.persistLease(cur)
 		}
 		if m.activeExecs[req.SlotID] <= 1 {
@@ -2656,16 +2683,46 @@ func (m *Manager) GetSlot(slotID string) (*contracts.LeaseRecord, bool) {
 	return &cp, true
 }
 
-// TouchActivity resets LastActivityAt on slotfs or exec activity.
-func (m *Manager) TouchActivity(slotID string) {
+func (m *Manager) dedicatedTTLForRecord(rec *contracts.LeaseRecord) int64 {
+	if rec != nil && rec.TTLSec > 0 {
+		return rec.TTLSec
+	}
+	return m.dedicatedDefaultTTLSec
+}
+
+func (m *Manager) slideDedicatedTTLLocked(rec *contracts.LeaseRecord, at time.Time) bool {
+	if rec == nil || !rec.IsDedicated() || rec.State != contracts.SlotStateActive || rec.ExpiresAt == nil {
+		return false
+	}
+	ttl := m.dedicatedTTLForRecord(rec)
+	if ttl <= 0 {
+		return false
+	}
+	next := at.Add(time.Duration(ttl) * time.Second)
+	if next.After(*rec.ExpiresAt) {
+		rec.ExpiresAt = &next
+		return true
+	}
+	return false
+}
+
+func (m *Manager) touchActivityAt(slotID string, at time.Time) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if rec, ok := m.slots[slotID]; ok {
-		rec.LastActivityAt = time.Now().UTC()
+		if at.After(rec.LastActivityAt) {
+			rec.LastActivityAt = at
+		}
+		m.slideDedicatedTTLLocked(rec, at)
 		if err := m.persistLease(rec); err != nil {
 			fmt.Fprintf(os.Stderr, "lease warning: persistLease(%s) in TouchActivity: %v\n", slotID, err)
 		}
 	}
+}
+
+// TouchActivity resets LastActivityAt on slotfs or exec activity and slides dedicated ExpiresAt forward.
+func (m *Manager) TouchActivity(slotID string) {
+	m.touchActivityAt(slotID, time.Now().UTC())
 }
 
 // StartCleaners launches background Fast clean and Slow clean loops.
@@ -2921,7 +2978,8 @@ func (m *Manager) RunFastCleanOnce(ctx context.Context) (int, error) {
 	evicted := 0
 	var lastErr string
 
-	// Pass 1: active dedicated slots whose TTL has expired auto-park (never archive/delete, never check CPU/IdleLimitSec).
+	// Pass 1: active dedicated slots whose TTL has expired auto-park (never archive/delete).
+	// Before auto-parking, check container CPU (> 5%) and gateway traffic timestamps to slide TTL.
 	m.mu.Lock()
 	var ttlExpired []*contracts.LeaseRecord
 	for _, rec := range m.slots {
@@ -2941,6 +2999,30 @@ func (m *Manager) RunFastCleanOnce(ctx context.Context) (int, error) {
 	for _, cand := range ttlExpired {
 		if ctx.Err() != nil {
 			break
+		}
+		if cand.PrimaryContainerID != "" && m.deps.DockerInspect != nil {
+			cpu, cpuErr := m.deps.DockerInspect.ContainerCPUUsagePercent(ctx, cand.PrimaryContainerID)
+			if cpuErr == nil && cpu > fastCleanCPUTreshold {
+				m.touchActivityAt(cand.SlotID, time.Now().UTC())
+				continue
+			}
+		}
+		if gwAct, ok := m.deps.Gateway.(gatewayActivityReader); ok {
+			if gwAt, hasGW := gwAct.LastGatewayActivity(cand.SlotID); hasGW {
+				checkNow := time.Now().UTC()
+				if gwAt.After(checkNow) {
+					gwAt = checkNow
+				}
+				m.mu.Lock()
+				if cur, exists := m.slots[cand.SlotID]; exists && cur.IsDedicated() && cur.State == contracts.SlotStateActive && cur.ExpiresAt != nil && gwAt.After(cur.LastActivityAt) {
+					cur.LastActivityAt = gwAt
+					m.slideDedicatedTTLLocked(cur, gwAt)
+					if pErr := m.persistLease(cur); pErr != nil {
+						fmt.Fprintf(os.Stderr, "lease warning: persistLease(%s) on gateway activity: %v\n", cur.SlotID, pErr)
+					}
+				}
+				m.mu.Unlock()
+			}
 		}
 		m.mu.Lock()
 		cur, ok := m.slots[cand.SlotID]
