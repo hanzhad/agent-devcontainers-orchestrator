@@ -69,6 +69,10 @@ type ProxyConfig struct {
 	GitTokenFetcher       func(ctx context.Context) (string, error)
 	GitTransport          http.RoundTripper
 	OnGitReady            func(gitAddr string)
+	ActivityFile          string
+	ActivityThrottle      time.Duration
+	ActivityByteThreshold int64
+	ActivityByteWindow    time.Duration
 }
 
 type allowlistStore struct {
@@ -224,9 +228,12 @@ func RunProxyServer(ctx context.Context, cfg ProxyConfig) error {
 		cfg.OnReady(ln.Addr().String())
 	}
 
+	tracker := newActivityTracker(cfg.ActivityFile, cfg.ActivityThrottle, cfg.ActivityByteWindow, cfg.ActivityByteThreshold)
+
 	p := &egressProxy{
-		store:  store,
-		lookup: lookup,
+		store:    store,
+		lookup:   lookup,
+		activity: tracker,
 	}
 
 	srv := &http.Server{
@@ -248,7 +255,7 @@ func RunProxyServer(ctx context.Context, cfg ProxyConfig) error {
 		if gitListen == "" {
 			gitListen = defaultGitListenAddr
 		}
-		gitHandler, gErr := newGitReverseProxy(cfg, gitPolicy, lookup)
+		gitHandler, gErr := newGitReverseProxy(cfg, gitPolicy, lookup, tracker)
 		if gErr != nil {
 			_ = srv.Close()
 			return gErr
@@ -292,7 +299,7 @@ func RunProxyServer(ctx context.Context, cfg ProxyConfig) error {
 			return contracts.WrapError(contracts.ErrInternal, fmt.Sprintf("listen forwardPort %d", fp.Port), fErr)
 		}
 		fwdListeners = append(fwdListeners, fLn)
-		go serveTCPForwarder(ctx, fLn, net.JoinHostPort(targetHost, strconv.Itoa(fp.Port)))
+		go serveTCPForwarder(ctx, fLn, net.JoinHostPort(targetHost, strconv.Itoa(fp.Port)), tracker)
 	}
 
 	select {
@@ -337,7 +344,7 @@ func resolveForwardTargetHost(fp contracts.PortSpec, defaultHost string) string 
 	return "localhost"
 }
 
-func serveTCPForwarder(ctx context.Context, ln net.Listener, targetAddr string) {
+func serveTCPForwarder(ctx context.Context, ln net.Listener, targetAddr string, activity *activityTracker) {
 	for {
 		clientConn, err := ln.Accept()
 		if err != nil {
@@ -351,15 +358,17 @@ func serveTCPForwarder(ctx context.Context, ln net.Listener, targetAddr string) 
 				return
 			}
 			defer upstream.Close()
-			proxyBiDirectional(c, upstream)
+			activity.RecordRequest()
+			proxyBiDirectional(c, upstream, activity)
 		}(clientConn)
 	}
 }
 
 type egressProxy struct {
-	store  *allowlistStore
-	lookup func(ctx context.Context, host string) ([]net.IPAddr, error)
-	dialIP func(ctx context.Context, ip net.IP, port string) (net.Conn, error)
+	store    *allowlistStore
+	lookup   func(ctx context.Context, host string) ([]net.IPAddr, error)
+	dialIP   func(ctx context.Context, ip net.IP, port string) (net.Conn, error)
+	activity *activityTracker
 }
 
 func (p *egressProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -396,7 +405,8 @@ func (p *egressProxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	if _, err := io.WriteString(clientConn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 		return
 	}
-	proxyBiDirectional(clientConn, conn)
+	p.activity.RecordRequest()
+	proxyBiDirectional(clientConn, conn, p.activity)
 }
 
 func (p *egressProxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
@@ -418,6 +428,7 @@ func (p *egressProxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		writeProxyError(w, err)
 		return
 	}
+	p.activity.RecordRequest()
 
 	outReq := r.Clone(r.Context())
 	outReq.RequestURI = ""
@@ -604,12 +615,16 @@ func stripHopByHopHeaders(h http.Header) {
 	}
 }
 
-func proxyBiDirectional(a, b net.Conn) {
+func proxyBiDirectional(a, b net.Conn, activity *activityTracker) {
 	var wg sync.WaitGroup
 	wg.Add(2)
 	copyOne := func(dst, src net.Conn) {
 		defer wg.Done()
-		_, _ = io.Copy(dst, src)
+		var w io.Writer = dst
+		if activity != nil {
+			w = &activityWriter{dst: dst, tracker: activity}
+		}
+		_, _ = io.Copy(w, src)
 		if cw, ok := dst.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
 		}

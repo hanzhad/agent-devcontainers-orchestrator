@@ -79,6 +79,7 @@ func runGatewayCmd(ctx context.Context, args []string) error {
 	gitListenAddr := fsFlags.String("git-listen", "", "internal GitHub reverse-proxy listen address (e.g. :3129)")
 	gitPolicyFile := fsFlags.String("git-policy-file", "", "path to git_policy.json")
 	gitTokenSocket := fsFlags.String("git-token-socket", "", "path to per-slot token broker Unix socket")
+	activityFile := fsFlags.String("activity-file", "", "path to gateway last_activity timestamp file")
 
 	var allowHosts stringListFlag
 	var forwardPorts stringListFlag
@@ -112,6 +113,7 @@ func runGatewayCmd(ctx context.Context, args []string) error {
 		GitListenAddr:     *gitListenAddr,
 		GitPolicyFile:     *gitPolicyFile,
 		GitTokenSocket:    *gitTokenSocket,
+		ActivityFile:      *activityFile,
 	})
 }
 

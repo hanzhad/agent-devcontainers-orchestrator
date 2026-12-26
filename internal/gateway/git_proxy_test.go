@@ -582,7 +582,7 @@ func newInProcessGitProxyHarness(
 		GitTransport:          tr,
 	}, policy, func(_ context.Context, _ string) ([]net.IPAddr, error) {
 		return nil, errors.New("unexpected live DNS lookup")
-	})
+	}, nil)
 	if err != nil {
 		t.Fatalf("newGitReverseProxy: %v", err)
 	}
