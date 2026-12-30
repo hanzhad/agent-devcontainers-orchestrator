@@ -453,7 +453,14 @@ func TestGitReverseProxy_GitHubAPIProxyPolicyAndRedaction(t *testing.T) {
 	}
 
 	// 3. Allowed GET /api/user and /api/rate_limit succeed; POST /api/user blocked.
-	for _, okPath := range []string{"/api/user", "/api/rate_limit", "/api/repos/acme/app", "/api/repos/acme/app/actions/runs"} {
+	for _, okPath := range []string{
+		"/api/user",
+		"/api/rate_limit",
+		"/api/repos/acme/app",
+		"/api/repos/acme/app/actions/runs",
+		"/api/repos/acme/app/actions/jobs/123/logs",
+		"/api/repos/acme/app/actions/artifacts/456/zip",
+	} {
 		resp, err := client.Get("http://" + gitAddr + okPath)
 		if err != nil {
 			t.Fatalf("GET %s failed: %v", okPath, err)
@@ -478,6 +485,8 @@ func TestGitReverseProxy_GitHubAPIProxyPolicyAndRedaction(t *testing.T) {
 		{http.MethodGet, "/api/orgs/acme"},
 		{http.MethodDelete, "/api/repos/acme/app"},
 		{http.MethodGet, "/api/repos/acme/app/actions/secrets"},
+		{http.MethodPost, "/api/repos/acme/app/actions/jobs/123/rerun"},
+		{http.MethodDelete, "/api/repos/acme/app/actions/artifacts/456"},
 		{http.MethodGet, "/api/repos/acme/../other/pulls"},
 		{http.MethodGet, "/api/repos/acme/app%2f..%2fsecret/pulls"},
 	}

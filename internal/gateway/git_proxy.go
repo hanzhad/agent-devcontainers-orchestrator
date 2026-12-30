@@ -570,7 +570,15 @@ func parseGitHubAPIPath(decodedPath, rawPath string) (githubAPIRoute, bool) {
 	case "issues", "commits", "branches", "check-runs", "statuses", "labels", "milestones", "releases", "compare":
 		// allowed repo sub-resources
 	case "actions":
-		if len(rest) < 2 || rest[1] != "runs" {
+		if len(rest) < 2 {
+			return githubAPIRoute{}, false
+		}
+		switch rest[1] {
+		case "runs":
+			// allowed repo sub-resource
+		case "jobs", "artifacts":
+			readOnlyOnly = true
+		default:
 			return githubAPIRoute{}, false
 		}
 	default:
