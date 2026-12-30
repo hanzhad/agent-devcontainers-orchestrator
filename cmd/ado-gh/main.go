@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -37,15 +38,24 @@ func (c *CLI) getenv(k string) string {
 	return os.Getenv(k)
 }
 
+func gatewayAwareProxy(req *http.Request) (*url.URL, error) {
+	host := strings.ToLower(req.URL.Hostname())
+	if host == "localhost" || host == "127.0.0.1" || host == "::1" || strings.HasPrefix(host, "gateway-") {
+		return nil, nil
+	}
+	return http.ProxyFromEnvironment(req)
+}
+
 func (c *CLI) httpClient() *http.Client {
 	if c.HTTPClient != nil {
 		return c.HTTPClient
 	}
-	// Bypass HTTP_PROXY/HTTPS_PROXY when talking to the internal gateway listener.
+	// Bypass HTTP_PROXY/HTTPS_PROXY only for the internal gateway listener so external
+	// 302 redirects (e.g. GitHub Actions log/artifact downloads) still traverse the proxy.
 	c.HTTPClient = &http.Client{
 		Timeout: 60 * time.Second,
 		Transport: &http.Transport{
-			Proxy: nil,
+			Proxy: gatewayAwareProxy,
 		},
 	}
 	return c.HTTPClient

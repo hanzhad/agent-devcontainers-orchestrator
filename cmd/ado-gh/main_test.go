@@ -437,3 +437,40 @@ func TestADOGH_IsGitRemoteADOInvocation(t *testing.T) {
 		}
 	}
 }
+
+
+func TestGatewayAwareProxy(t *testing.T) {
+	t.Setenv("HTTP_PROXY", "http://proxy.internal:3128")
+	t.Setenv("HTTPS_PROXY", "http://proxy.internal:3128")
+	t.Setenv("NO_PROXY", "")
+
+	for _, rawURL := range []string{
+		"http://gateway-slot-123:3129/api/repos/acme/app/actions/runs/1/logs",
+		"http://127.0.0.1:3129/api/user",
+		"http://localhost:3129/api/user",
+	} {
+		req, err := http.NewRequest(http.MethodGet, rawURL, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		proxyURL, err := gatewayAwareProxy(req)
+		if err != nil {
+			t.Fatalf("gatewayAwareProxy(%s) returned error: %v", rawURL, err)
+		}
+		if proxyURL != nil {
+			t.Fatalf("gatewayAwareProxy(%s) = %q, want nil", rawURL, proxyURL.String())
+		}
+	}
+
+	extReq, err := http.NewRequest(http.MethodGet, "https://results-receiver.actions.githubusercontent.com/rest/runs/1/logs", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	extProxy, err := gatewayAwareProxy(extReq)
+	if err != nil {
+		t.Fatalf("gatewayAwareProxy(external) returned error: %v", err)
+	}
+	if extProxy == nil || extProxy.String() != "http://proxy.internal:3128" {
+		t.Fatalf("gatewayAwareProxy(external) = %v, want http://proxy.internal:3128", extProxy)
+	}
+}
